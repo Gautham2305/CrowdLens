@@ -1,0 +1,22 @@
+{
+  "project": "CrowdLens",
+  "status": "completed_verified",
+  "completed_workstreams": ["W0", "W1", "W2", "W3", "W4", "W5", "W6", "W7", "CheckpointA", "W8", "CheckpointB", "W9", "W10"],
+  "payment_provider": "whop",
+  "postgres_daemon_port": 5433,
+  "frontend_routes_built": 19,
+  "backend_tests_passed": 14,
+  "frontend_e2e_axe_passed": 2,
+  "twenty_agent_eval": {
+    "completed": 20,
+    "requested": 20,
+    "oom_or_crash_count": 0,
+    "wall_clock_seconds": 25.41,
+    "peak_system_ram_gb": 12.236,
+    "keyboard_only_pointer_events": 0,
+    "ax_tree_probe_pointer_events": 0
+  },
+  "primary_benchmark_recall": 0.676,
+  "live_payment_hard_refusal_passed": true,
+  "github_repo": "https://github.com/Gautham2305/CrowdLens"
+}

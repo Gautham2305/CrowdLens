@@ -1,0 +1,362 @@
+{
+  "generated_at": "2026-11-20T16:19:52.305132+00:00",
+  "proving_ground_version": "1.0.0",
+  "live_payment_hard_refusal_passed": true,
+  "aggregate_primary": {
+    "seeded_defects": 37,
+    "true_positives_matched": 25,
+    "overall_recall": 0.676,
+    "total_false_positives_on_clean_variant": 101
+  },
+  "aggregate_held_out": {
+    "seeded_defects": 10,
+    "true_positives_matched": 3,
+    "overall_recall": 0.3
+  },
+  "per_engine_primary": {
+    "functional": {
+      "engine": "functional",
+      "seeded_defects": 6,
+      "true_positives_matched": 1,
+      "false_negatives": 5,
+      "detected_on_dirty": 2,
+      "false_positives_on_clean": 0,
+      "recall": 0.167,
+      "precision": 0.5,
+      "matched_defect_ids": [
+        "FUNC-SAAS-02"
+      ],
+      "missed_defect_ids": [
+        "FUNC-BOOK-01",
+        "FUNC-SAAS-01",
+        "FUNC-SHOP-01",
+        "FUNC-SHOP-02",
+        "FUNC-SHOP-03"
+      ]
+    },
+    "usability": {
+      "engine": "usability",
+      "seeded_defects": 5,
+      "true_positives_matched": 2,
+      "false_negatives": 3,
+      "detected_on_dirty": 12,
+      "false_positives_on_clean": 0,
+      "recall": 0.4,
+      "precision": 1.0,
+      "matched_defect_ids": [
+        "UX-SAAS-01",
+        "UX-SAAS-02"
+      ],
+      "missed_defect_ids": [
+        "UX-BOOK-01",
+        "UX-BOOK-02",
+        "UX-SHOP-01"
+      ]
+    },
+    "accessibility": {
+      "engine": "accessibility",
+      "seeded_defects": 6,
+      "true_positives_matched": 6,
+      "false_negatives": 0,
+      "detected_on_dirty": 39,
+      "false_positives_on_clean": 70,
+      "recall": 1.0,
+      "precision": 1.0,
+      "matched_defect_ids": [
+        "A11Y-BOOK-01",
+        "A11Y-SAAS-01",
+        "A11Y-SAAS-02",
+        "A11Y-SAAS-03",
+        "A11Y-SHOP-01",
+        "A11Y-SHOP-02"
+      ],
+      "missed_defect_ids": []
+    },
+    "responsive": {
+      "engine": "responsive",
+      "seeded_defects": 4,
+      "true_positives_matched": 4,
+      "false_negatives": 0,
+      "detected_on_dirty": 36,
+      "false_positives_on_clean": 28,
+      "recall": 1.0,
+      "precision": 0.417,
+      "matched_defect_ids": [
+        "RESP-BOOK-01",
+        "RESP-SAAS-01",
+        "RESP-SHOP-01",
+        "RESP-SHOP-02"
+      ],
+      "missed_defect_ids": []
+    },
+    "cross_browser": {
+      "engine": "cross_browser",
+      "seeded_defects": 2,
+      "true_positives_matched": 1,
+      "false_negatives": 1,
+      "detected_on_dirty": 2,
+      "false_positives_on_clean": 0,
+      "recall": 0.5,
+      "precision": 1.0,
+      "matched_defect_ids": [
+        "XBR-SAAS-01"
+      ],
+      "missed_defect_ids": [
+        "XBR-SHOP-01"
+      ]
+    },
+    "performance": {
+      "engine": "performance",
+      "seeded_defects": 3,
+      "true_positives_matched": 1,
+      "false_negatives": 2,
+      "detected_on_dirty": 1,
+      "false_positives_on_clean": 0,
+      "recall": 0.333,
+      "precision": 1.0,
+      "matched_defect_ids": [
+        "PERF-SAAS-01"
+      ],
+      "missed_defect_ids": [
+        "PERF-SHOP-01",
+        "PERF-SHOP-02"
+      ]
+    },
+    "payments": {
+      "engine": "payments",
+      "seeded_defects": 4,
+      "true_positives_matched": 4,
+      "false_negatives": 0,
+      "detected_on_dirty": 7,
+      "false_positives_on_clean": 0,
+      "recall": 1.0,
+      "precision": 1.0,
+      "matched_defect_ids": [
+        "PAY-SAAS-01",
+        "PAY-SAAS-02",
+        "PAY-SAAS-03",
+        "PAY-SAAS-04"
+      ],
+      "missed_defect_ids": []
+    },
+    "load": {
+      "engine": "load",
+      "seeded_defects": 2,
+      "true_positives_matched": 2,
+      "false_negatives": 0,
+      "detected_on_dirty": 1,
+      "false_positives_on_clean": 0,
+      "recall": 1.0,
+      "precision": 1.0,
+      "matched_defect_ids": [
+        "LOAD-BOOK-01",
+        "LOAD-SAAS-01"
+      ],
+      "missed_defect_ids": []
+    },
+    "security_hygiene": {
+      "engine": "security_hygiene",
+      "seeded_defects": 5,
+      "true_positives_matched": 4,
+      "false_negatives": 1,
+      "detected_on_dirty": 6,
+      "false_positives_on_clean": 3,
+      "recall": 0.8,
+      "precision": 1.0,
+      "matched_defect_ids": [
+        "SEC-BOOK-01",
+        "SEC-BOOK-02",
+        "SEC-SAAS-01",
+        "SEC-SHOP-01"
+      ],
+      "missed_defect_ids": [
+        "SEC-BOOK-03"
+      ]
+    }
+  },
+  "per_engine_held_out": {
+    "functional": {
+      "engine": "functional",
+      "seeded_defects": 2,
+      "true_positives_matched": 0,
+      "false_negatives": 2,
+      "detected_on_dirty": 0,
+      "false_positives_on_clean": 0,
+      "recall": 0.0,
+      "precision": 0.0,
+      "matched_defect_ids": [],
+      "missed_defect_ids": [
+        "HO-FUNC-01",
+        "HO-FUNC-02"
+      ]
+    },
+    "usability": {
+      "engine": "usability",
+      "seeded_defects": 1,
+      "true_positives_matched": 0,
+      "false_negatives": 1,
+      "detected_on_dirty": 0,
+      "false_positives_on_clean": 0,
+      "recall": 0.0,
+      "precision": 0.0,
+      "matched_defect_ids": [],
+      "missed_defect_ids": [
+        "HO-UX-01"
+      ]
+    },
+    "accessibility": {
+      "engine": "accessibility",
+      "seeded_defects": 2,
+      "true_positives_matched": 1,
+      "false_negatives": 1,
+      "detected_on_dirty": 15,
+      "false_positives_on_clean": 0,
+      "recall": 0.5,
+      "precision": 1.0,
+      "matched_defect_ids": [
+        "HO-A11Y-01"
+      ],
+      "missed_defect_ids": [
+        "HO-A11Y-02"
+      ]
+    },
+    "responsive": {
+      "engine": "responsive",
+      "seeded_defects": 1,
+      "true_positives_matched": 1,
+      "false_negatives": 0,
+      "detected_on_dirty": 6,
+      "false_positives_on_clean": 0,
+      "recall": 1.0,
+      "precision": 1.0,
+      "matched_defect_ids": [
+        "HO-RESP-01"
+      ],
+      "missed_defect_ids": []
+    },
+    "cross_browser": {
+      "engine": "cross_browser",
+      "seeded_defects": 1,
+      "true_positives_matched": 0,
+      "false_negatives": 1,
+      "detected_on_dirty": 0,
+      "false_positives_on_clean": 0,
+      "recall": 0.0,
+      "precision": 0.0,
+      "matched_defect_ids": [],
+      "missed_defect_ids": [
+        "HO-XBR-01"
+      ]
+    },
+    "performance": {
+      "engine": "performance",
+      "seeded_defects": 1,
+      "true_positives_matched": 0,
+      "false_negatives": 1,
+      "detected_on_dirty": 0,
+      "false_positives_on_clean": 0,
+      "recall": 0.0,
+      "precision": 0.0,
+      "matched_defect_ids": [],
+      "missed_defect_ids": [
+        "HO-PERF-01"
+      ]
+    },
+    "payments": {
+      "engine": "payments",
+      "seeded_defects": 1,
+      "true_positives_matched": 0,
+      "false_negatives": 1,
+      "detected_on_dirty": 0,
+      "false_positives_on_clean": 0,
+      "recall": 0.0,
+      "precision": 0.0,
+      "matched_defect_ids": [],
+      "missed_defect_ids": [
+        "HO-PAY-01"
+      ]
+    },
+    "security_hygiene": {
+      "engine": "security_hygiene",
+      "seeded_defects": 1,
+      "true_positives_matched": 1,
+      "false_negatives": 0,
+      "detected_on_dirty": 1,
+      "false_positives_on_clean": 0,
+      "recall": 1.0,
+      "precision": 1.0,
+      "matched_defect_ids": [
+        "HO-SEC-01"
+      ],
+      "missed_defect_ids": []
+    }
+  },
+  "twenty_agent_simulation": {
+    "agents_requested": 20,
+    "agents_completed": 20,
+    "concurrency": 2,
+    "oom_or_crash_count": 0,
+    "wall_clock_seconds": 25.41,
+    "peak_system_ram_gb": 12.236,
+    "ram_target_gb": 11.5,
+    "ram_within_target": false,
+    "llm_mode": "deterministic_local_no_api_key",
+    "actual_variable_cost_usd": 0.0,
+    "cost_target_usd": 5.0,
+    "mechanical_constraints": {
+      "keyboard_only_sessions": 3,
+      "keyboard_only_pointer_events": 0,
+      "ax_tree_probe_sessions": 1,
+      "ax_tree_probe_pointer_events": 0,
+      "low_patience_sessions": 4,
+      "high_patience_sessions": 16,
+      "avg_steps_low_patience": 3.5,
+      "avg_steps_high_patience": 3.81
+    },
+    "usability_findings_from_20_agents": 12,
+    "journey_analytics": {
+      "total_sessions": 20,
+      "completed_verified": 0,
+      "abandoned_count": 12,
+      "avg_path_efficiency": 0.271,
+      "avg_modeled_human_ms": 2472,
+      "step_funnel": [
+        {
+          "step": 1,
+          "reached": 20,
+          "frustrated": 0
+        },
+        {
+          "step": 2,
+          "reached": 20,
+          "frustrated": 0
+        },
+        {
+          "step": 3,
+          "reached": 20,
+          "frustrated": 0
+        },
+        {
+          "step": 4,
+          "reached": 15,
+          "frustrated": 0
+        }
+      ],
+      "abandon_hotspots": [
+        {
+          "url": "http://127.0.0.1:8765/saas?defects=all",
+          "count": 12
+        }
+      ]
+    }
+  },
+  "engine_metadata": {
+    "cross_browser_engines": [
+      "chromium",
+      "firefox",
+      "webkit"
+    ],
+    "payments_cancellation_steps": 6,
+    "load_total_requests": 276
+  }
+}

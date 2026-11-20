@@ -1,0 +1,61 @@
+# Environments & Secrets (NEVER commit actual secrets)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*secret*
+!*secret*.py
+!*secret*.ts
+!*secret*.md
+*credential*.json
+!*credential*.py
+!*credential*.ts
+
+# Local portable toolchain & runtime data
+.local/
+.venv/
+venv/
+env/
+
+# Python caches & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.pyright/
+htmlcov/
+.coverage
+
+# Node / Next.js
+node_modules/
+.next/
+out/
+dist/
+build/
+.turbo/
+npm-debug.log*
+pnpm-debug.log*
+*.tsbuildinfo
+
+# Runtime evidence, test artifacts, local DBs
+.crowdlens-artifacts/
+playwright-report/
+test-results/
+*.sqlite
+*.sqlite3
+*.db
+*.log
+*.har
+*.zip
+!backend/tests/fixtures/**/*.json
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/settings.json

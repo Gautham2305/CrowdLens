@@ -1,0 +1,31 @@
+FROM mcr.microsoft.com/playwright/python:v1.58.0-noble
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    NODE_ENV=production
+
+WORKDIR /app
+
+# Install Node.js 22 LTS + Grafana k6 for axe-core, Lighthouse, and authorized load testing
+RUN apt-get update && apt-get install -y --no-install-recommends curl gnupg ca-certificates \
+    && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+    && apt-get install -y --no-install-recommends nodejs \
+    && curl -fsSL https://dl.k6.io/key.gpg | gpg --dearmor -o /usr/share/keyrings/k6-archive-keyring.gpg \
+    && echo "deb [signed-by=/usr/share/keyrings/k6-archive-keyring.gpg] https://dl.k6.io/deb stable main" > /etc/apt/sources.list.d/k6.list \
+    && apt-get update && apt-get install -y --no-install-recommends k6 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY pyproject.toml README.md alembic.ini ./
+COPY backend ./backend
+COPY packages/node-engines ./packages/node-engines
+
+RUN pip install --upgrade pip && pip install . \
+    && cd packages/node-engines && npm ci --omit=dev
+
+RUN groupadd --system cw && useradd --system --gid cw --create-home cw \
+    && chown -R cw:cw /app
+
+USER cw
+
+CMD ["python", "-m", "backend.app.orchestrator.runner"]

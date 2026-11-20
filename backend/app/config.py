@@ -1,0 +1,221 @@
+"""Application configuration and strict startup validation."""
+
+from __future__ import annotations
+
+import json
+import secrets
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+DEFAULT_WHOP_PLAN_MAP: dict[str, dict[str, Any]] = {
+    "instant_audit": {
+        "whop_plan_id": "",
+        "name": "Instant Audit",
+        "price_usd": 0,
+        "credits": 0,
+        "billing_period": "free",
+        "max_agents": 2,
+    },
+    "builder": {
+        "whop_plan_id": "",
+        "name": "Builder",
+        "price_usd": 49,
+        "credits": 120,
+        "billing_period": "monthly",
+        "max_agents": 20,
+    },
+    "pro_team": {
+        "whop_plan_id": "",
+        "name": "Pro Team",
+        "price_usd": 149,
+        "credits": 400,
+        "billing_period": "monthly",
+        "max_agents": 20,
+    },
+    "agency_scale": {
+        "whop_plan_id": "",
+        "name": "Agency & Scale",
+        "price_usd": 349,
+        "credits": 1000,
+        "billing_period": "monthly",
+        "max_agents": 20,
+    },
+    "credit_pack_100": {
+        "whop_plan_id": "",
+        "name": "100 Credit Pack",
+        "price_usd": 29,
+        "credits": 100,
+        "billing_period": "one_time",
+        "max_agents": 20,
+    },
+    "credit_pack_500": {
+        "whop_plan_id": "",
+        "name": "500 Credit Pack",
+        "price_usd": 119,
+        "credits": 500,
+        "billing_period": "one_time",
+        "max_agents": 20,
+    },
+}
+
+
+class Settings(BaseSettings):
+    """Strongly-typed runtime settings for CrowdLens."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    app_env: Literal["development", "test", "production"] = "development"
+    app_base_url: str = "http://localhost:3000"
+    api_base_url: str = "http://localhost:8000"
+
+    database_admin_url: str = (
+        "postgresql+asyncpg://crowdlens_admin:crowdlens_dev_admin@127.0.0.1:5433/crowdlens"
+    )
+    database_url: str = (
+        "postgresql+asyncpg://crowdlens_app:crowdlens_dev_app@127.0.0.1:5433/crowdlens"
+    )
+
+    session_secret: str = Field(
+        default_factory=lambda: secrets.token_hex(32),
+        description="HMAC key for session tokens. Must be explicitly set in production.",
+    )
+    vault_master_key: str = Field(
+        default_factory=lambda: secrets.token_hex(32),
+        description="Master key for HKDF/AES-256-GCM credential encryption.",
+    )
+    manifest_signing_key: str = Field(
+        default_factory=lambda: secrets.token_hex(32),
+        description="HMAC-SHA256 key for evidence run manifests.",
+    )
+
+    # LLM providers & models (verified 2026 Anthropic API identifiers)
+    anthropic_api_key: str = ""
+    anthropic_model_fast: str = "claude-haiku-5-5"
+    anthropic_model_smart: str = "claude-sonnet-5-5"
+    openai_api_key: str = ""
+    gemini_api_key: str = ""
+
+    # Strict spending limits
+    max_experiment_budget_usd: float = 20.0
+    max_run_cost_usd: float = 4.50
+    max_instant_audit_cost_usd: float = 0.12
+
+    # Google OAuth 2.0
+    google_client_id: str = ""
+    google_client_secret: str = ""
+    google_redirect_uri: str = "http://localhost:3000/api/auth/google/callback"
+
+    # Whop Commercial Billing (primary & sole initial MoR)
+    whop_env: Literal["sandbox", "production"] = "sandbox"
+    whop_api_key: str = ""
+    whop_webhook_secret: str = ""
+    whop_company_id: str = ""
+    whop_app_id: str = ""
+    whop_client_id: str = ""
+    whop_client_secret: str = ""
+    whop_api_version_date: str = "2026-07-01"
+    whop_plan_map_json: str = ""
+
+    # Execution & hardware caps
+    max_concurrent_browsers: int = 2
+    browser_recycle_after_sessions: int = 5
+    local_proving_ground_allowlist: str = "127.0.0.1:8765,localhost:8765"
+
+    # Storage & external utilities
+    artifacts_dir: str = ".crowdlens-artifacts"
+    storage_backend: Literal["local", "s3"] = "local"
+    s3_endpoint_url: str = ""
+    s3_bucket: str = ""
+    s3_access_key_id: str = ""
+    s3_secret_access_key: str = ""
+
+    google_crux_api_key: str = ""
+    inbound_smtp_host: str = "127.0.0.1"
+    inbound_smtp_port: int = 2525
+    inbound_email_domain: str = "inbox.crowdlens.local"
+    k6_binary_path: str = ".local/bin/k6.exe"
+    node_engines_dir: str = "packages/node-engines"
+
+    # Admin bootstrap emails (comma-separated)
+    admin_emails: str = "gauthamsangaraju@gmail.com"
+
+    @field_validator("max_concurrent_browsers")
+    @classmethod
+    def _clamp_browsers(cls, v: int) -> int:
+        return max(1, min(v, 16))
+
+    @property
+    def whop_base_url(self) -> str:
+        if self.whop_env == "production":
+            return "https://api.whop.com/api/v1"
+        return "https://sandbox-api.whop.com/api/v1"
+
+    @property
+    def billing_plans(self) -> dict[str, dict[str, Any]]:
+        if self.whop_plan_map_json.strip():
+            parsed = json.loads(self.whop_plan_map_json)
+            merged = {k: dict(v) for k, v in DEFAULT_WHOP_PLAN_MAP.items()}
+            for k, val in parsed.items():
+                if k in merged:
+                    merged[k].update(val)
+                else:
+                    merged[k] = val
+            return merged
+        return DEFAULT_WHOP_PLAN_MAP
+
+    @property
+    def proving_ground_hosts(self) -> set[str]:
+        if self.app_env == "production":
+            return set()
+        return {
+            item.strip().lower()
+            for item in self.local_proving_ground_allowlist.split(",")
+            if item.strip()
+        }
+
+    @property
+    def admin_email_set(self) -> set[str]:
+        return {e.strip().lower() for e in self.admin_emails.split(",") if e.strip()}
+
+    @property
+    def artifacts_path(self) -> Path:
+        return Path(self.artifacts_dir).resolve()
+
+    def validate_production_readiness(self) -> list[str]:
+        """Return missing or unsafe settings; raises in production if critical secrets missing."""
+        warnings: list[str] = []
+        if self.app_env == "production":
+            required_non_default = [
+                ("SESSION_SECRET", self.session_secret),
+                ("VAULT_MASTER_KEY", self.vault_master_key),
+                ("MANIFEST_SIGNING_KEY", self.manifest_signing_key),
+                ("GOOGLE_CLIENT_ID", self.google_client_id),
+                ("GOOGLE_CLIENT_SECRET", self.google_client_secret),
+                ("WHOP_API_KEY", self.whop_api_key),
+                ("WHOP_WEBHOOK_SECRET", self.whop_webhook_secret),
+            ]
+            missing = [k for k, v in required_non_default if not v or "replace_with" in v]
+            if missing:
+                raise RuntimeError(f"Production requires configured secrets: {', '.join(missing)}")
+        else:
+            if not self.anthropic_api_key:
+                warnings.append("ANTHROPIC_API_KEY not set: live LLM calls blocked until configured.")
+            if not self.google_client_id or not self.google_client_secret:
+                warnings.append("GOOGLE_CLIENT_ID/SECRET not set: live Google OAuth unavailable.")
+            if not self.whop_api_key or not self.whop_webhook_secret:
+                warnings.append("WHOP_API_KEY/WEBHOOK_SECRET not set: live Whop API calls disabled.")
+        return warnings
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()

@@ -1,0 +1,11 @@
+{
+  "name": "crowdlens-node-engines",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "axe-core": "^4.14.1",
+    "lighthouse": "^13.6.0",
+    "chrome-launcher": "^1.2.1"
+  }
+}

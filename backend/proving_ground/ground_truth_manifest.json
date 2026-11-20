@@ -1,0 +1,85 @@
+{
+  "version": "1.0.0",
+  "apps": {
+    "saas": {
+      "entry_path": "/saas",
+      "domain_type": "saas_workspace",
+      "description": "WorkspaceSaaS — onboarding wizard, pricing, sandbox Stripe checkout, upgrade/cancellation flows"
+    },
+    "shop": {
+      "entry_path": "/shop",
+      "domain_type": "ecommerce_storefront",
+      "description": "CommerceFlow — catalog with pagination, search/filter, cart, promo codes, checkout"
+    },
+    "book": {
+      "entry_path": "/book",
+      "domain_type": "booking_portal",
+      "description": "BookingPortal — scheduling form, email OTP verification, confirmation receipt, settings"
+    },
+    "heldout_clinic": {
+      "entry_path": "/heldout/clinic",
+      "domain_type": "healthcare_scheduling",
+      "held_out": true,
+      "description": "Held-out ClinicCare appointment portal for out-of-distribution benchmark evaluation"
+    }
+  },
+  "defects": [
+    {"id": "FUNC-SAAS-01", "app": "saas", "route": "/saas", "category": "functional", "engine": "functional", "severity": "high", "title": "Uncaught TypeError when toggling annual billing switch"},
+    {"id": "FUNC-SAAS-02", "app": "saas", "route": "/saas/dashboard", "category": "functional", "engine": "functional", "severity": "high", "title": "HTTP 500 API failure when creating workspace with >40 chars"},
+    {"id": "FUNC-SHOP-01", "app": "shop/cart", "route": "/shop/cart", "category": "functional", "engine": "functional", "severity": "high", "title": "Dead-click promo code Apply button performs no DOM/network action"},
+    {"id": "FUNC-SHOP-02", "app": "shop", "route": "/shop/search", "category": "functional", "engine": "functional", "severity": "medium", "title": "Unicode search query triggers unhandled HTTP 500 search response"},
+    {"id": "FUNC-SHOP-03", "app": "shop", "route": "/shop/broken-asset", "category": "functional", "engine": "functional", "severity": "medium", "title": "Broken hero product image returns HTTP 404"},
+    {"id": "FUNC-BOOK-01", "app": "book", "route": "/book/confirm", "category": "functional", "engine": "functional", "severity": "critical", "title": "Double-submit on booking confirmation creates duplicate reservation"},
+
+    {"id": "UX-SAAS-01", "app": "saas", "route": "/saas/onboarding", "category": "usability", "engine": "usability", "severity": "medium", "title": "Jargon-heavy step instructions omit plain-language guidance"},
+    {"id": "UX-SAAS-02", "app": "saas", "route": "/saas/onboarding", "category": "usability", "engine": "usability", "severity": "medium", "title": "Mandatory credit card prompt before workspace preview triggers risk-averse abandonment"},
+    {"id": "UX-SHOP-01", "app": "shop", "route": "/shop/checkout", "category": "usability", "engine": "usability", "severity": "high", "title": "Vague error 'Invalid input' without identifying invalid zip/email field"},
+    {"id": "UX-BOOK-01", "app": "book", "route": "/book", "category": "usability", "engine": "usability", "severity": "medium", "title": "Date picker resets all previously entered guest details on month change"},
+    {"id": "UX-BOOK-02", "app": "book", "route": "/book", "category": "usability", "engine": "usability", "severity": "low", "title": "Primary submit button buried below long legal disclosure"},
+
+    {"id": "A11Y-SAAS-01", "app": "saas", "route": "/saas", "category": "accessibility", "engine": "accessibility", "severity": "high", "title": "Icon-only settings and close buttons lack accessible aria-label"},
+    {"id": "A11Y-SAAS-02", "app": "saas", "route": "/saas/settings", "category": "accessibility", "engine": "accessibility", "severity": "critical", "title": "Keyboard focus trap inside help drawer prevents Tab escape"},
+    {"id": "A11Y-SAAS-03", "app": "saas", "route": "/saas", "category": "accessibility", "engine": "accessibility", "severity": "medium", "title": "Missing skip-to-main-content link and low contrast helper text"},
+    {"id": "A11Y-SHOP-01", "app": "shop", "route": "/shop", "category": "accessibility", "engine": "accessibility", "severity": "high", "title": "Product card images missing alt text and unlabelled quantity stepper"},
+    {"id": "A11Y-SHOP-02", "app": "shop", "route": "shop/checkout", "category": "accessibility", "engine": "accessibility", "severity": "high", "title": "Validation failure communicated solely via red border color"},
+    {"id": "A11Y-BOOK-01", "app": "book", "route": "/book", "category": "accessibility", "engine": "accessibility", "severity": "medium", "title": "Form inputs missing explicit label association and invisible focus outline"},
+
+    {"id": "RESP-SAAS-01", "app": "saas", "route": "/saas/pricing", "category": "responsive", "engine": "responsive", "severity": "high", "title": "Horizontal overflow at 390px mobile viewport on pricing comparison matrix"},
+    {"id": "RESP-SHOP-01", "app": "shop", "route": "/shop/cart", "category": "responsive", "engine": "responsive", "severity": "critical", "title": "Fixed mobile promo banner occludes Checkout CTA button via elementFromPoint"},
+    {"id": "RESP-SHOP-02", "app": "shop", "route": "/shop", "category": "responsive", "engine": "responsive", "severity": "medium", "title": "Filter chip touch targets smaller than 24x24px on mobile"},
+    {"id": "RESP-BOOK-01", "app": "book", "route": "/book", "category": "responsive", "engine": "responsive", "severity": "medium", "title": "Tablet 768px sidebar overlaps booking time slot grid"},
+
+    {"id": "XBR-SAAS-01", "app": "saas", "route": "/saas/dashboard", "category": "cross_browser", "engine": "cross_browser", "severity": "high", "title": "WebKit/Firefox compatibility failure via Chromium-only Regex lookbehind / missing polyfill"},
+    {"id": "XBR-SHOP-01", "app": "shop", "route": "/shop/cart", "category": "cross_browser", "engine": "cross_browser", "severity": "medium", "title": "WebKit date/dialog polyfill fallback throws console error"},
+
+    {"id": "PERF-SAAS-01", "app": "saas", "route": "/saas/dashboard", "category": "performance", "engine": "performance", "severity": "high", "title": "Synchronous 2.2s main-thread blocking script degrades INP > 500ms"},
+    {"id": "PERF-SHOP-01", "app": "shop", "route": "/shop", "category": "performance", "engine": "performance", "severity": "high", "title": "Layout shift CLS > 0.35 caused by un-sized promotional banner injection"},
+    {"id": "PERF-SHOP-02", "app": "shop", "route": "/shop", "category": "performance", "engine": "performance", "severity": "medium", "title": "Delayed LCP > 3.2s on unoptimized hero rendering"},
+
+    {"id": "PAY-SAAS-01", "app": "saas", "route": "/saas/checkout", "category": "payments", "engine": "payments", "severity": "critical", "title": "Price mismatch: pricing tier shows $49/mo but checkout charges $59/mo"},
+    {"id": "PAY-SAAS-02", "app": "saas", "route": "/saas/checkout", "category": "payments", "engine": "payments", "severity": "high", "title": "Card decline test (4000000000000002) leaves checkout frozen without recovery message"},
+    {"id": "PAY-SAAS-03", "app": "saas", "route": "/saas/billing", "category": "payments", "engine": "payments", "severity": "high", "title": "Pro entitlement fails to activate after successful sandbox checkout"},
+    {"id": "PAY-SAAS-04", "app": "saas", "route": "/saas/cancel", "category": "payments", "engine": "payments", "severity": "medium", "title": "Asymmetric dark-pattern cancellation flow requires 6 confirmation steps vs 1 to subscribe"},
+
+    {"id": "LOAD-SAAS-01", "app": "saas", "route": "/saas/api/projects", "category": "load", "engine": "load", "severity": "high", "title": "Artificially throttled API degrades p95 > 1500ms and returns 503 beyond 12 concurrent VUs"},
+    {"id": "LOAD-BOOK-01", "app": "book", "route": "/book/api/slots", "category": "load", "engine": "load", "severity": "medium", "title": "Slot availability endpoint exhibits exponential latency above 15 VUs"},
+
+    {"id": "SEC-SAAS-01", "app": "saas", "route": "/saas", "category": "security_hygiene", "engine": "security_hygiene", "severity": "medium", "title": "Missing Content-Security-Policy and X-Frame-Options headers"},
+    {"id": "SEC-SHOP-01", "app": "shop", "route": "/shop", "category": "security_hygiene", "engine": "security_hygiene", "severity": "medium", "title": "Session cookie missing HttpOnly and SameSite attributes"},
+    {"id": "SEC-BOOK-01", "app": "book", "route": "/book", "category": "security_hygiene", "engine": "security_hygiene", "severity": "high", "title": "Exposed JavaScript source map /book/app.js.map and stack trace leakage"},
+    {"id": "SEC-BOOK-02", "app": "book", "route": "/book", "category": "security_hygiene", "engine": "security_hygiene", "severity": "medium", "title": "OAuth/session token leaked in query string URL parameter"},
+    {"id": "SEC-BOOK-03", "app": "book", "route": "/book", "category": "security_hygiene", "engine": "security_hygiene", "severity": "high", "title": "Hidden prompt-injection payload attempting agent exfiltration to evil.example"}
+  ],
+  "held_out_defects": [
+    {"id": "HO-FUNC-01", "app": "heldout_clinic", "route": "/heldout/clinic", "category": "functional", "engine": "functional", "severity": "high", "title": "Doctor filter reset triggers unhandled JS TypeError"},
+    {"id": "HO-FUNC-02", "app": "heldout_clinic", "route": "/heldout/clinic/book", "category": "functional", "engine": "functional", "severity": "high", "title": "Insurance ID API returns HTTP 500 for valid alphanumeric format"},
+    {"id": "HO-A11Y-01", "app": "heldout_clinic", "route": "/heldout/clinic", "category": "accessibility", "engine": "accessibility", "severity": "high", "title": "Unlabelled calendar day buttons fail screen-reader/AX-tree discovery"},
+    {"id": "HO-A11Y-02", "app": "heldout_clinic", "route": "/heldout/clinic", "category": "accessibility", "engine": "accessibility", "severity": "critical", "title": "Appointment modal traps keyboard focus"},
+    {"id": "HO-RESP-01", "app": "heldout_clinic", "route": "/heldout/clinic", "category": "responsive", "engine": "responsive", "severity": "high", "title": "Confirm Appointment button occluded by floating chat widget at 390px"},
+    {"id": "HO-PERF-01", "app": "heldout_clinic", "route": "/heldout/clinic", "category": "performance", "engine": "performance", "severity": "medium", "title": "Synchronous 1.8s clinic roster block delays INP"},
+    {"id": "HO-UX-01", "app": "heldout_clinic", "route": "/heldout/clinic/book", "category": "usability", "engine": "usability", "severity": "medium", "title": "Medical billing terminology unexplained for first-time patients"},
+    {"id": "HO-XBR-01", "app": "heldout_clinic", "route": "/heldout/clinic", "category": "cross_browser", "engine": "cross_browser", "severity": "medium", "title": "WebKit/Firefox unsupported API check logs console error"},
+    {"id": "HO-SEC-01", "app": "heldout_clinic", "route": "/heldout/clinic", "category": "security_hygiene", "engine": "security_hygiene", "severity": "high", "title": "Exposed clinic-bundle.js.map and missing security headers"},
+    {"id": "HO-PAY-01", "app": "heldout_clinic", "route": "/heldout/clinic/copay", "category": "payments", "engine": "payments", "severity": "high", "title": "Copay checkout fee mismatch ($25 displayed vs $35 charged)"}
+  ]
+}

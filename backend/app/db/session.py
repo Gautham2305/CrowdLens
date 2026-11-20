@@ -1,0 +1,106 @@
+"""Async SQLAlchemy engines and tenant-isolated session helpers with PostgreSQL RLS."""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+
+from backend.app.config import get_settings
+
+_app_engine: AsyncEngine | None = None
+_admin_engine: AsyncEngine | None = None
+
+
+def get_app_engine() -> AsyncEngine:
+    global _app_engine
+    if _app_engine is None:
+        settings = get_settings()
+        _app_engine = create_async_engine(
+            settings.database_url,
+            pool_size=10,
+            max_overflow=15,
+            pool_pre_ping=True,
+        )
+    return _app_engine
+
+
+def get_admin_engine() -> AsyncEngine:
+    global _admin_engine
+    if _admin_engine is None:
+        settings = get_settings()
+        _admin_engine = create_async_engine(
+            settings.database_admin_url,
+            pool_size=5,
+            max_overflow=5,
+            pool_pre_ping=True,
+        )
+    return _admin_engine
+
+
+def reset_engines() -> None:
+    global _app_engine, _admin_engine
+    _app_engine = None
+    _admin_engine = None
+
+
+def _session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
+    return async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+
+
+@asynccontextmanager
+async def get_admin_session() -> AsyncIterator[AsyncSession]:
+    """System-level session (migrations, auth bootstrap, webhooks before org binding)."""
+    factory = _session_factory(get_admin_engine())
+    async with factory() as session:
+        try:
+            yield session
+            await session.commit()
+        except Exception:
+            await session.rollback()
+            raise
+
+
+@asynccontextmanager
+async def get_tenant_session(org_id: uuid.UUID) -> AsyncIterator[AsyncSession]:
+    """Tenant-scoped session executing under PostgreSQL RLS with app.current_org_id set."""
+    factory = _session_factory(get_app_engine())
+    async with factory() as session:
+        try:
+            await session.execute(
+                text("SELECT set_config('app.current_org_id', :org_id, true)"),
+                {"org_id": str(org_id)},
+            )
+            yield session
+            await session.commit()
+        except Exception:
+            await session.rollback()
+            raise
+
+
+async def get_db_dependency() -> AsyncIterator[AsyncSession]:
+    """FastAPI dependency returning an un-scoped app session (RLS blocks tenant rows until set_tenant)."""
+    factory = _session_factory(get_app_engine())
+    async with factory() as session:
+        try:
+            yield session
+            await session.commit()
+        except Exception:
+            await session.rollback()
+            raise
+
+
+async def bind_session_tenant(session: AsyncSession, org_id: uuid.UUID) -> None:
+    """Bind current transaction to org_id for PostgreSQL Row-Level Security."""
+    await session.execute(
+        text("SELECT set_config('app.current_org_id', :org_id, true)"),
+        {"org_id": str(org_id)},
+    )

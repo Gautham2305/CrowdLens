@@ -1,0 +1,1 @@
+"""CrowdLens FastAPI application package."""

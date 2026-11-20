@@ -1,0 +1,78 @@
+[project]
+name = "crowdlens"
+version = "0.1.0"
+description = "CrowdLens — AI-Powered Application Intelligence, Virtual User Simulation & Autonomous Testing Platform"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.165.0,<1.0",
+    "uvicorn[standard]>=0.54.0,<1.0",
+    "sqlalchemy[asyncio]>=2.1.0,<3.0",
+    "alembic>=1.20.0,<2.0",
+    "asyncpg>=0.32.0,<1.0",
+    "psycopg[binary]>=3.3.0,<4.0",
+    "pydantic>=2.14.0,<3.0",
+    "pydantic-settings>=2.16.0,<3.0",
+    "httpx>=0.28.1,<1.0",
+    "anthropic>=2.10.0,<3.0",
+    "playwright>=1.65.2,<2.0",
+    "aiosmtpd>=1.4.6,<2.0",
+    "cryptography>=50.0.0,<52.0",
+    "PyJWT[crypto]>=2.15.0,<3.0",
+    "dnspython>=2.9.0,<3.0",
+    "pillow>=13.0.0,<14.0",
+    "psutil>=7.2.0,<8.0",
+    "python-multipart>=0.0.34,<1.0",
+    "scikit-learn>=1.9.0,<2.0",
+    "numpy>=2.5.0,<3.0",
+    "standardwebhooks>=1.3.0,<2.0",
+    "whop-sdk>=2.8.0,<3.0",
+    "typer>=0.20.0,<1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=9.2.0,<10.0",
+    "pytest-asyncio>=1.5.0,<2.0",
+    "pytest-cov>=7.0.0,<8.0",
+    "ruff>=0.17.0,<1.0",
+    "pyright>=1.1.414,<2.0",
+]
+
+[project.scripts]
+crowdlens = "backend.app.cli:app"
+
+[tool.setuptools.packages.find]
+include = ["backend*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["backend/tests"]
+pythonpath = ["."]
+markers = [
+    "integration: marks integration tests using live local Postgres/browsers/Proving Ground",
+    "security: marks security, SSRF, RLS, policy gate and redaction tests",
+    "live_llm: marks tests requiring real ANTHROPIC_API_KEY",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+src = ["backend"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC", "S"]
+ignore = ["S101", "S104", "S112", "S603", "S607", "B008", "B904", "E501", "ASYNC240"]
+
+[tool.ruff.lint.per-file-ignores]
+"backend/tests/*" = ["S105", "S106", "B017"]
+"backend/proving_ground/*" = ["S105", "S106"]
+
+[tool.pyright]
+pythonVersion = "3.13"
+venvPath = "."
+venv = ".venv"
+typeCheckingMode = "standard"
+include = ["backend"]
+exclude = ["backend/tests", ".venv", ".local"]

@@ -75,10 +75,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - name: Install Python dependencies
+      - name: Install Python dependencies & Playwright Chromium
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
+          playwright install --with-deps chromium
       - name: Create non-superuser RLS app role and run Alembic migrations
         env:
           DATABASE_URL: postgresql+asyncpg://crowdlens_app:ci_app_password@127.0.0.1:5433/crowdlens
@@ -114,7 +115,7 @@ jobs:
           VAULT_MASTER_KEY: ci-master-encryption-key-at-least-32-bytes
           MANIFEST_SIGNING_KEY: ci-manifest-signing-key-at-least-32-bytes
         run: |
-          pytest -v backend/tests/test_security_and_isolation.py backend/tests/test_billing_whop.py backend/tests/test_db_rls_and_billing_integration.py
+          pytest -v backend/tests/test_security_and_isolation.py backend/tests/test_billing_whop.py backend/tests/test_db_rls_and_billing_integration.py backend/tests/test_agent_and_appintel.py
 
   frontend-quality-and-build:
     name: Frontend Typecheck, ESLint & Production Build

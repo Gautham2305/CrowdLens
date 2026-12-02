@@ -59,3 +59,32 @@ test-results/
 .DS_Store
 Thumbs.db
 .vscode/settings.json
+
+# Private audit reports, review artifacts, and local-only security work
+/audit/
+/.audit/
+/audit-output/
+/private/
+/CrowdLens_*Audit*.md
+/CrowdLens_*Audit*.zip
+/EXECUTIVE_SUMMARY.md
+/CRITICAL_FINDINGS.md
+/SECURITY_AUDIT.md
+/FINANCIAL_SAFETY_AUDIT.md
+/REMEDIATION_PLAN.md
+/PERFORMANCE_AND_RESUME_METRICS.md
+/FEATURE_VERIFICATION_MATRIX.md
+/AI_ENGINE_AUDIT.md
+/FRONTEND_AUDIT.md
+/BENCHMARK_INTEGRITY_AUDIT.md
+/PRODUCTION_READINESS.md
+
+# Additional local secret and database backup formats
+.envrc
+*.env
+*.dump
+*.backup
+*.bak
+*.jks
+*.keystore
+*.kdbx

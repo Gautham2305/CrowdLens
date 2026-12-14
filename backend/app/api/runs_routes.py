@@ -697,8 +697,14 @@ async def trigger_authorized_load(
 
 @router.post("/api/runs/{run_id}/load/abort")
 async def emergency_abort_load(
-    run_id: uuid.UUID, auth: AuthContext = Depends(get_current_auth)
+    run_id: uuid.UUID,
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, bool]:
+    run = (await db.execute(select(Run).where(Run.id == run_id))).scalar_one_or_none()
+    if not run:
+        raise HTTPException(status_code=404, detail="Run not found")
+
     ev = _active_load_aborts.get(str(run_id))
     if ev:
         ev.set()

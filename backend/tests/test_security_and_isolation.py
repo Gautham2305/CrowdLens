@@ -6,8 +6,11 @@ import io
 import uuid
 
 import pytest
+from backend.app.api import runs_routes
+from backend.app.auth.service import AuthContext
 from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
 from backend.app.browser.replay import AmbiguousMutationError, RecordedStepAction, replay_recorded_steps
+from backend.app.db.models import Organization, User
 from backend.app.security.policy_gate import (
     ActionRisk,
     PolicyContext,
@@ -17,7 +20,26 @@ from backend.app.security.policy_gate import (
 from backend.app.security.redactor import mask_screenshot_boxes, redact_har_dict, redact_text
 from backend.app.security.ssrf import SSRFBlockedError, is_forbidden_ip, validate_and_pin_url
 from backend.app.security.vault import compute_auth_context_hash, decrypt_secret, encrypt_secret
+from fastapi import HTTPException
 from PIL import Image
+
+
+class _NoRows:
+    def scalar_one_or_none(self):
+        return None
+
+
+class _TenantSessionWithNoVisibleRun:
+    async def execute(self, _statement):
+        return _NoRows()
+
+
+class _AbortProxy:
+    def __init__(self) -> None:
+        self.aborted_run_ids: list[str] = []
+
+    def abort_run(self, run_id: str) -> None:
+        self.aborted_run_ids.append(run_id)
 
 
 @pytest.mark.security
@@ -101,6 +123,35 @@ def test_vault_aes_gcm_org_isolation() -> None:
     h2 = compute_auth_context_hash("standard_user", "bob@example.com")
     assert h1 != h2
     assert compute_auth_context_hash(None) == "anonymous"
+
+
+@pytest.mark.security
+@pytest.mark.asyncio
+async def test_load_abort_requires_tenant_visible_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    proxy = _AbortProxy()
+
+    async def fake_global_proxy() -> _AbortProxy:
+        return proxy
+
+    monkeypatch.setattr(runs_routes, "get_global_egress_proxy", fake_global_proxy)
+    user_id = uuid.uuid4()
+    org_id = uuid.uuid4()
+    auth = AuthContext(
+        user=User(id=user_id, email="tenant-a@example.com", name="Tenant A"),
+        org=Organization(id=org_id, name="Tenant A", slug="tenant-a", owner_user_id=user_id),
+        role="owner",
+        session_id=uuid.uuid4(),
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        await runs_routes.emergency_abort_load(
+            uuid.uuid4(),
+            auth=auth,
+            db=_TenantSessionWithNoVisibleRun(),
+        )
+
+    assert exc.value.status_code == 404
+    assert proxy.aborted_run_ids == []
 
 
 @pytest.mark.security

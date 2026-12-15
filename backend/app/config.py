@@ -195,15 +195,21 @@ class Settings(BaseSettings):
         warnings: list[str] = []
         if self.app_env == "production":
             required_non_default = [
-                ("SESSION_SECRET", self.session_secret),
-                ("VAULT_MASTER_KEY", self.vault_master_key),
-                ("MANIFEST_SIGNING_KEY", self.manifest_signing_key),
-                ("GOOGLE_CLIENT_ID", self.google_client_id),
-                ("GOOGLE_CLIENT_SECRET", self.google_client_secret),
-                ("WHOP_API_KEY", self.whop_api_key),
-                ("WHOP_WEBHOOK_SECRET", self.whop_webhook_secret),
+                ("SESSION_SECRET", "session_secret", True),
+                ("VAULT_MASTER_KEY", "vault_master_key", True),
+                ("MANIFEST_SIGNING_KEY", "manifest_signing_key", True),
+                ("GOOGLE_CLIENT_ID", "google_client_id", False),
+                ("GOOGLE_CLIENT_SECRET", "google_client_secret", False),
+                ("WHOP_API_KEY", "whop_api_key", False),
+                ("WHOP_WEBHOOK_SECRET", "whop_webhook_secret", False),
             ]
-            missing = [k for k, v in required_non_default if not v or "replace_with" in v]
+            missing = [
+                env_name
+                for env_name, field_name, must_be_explicit in required_non_default
+                if not (value := getattr(self, field_name))
+                or "replace_with" in value
+                or (must_be_explicit and field_name not in self.model_fields_set)
+            ]
             if missing:
                 raise RuntimeError(f"Production requires configured secrets: {', '.join(missing)}")
         else:

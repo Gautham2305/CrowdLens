@@ -10,6 +10,8 @@ import time
 import uuid
 
 import pytest
+from backend.app.api.runs_routes import CreateRunRequest, create_run
+from backend.app.auth.service import AuthContext
 from backend.app.billing.ledger import (
     InsufficientCreditsError,
     process_whop_webhook_idempotently,
@@ -18,12 +20,18 @@ from backend.app.billing.ledger import (
 )
 from backend.app.billing.whop import verify_whop_webhook_signature
 from backend.app.db.models import (
+    CreditLedgerEntry,
+    DurableJob,
+    Environment,
+    Membership,
     Organization,
     Project,
+    Run,
     User,
 )
 from backend.app.db.session import get_admin_session, get_tenant_session, reset_engines
 from backend.app.orchestrator.queue import DurableJobQueue
+from fastapi import HTTPException
 from sqlalchemy import select
 
 
@@ -165,3 +173,80 @@ async def test_postgres_forced_rls_and_whop_idempotency_and_credit_ledger() -> N
     claimed = await jq.claim_next_job()
     assert claimed is not None and claimed.id == jid
     await jq.complete_job(jid)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_create_run_does_not_reserve_credits_when_baseline_is_invalid() -> None:
+    reset_engines()
+    user_id = uuid.uuid4()
+    org_id = uuid.uuid4()
+    project_id = uuid.uuid4()
+
+    async with get_admin_session() as db:
+        user = User(id=user_id, email=f"run-owner-{user_id.hex[:6]}@example.com", name="Run Owner")
+        org = Organization(
+            id=org_id,
+            name="Run Org",
+            slug=f"run-org-{org_id.hex[:6]}",
+            owner_user_id=user_id,
+            credit_balance=5,
+            reserved_credits=0,
+        )
+        db.add(user)
+        await db.flush()
+        db.add(org)
+        await db.flush()
+        db.add(Membership(org_id=org_id, user_id=user_id, role="owner"))
+        project = Project(id=project_id, org_id=org_id, name="Run Project", primary_url="https://run.example.com")
+        db.add(project)
+        await db.flush()
+        env = Environment(
+            org_id=org_id,
+            project_id=project_id,
+            name="Primary",
+            base_url="https://run.example.com",
+            origin_host="run.example.com",
+            mode="observe",
+        )
+        db.add(env)
+        await db.flush()
+        env_id = env.id
+
+    auth = AuthContext(user=user, org=org, role="owner", session_id=uuid.uuid4())
+    async with get_tenant_session(org_id) as tenant_db:
+        with pytest.raises(HTTPException) as exc_info:
+            await create_run(
+                CreateRunRequest(environment_id=env_id, agent_count=2, baseline_run_id=uuid.uuid4()),
+                auth=auth,
+                db=tenant_db,
+            )
+        assert exc_info.value.status_code == 404
+
+    async with get_admin_session() as db:
+        org_after = (await db.execute(select(Organization).where(Organization.id == org_id))).scalar_one()
+        assert org_after.credit_balance == 5
+        assert org_after.reserved_credits == 0
+        assert (await db.execute(select(CreditLedgerEntry).where(CreditLedgerEntry.org_id == org_id))).first() is None
+        assert (await db.execute(select(Run).where(Run.org_id == org_id))).first() is None
+        assert (await db.execute(select(DurableJob).where(DurableJob.org_id == org_id))).first() is None
+
+    async with get_tenant_session(org_id) as tenant_db:
+        result = await create_run(
+            CreateRunRequest(environment_id=env_id, agent_count=2),
+            auth=auth,
+            db=tenant_db,
+        )
+    run_id = uuid.UUID(str(result["id"]))
+
+    async with get_admin_session() as db:
+        org_after_success = (await db.execute(select(Organization).where(Organization.id == org_id))).scalar_one()
+        assert org_after_success.credit_balance == 3
+        assert org_after_success.reserved_credits == 2
+        assert (await db.execute(select(Run).where(Run.id == run_id))).scalar_one().credits_reserved == 2
+        assert (
+            await db.execute(select(CreditLedgerEntry).where(CreditLedgerEntry.org_id == org_id))
+        ).scalar_one().reference_id == str(run_id)
+        queued_job = (await db.execute(select(DurableJob).where(DurableJob.run_id == run_id))).scalar_one()
+        assert queued_job.status == "pending"
+        assert queued_job.payload_json == {"run_id": str(run_id)}

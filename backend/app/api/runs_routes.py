@@ -242,9 +242,6 @@ async def create_run(
     run_id = uuid.uuid4()
     est_usd = round(0.18 + body.agent_count * 0.095, 2)
 
-    async with get_admin_session() as adb:
-        await reserve_credits_for_run(adb, org_id=auth.org.id, run_id=run_id, credits_needed=body.agent_count)
-
     run = Run(
         id=run_id,
         org_id=auth.org.id,
@@ -261,6 +258,7 @@ async def create_run(
     )
     db.add(run)
     await db.flush()
+    await reserve_credits_for_run(db, org_id=auth.org.id, run_id=run_id, credits_needed=body.agent_count)
     await db.commit()
 
     await get_job_queue().enqueue(org_id=auth.org.id, run_id=run_id, job_type="execute_run", payload={"run_id": str(run_id)})

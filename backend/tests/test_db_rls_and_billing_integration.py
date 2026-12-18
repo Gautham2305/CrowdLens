@@ -10,6 +10,8 @@ import time
 import uuid
 
 import pytest
+from backend.app.api.runs_routes import CreateRunRequest, create_run
+from backend.app.auth.service import AuthContext
 from backend.app.billing.ledger import (
     InsufficientCreditsError,
     process_whop_webhook_idempotently,
@@ -18,8 +20,11 @@ from backend.app.billing.ledger import (
 )
 from backend.app.billing.whop import verify_whop_webhook_signature
 from backend.app.db.models import (
+    CreditLedgerEntry,
+    Environment,
     Organization,
     Project,
+    Run,
     User,
 )
 from backend.app.db.session import get_admin_session, get_tenant_session, reset_engines
@@ -39,7 +44,7 @@ def _sign_whop(webhook_id: str, ts: int, body: bytes, secret: str) -> dict[str, 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_postgres_forced_rls_and_whop_idempotency_and_credit_ledger() -> None:
+async def test_postgres_forced_rls_and_whop_idempotency_and_credit_ledger(monkeypatch: pytest.MonkeyPatch) -> None:
     reset_engines()
     uid_a = uuid.uuid4()
     uid_b = uuid.uuid4()
@@ -122,8 +127,6 @@ async def test_postgres_forced_rls_and_whop_idempotency_and_credit_ledger() -> N
 
         # 3. Verify atomic reserve & refund settlement
         run_uuid = uuid.uuid4()
-        from backend.app.db.models import Environment, Run
-
         env_a = Environment(org_id=org_a, project_id=proj_a, name="Stage", base_url="http://127.0.0.1:8765/saas", origin_host="127.0.0.1:8765")
         db.add(env_a)
         await db.flush()
@@ -136,6 +139,50 @@ async def test_postgres_forced_rls_and_whop_idempotency_and_credit_ledger() -> N
         org_row2 = (await db.execute(select(Organization).where(Organization.id == org_a))).scalar_one()
         assert org_row2.credit_balance == 108  # 8 unused refunded!
 
+    class FakeQueue:
+        def __init__(self) -> None:
+            self.enqueued: list[tuple[uuid.UUID, uuid.UUID | None, str, dict[str, str]]] = []
+
+        async def enqueue(self, *, org_id: uuid.UUID, run_id: uuid.UUID | None, job_type: str, payload: dict[str, str]) -> uuid.UUID:
+            self.enqueued.append((org_id, run_id, job_type, payload))
+            return uuid.uuid4()
+
+    fake_queue = FakeQueue()
+    monkeypatch.setattr("backend.app.api.runs_routes.get_job_queue", lambda: fake_queue)
+    auth = AuthContext(
+        user=User(id=uid_a, email=f"a-{uid_a.hex[:6]}@example.com", name="Org A Owner"),
+        org=Organization(id=org_a, name="Org A", slug=f"orga-{org_a.hex[:6]}", owner_user_id=uid_a),
+        role="owner",
+        session_id=uuid.uuid4(),
+    )
+    async with get_tenant_session(org_a) as db:
+        route_res = await create_run(
+            CreateRunRequest(environment_id=env_a.id, agent_count=3, concurrency=2),
+            auth=auth,
+            db=db,
+        )
+        created_run_id = uuid.UUID(str(route_res["id"]))
+        assert route_res["credits_reserved"] == 3
+        assert fake_queue.enqueued == [
+            (org_a, created_run_id, "execute_run", {"run_id": str(created_run_id)})
+        ]
+        created_run = (await db.execute(select(Run).where(Run.id == created_run_id))).scalar_one()
+        assert created_run.credits_reserved == 3
+        reserve_entry = (
+            await db.execute(
+                select(CreditLedgerEntry).where(
+                    CreditLedgerEntry.run_id == created_run_id,
+                    CreditLedgerEntry.entry_type == "reserve_run",
+                )
+            )
+        ).scalar_one()
+        assert reserve_entry.delta == -3
+
+    async with get_admin_session() as db:
+        org_after_route = (await db.execute(select(Organization).where(Organization.id == org_a))).scalar_one()
+        assert org_after_route.credit_balance == 105
+
+    async with get_admin_session() as db:
         with pytest.raises(InsufficientCreditsError):
             await reserve_credits_for_run(db, org_id=org_a, run_id=uuid.uuid4(), credits_needed=500)
 

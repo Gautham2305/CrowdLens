@@ -26,6 +26,7 @@ from backend.app.db.models import (
     AppModel,
     Artifact,
     CoverageItem,
+    DurableJob,
     Environment,
     Finding,
     HumanCompanionTask,
@@ -239,31 +240,49 @@ async def create_run(
     if env.mode != "observe" and not env.is_verified:
         raise HTTPException(status_code=403, detail="Domain ownership verification required for non-observe runs.")
 
+    if body.baseline_run_id is not None:
+        baseline_exists = (
+            await db.execute(
+                select(Run.id).where(
+                    Run.id == body.baseline_run_id,
+                    Run.project_id == env.project_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if baseline_exists is None:
+            raise HTTPException(status_code=404, detail="Baseline run not found for this project")
+
     run_id = uuid.uuid4()
     est_usd = round(0.18 + body.agent_count * 0.095, 2)
 
     async with get_admin_session() as adb:
+        run = Run(
+            id=run_id,
+            org_id=auth.org.id,
+            project_id=env.project_id,
+            environment_id=env.id,
+            baseline_run_id=body.baseline_run_id,
+            status="queued",
+            mode=env.mode,
+            agent_count=body.agent_count,
+            concurrency=min(body.concurrency, get_settings().max_concurrent_browsers),
+            focus_areas=body.focus_areas,
+            estimated_cost_usd=est_usd,
+            credits_reserved=body.agent_count,
+        )
+        adb.add(run)
+        await adb.flush()
         await reserve_credits_for_run(adb, org_id=auth.org.id, run_id=run_id, credits_needed=body.agent_count)
-
-    run = Run(
-        id=run_id,
-        org_id=auth.org.id,
-        project_id=env.project_id,
-        environment_id=env.id,
-        baseline_run_id=body.baseline_run_id,
-        status="queued",
-        mode=env.mode,
-        agent_count=body.agent_count,
-        concurrency=min(body.concurrency, get_settings().max_concurrent_browsers),
-        focus_areas=body.focus_areas,
-        estimated_cost_usd=est_usd,
-        credits_reserved=body.agent_count,
-    )
-    db.add(run)
-    await db.flush()
-    await db.commit()
-
-    await get_job_queue().enqueue(org_id=auth.org.id, run_id=run_id, job_type="execute_run", payload={"run_id": str(run_id)})
+        adb.add(
+            DurableJob(
+                org_id=auth.org.id,
+                run_id=run_id,
+                job_type="execute_run",
+                payload_json={"run_id": str(run_id)},
+                status="pending",
+                available_at=datetime.now(UTC),
+            )
+        )
     return {"id": str(run_id), "status": "queued", "mode": env.mode, "credits_reserved": body.agent_count}
 
 

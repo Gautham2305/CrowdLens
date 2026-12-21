@@ -10,6 +10,8 @@ import time
 import uuid
 
 import pytest
+from backend.app.api.runs_routes import CreateRunRequest, create_run
+from backend.app.auth.service import AuthContext
 from backend.app.billing.ledger import (
     InsufficientCreditsError,
     process_whop_webhook_idempotently,
@@ -18,8 +20,12 @@ from backend.app.billing.ledger import (
 )
 from backend.app.billing.whop import verify_whop_webhook_signature
 from backend.app.db.models import (
+    CreditLedgerEntry,
+    DurableJob,
+    Environment,
     Organization,
     Project,
+    Run,
     User,
 )
 from backend.app.db.session import get_admin_session, get_tenant_session, reset_engines
@@ -122,7 +128,6 @@ async def test_postgres_forced_rls_and_whop_idempotency_and_credit_ledger() -> N
 
         # 3. Verify atomic reserve & refund settlement
         run_uuid = uuid.uuid4()
-        from backend.app.db.models import Environment, Run
 
         env_a = Environment(org_id=org_a, project_id=proj_a, name="Stage", base_url="http://127.0.0.1:8765/saas", origin_host="127.0.0.1:8765")
         db.add(env_a)
@@ -165,3 +170,73 @@ async def test_postgres_forced_rls_and_whop_idempotency_and_credit_ledger() -> N
     claimed = await jq.claim_next_job()
     assert claimed is not None and claimed.id == jid
     await jq.complete_job(jid)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_create_run_persists_run_before_credit_reservation() -> None:
+    reset_engines()
+    user_id = uuid.uuid4()
+    org_id = uuid.uuid4()
+    project_id = uuid.uuid4()
+    env_id = uuid.uuid4()
+
+    async with get_admin_session() as db:
+        db.add(User(id=user_id, email=f"runner-{user_id.hex[:6]}@example.com", name="Runner"))
+        await db.flush()
+        db.add(
+            Organization(
+                id=org_id,
+                name="Runner Org",
+                slug=f"runner-{org_id.hex[:6]}",
+                owner_user_id=user_id,
+                credit_balance=10,
+            )
+        )
+        await db.flush()
+        db.add(Project(id=project_id, org_id=org_id, name="Runner Project", primary_url="https://app.example.com"))
+        db.add(
+            Environment(
+                id=env_id,
+                org_id=org_id,
+                project_id=project_id,
+                name="Primary",
+                base_url="https://app.example.com",
+                origin_host="app.example.com",
+                mode="observe",
+            )
+        )
+
+    async with get_admin_session() as db:
+        user = (await db.execute(select(User).where(User.id == user_id))).scalar_one()
+        org = (await db.execute(select(Organization).where(Organization.id == org_id))).scalar_one()
+
+    auth = AuthContext(user=user, org=org, role="owner", session_id=uuid.uuid4())
+    async with get_tenant_session(org_id) as tenant_db:
+        result = await create_run(
+            body=CreateRunRequest(environment_id=env_id, agent_count=3),
+            auth=auth,
+            db=tenant_db,
+        )
+
+    run_id = uuid.UUID(result["id"])
+    async with get_admin_session() as db:
+        run = (await db.execute(select(Run).where(Run.id == run_id))).scalar_one()
+        org_after = (await db.execute(select(Organization).where(Organization.id == org_id))).scalar_one()
+        ledger = (
+            await db.execute(
+                select(CreditLedgerEntry).where(
+                    CreditLedgerEntry.run_id == run_id,
+                    CreditLedgerEntry.entry_type == "reserve_run",
+                )
+            )
+        ).scalar_one()
+        job = (await db.execute(select(DurableJob).where(DurableJob.run_id == run_id))).scalar_one()
+
+    assert result["status"] == "queued"
+    assert run.status == "queued"
+    assert run.credits_reserved == 3
+    assert org_after.credit_balance == 7
+    assert org_after.reserved_credits == 3
+    assert ledger.delta == -3
+    assert job.job_type == "execute_run"

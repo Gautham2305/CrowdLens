@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import and_, or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.db.models import DurableJob, Run, ScheduledRun
 from backend.app.db.session import get_admin_session
@@ -65,17 +66,34 @@ class DurableJobQueue:
         payload: dict[str, Any],
     ) -> uuid.UUID:
         async with get_admin_session() as db:
-            job = DurableJob(
+            return await self.enqueue_in_session(
+                db,
                 org_id=org_id,
                 run_id=run_id,
                 job_type=job_type,
-                payload_json=payload,
-                status="pending",
-                available_at=datetime.now(UTC),
+                payload=payload,
             )
-            db.add(job)
-            await db.flush()
-            return job.id
+
+    async def enqueue_in_session(
+        self,
+        db: AsyncSession,
+        *,
+        org_id: uuid.UUID,
+        run_id: uuid.UUID | None,
+        job_type: str,
+        payload: dict[str, Any],
+    ) -> uuid.UUID:
+        job = DurableJob(
+            org_id=org_id,
+            run_id=run_id,
+            job_type=job_type,
+            payload_json=payload,
+            status="pending",
+            available_at=datetime.now(UTC),
+        )
+        db.add(job)
+        await db.flush()
+        return job.id
 
     async def claim_next_job(self) -> DurableJob | None:
         """Atomically claim one pending job or expired-lease crashed job using SKIP LOCKED."""

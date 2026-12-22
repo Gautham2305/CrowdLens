@@ -6,6 +6,7 @@ import io
 import uuid
 
 import pytest
+from backend.app.api import auth_routes
 from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
 from backend.app.browser.replay import AmbiguousMutationError, RecordedStepAction, replay_recorded_steps
 from backend.app.security.policy_gate import (
@@ -17,7 +18,34 @@ from backend.app.security.policy_gate import (
 from backend.app.security.redactor import mask_screenshot_boxes, redact_har_dict, redact_text
 from backend.app.security.ssrf import SSRFBlockedError, is_forbidden_ip, validate_and_pin_url
 from backend.app.security.vault import compute_auth_context_hash, decrypt_secret, encrypt_secret
+from fastapi import HTTPException
 from PIL import Image
+
+
+@pytest.mark.security
+@pytest.mark.asyncio
+async def test_google_oauth_callback_requires_csrf_nonce_cookie(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        auth_routes,
+        "verify_oauth_state_blob",
+        lambda _state: {"verifier": "pkce-verifier", "nonce": "expected-nonce", "redirect_to": "/dashboard"},
+    )
+
+    async def fail_exchange(*_args: object, **_kwargs: object) -> dict[str, object]:
+        raise AssertionError("OAuth code exchange must not run without the CSRF nonce cookie")
+
+    monkeypatch.setattr(auth_routes, "exchange_google_code", fail_exchange)
+
+    with pytest.raises(HTTPException) as exc:
+        await auth_routes.google_oauth_callback(
+            request=None,  # The request is only used after the CSRF check and token exchange.
+            code="attacker-code",
+            state="attacker-state",
+            oauth_nonce=None,
+        )
+
+    assert exc.value.status_code == 400
+    assert exc.value.detail == "OAuth CSRF nonce mismatch"
 
 
 @pytest.mark.security

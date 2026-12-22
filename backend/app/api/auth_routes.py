@@ -81,7 +81,7 @@ async def google_oauth_callback(
     oauth_nonce: str | None = Cookie(default=None, alias=OAUTH_STATE_COOKIE),
 ) -> RedirectResponse:
     blob = verify_oauth_state_blob(state)
-    if oauth_nonce and blob.get("nonce") != oauth_nonce:
+    if not oauth_nonce or blob.get("nonce") != oauth_nonce:
         raise HTTPException(status_code=400, detail="OAuth CSRF nonce mismatch")
 
     claims = await exchange_google_code(code, str(blob["verifier"]))

@@ -18,7 +18,7 @@ flowchart LR
     WORKER -->|"Pinned DNS + SSRF Guard + Kill Switch"| PROXY["Local Egress Proxy"]
     PROXY --> TARGET["Customer Target App (Observe / Standard / Sandbox / Load)"]
     WORKER -->|"Claude Haiku 5.5 / Sonnet 5.5 + Spend Cap"| LLM["Provider-Independent LLMGateway"]
-    WORKER -->|"Content-Addressed SHA-256 + HMAC Manifest"| STORE["Evidence Store (Local / Cloudflare R2)"]
+    WORKER -->|"Content-Addressed SHA-256 + Ed25519 Manifest"| STORE["Evidence Store (Local / Cloudflare R2)"]
 ```
 
 ---
@@ -44,7 +44,7 @@ flowchart LR
 9. **Passive Security & Privacy Hygiene:** Security response headers (`CSP`, `X-Frame-Options`, `HSTS`, `X-Content-Type-Options`), insecure cookie flags (`HttpOnly`, `SameSite`), exposed `.js.map` source maps, URL query secret leaks, and indirect prompt-injection payload detection.
 
 ### 3. Evidence Integrity & Eight Export Formats
-- Content-addressed SHA-256 artifact storage (screenshots, HAR traces scrubbed of credentials, video recordings, Playwright traces) with HMAC-SHA256 signed run manifests and tamper verification.
+- Content-addressed SHA-256 artifact storage (screenshots, HAR traces scrubbed of credentials, video recordings, Playwright traces) with Ed25519-signed run manifests and tamper verification.
 - Zero-LLM 3× deterministic replay verification, TF-IDF finding deduplication, independent Severity vs. Confidence scoring, and baseline regression diffing.
 - One-click exports: **Executive PDF**, **Standalone HTML**, **Playwright (`.spec.ts`)**, **k6 Load (`.js`)**, **SARIF 2.1.0**, **JUnit XML**, **CSV**, and **Full JSON**.
 

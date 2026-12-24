@@ -7,6 +7,7 @@ from backend.app.main import create_app
 from fastapi.routing import APIRoute
 
 ROUTES = {
+    "GET /api/public/evidence-key": "custom",
     "GET /api/projects": "get_current_auth",
     "POST /api/projects": "project.manage",
     "GET /api/projects/{project_id}": "get_current_auth",

@@ -108,7 +108,7 @@ class Settings(BaseSettings):
     manifest_signing_key: str = Field(
         repr=False,
         default_factory=lambda: secrets.token_hex(32),
-        description="HMAC-SHA256 key for evidence run manifests.",
+        description="Secret from which the Ed25519 key for run manifests is derived.",
     )
 
     # LLM providers & models (verified 2026 Anthropic API identifiers)

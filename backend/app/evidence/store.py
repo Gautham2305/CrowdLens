@@ -1,7 +1,8 @@
-"""Content-addressed SHA-256 artifact store (local FS + optional S3/R2) & HMAC-signed run manifests."""
+"""Content-addressed SHA-256 artifact store and run manifests that anyone can verify with the published key."""
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import hashlib
 import hmac
@@ -12,9 +13,14 @@ import shutil
 import tempfile
 from collections.abc import Iterator
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,6 +30,12 @@ from backend.app.security.keyring import envelope, select_key, unpack
 
 _SAFE_PART = re.compile(r"[a-zA-Z0-9_-]{1,100}\Z")
 UNVERIFIED_MEDIA_KINDS = frozenset(("trace", "video", "har", "screenshot", "step_screenshot", "step_som"))
+
+
+@lru_cache(maxsize=20_000)
+def _digest(path: str, inode: int, size: int, modified: int, changed: int) -> str:
+    with open(path, "rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 @dataclass(frozen=True)
@@ -127,8 +139,10 @@ class EvidenceStore:
 
     def verify_bytes(self, storage_key: str, expected_sha256: str) -> bool:
         try:
-            with self._artifact_path(storage_key).open("rb") as stream:
-                actual_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+            path = self._artifact_path(storage_key)
+            found = path.stat()
+            # Any rewrite changes the inode or the change time, which a writer cannot set back.
+            actual_sha256 = _digest(str(path), found.st_ino, found.st_size, found.st_mtime_ns, found.st_ctime_ns)
         except FileNotFoundError:
             return False
         return hmac.compare_digest(actual_sha256, expected_sha256)
@@ -144,15 +158,40 @@ async def index_artifact(db: AsyncSession, *, org_id, run_id, artifact: StoredAr
     ).on_conflict_do_nothing(index_elements=["org_id", "run_id", "sha256", "kind"]))
 
 
-def sign_run_manifest(manifest_payload: dict[str, Any]) -> str:
-    """Compute canonical HMAC-SHA256 over the run manifest containing all artifact SHA-256 hashes."""
-    key_id, secret = select_key(get_settings(), "manifest")
-    return envelope(key_id) + _manifest_digest(manifest_payload, key_id, secret)
+def _signing_key(secret: bytes) -> Ed25519PrivateKey:
+    seed = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=b"crowdlens/run-manifest/ed25519/v1").derive(secret)
+    return Ed25519PrivateKey.from_private_bytes(seed)
 
 
-def _manifest_digest(manifest_payload: dict[str, Any], key_id: str, secret: bytes) -> str:
+def manifest_public_key(key_id: str | None = None) -> tuple[str, str]:
+    """The key identifier and the raw Ed25519 public key in hex. Publishing it lets a third party check a report."""
+    chosen, secret = select_key(get_settings(), "manifest", key_id)
+    raw = _signing_key(secret).public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    return chosen, raw.hex()
+
+
+def manifest_message(manifest_payload: dict[str, Any], key_id: str) -> bytes:
     canonical = json.dumps(manifest_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hmac.new(secret, envelope(key_id).encode() + canonical, hashlib.sha256).hexdigest()
+    return envelope(key_id).encode() + canonical
+
+
+def sign_run_manifest(manifest_payload: dict[str, Any]) -> str:
+    """Sign the canonical manifest, which lists every artifact digest."""
+    key_id, secret = select_key(get_settings(), "manifest")
+    signature = _signing_key(secret).sign(manifest_message(manifest_payload, key_id))
+    return envelope(key_id) + "ed:" + base64.urlsafe_b64encode(signature).decode().rstrip("=")
+
+
+def _signature_matches(manifest_payload: dict[str, Any], key_id: str, secret: bytes, value: str) -> bool:
+    message = manifest_message(manifest_payload, key_id)
+    if value.startswith("ed:"):
+        try:
+            _signing_key(secret).public_key().verify(base64.urlsafe_b64decode(value[3:] + "=="), message)
+        except (InvalidSignature, ValueError):
+            return False
+        return True
+    # Reports signed before public verification carry a keyed digest.
+    return value.isascii() and hmac.compare_digest(hmac.new(secret, message, hashlib.sha256).hexdigest(), value)
 
 
 def verify_run_manifest(
@@ -162,13 +201,13 @@ def verify_run_manifest(
 ) -> tuple[bool, str]:
     """Verify manifest signature AND verify every referenced artifact exists and matches its SHA-256."""
     try:
-        key_id, digest = unpack(signature)
+        key_id, value = unpack(signature)
         _, key = select_key(get_settings(), "manifest", key_id)
-        expected = _manifest_digest(manifest_payload, key_id, key)
+        matches = _signature_matches(manifest_payload, key_id, key, value)
     except (AttributeError, ValueError):
         return False, "Unknown manifest signing key or invalid envelope."
-    if not digest.isascii() or not hmac.compare_digest(expected, digest):
-        return False, "Run manifest HMAC signature mismatch (possible tampering)."
+    if not matches:
+        return False, "Run manifest signature mismatch (possible tampering)."
     if store is not None:
         for art in manifest_payload.get("artifacts", []):
             if not store.verify_bytes(art["storage_key"], art["sha256"]):

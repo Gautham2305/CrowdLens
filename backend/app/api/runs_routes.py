@@ -9,9 +9,9 @@ import json
 import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select, text, tuple_
@@ -40,7 +40,7 @@ from backend.app.db.session import get_db_dependency, get_tenant_session
 from backend.app.detectors.load import compile_har_to_k6, run_authorized_load_test
 from backend.app.evidence.confirmation import publication_v2, summary_v2
 from backend.app.evidence.native_review import apply_review
-from backend.app.evidence.store import UNVERIFIED_MEDIA_KINDS, EvidenceStore, verify_run_manifest
+from backend.app.evidence.store import UNVERIFIED_MEDIA_KINDS, EvidenceStore, manifest_public_key, verify_run_manifest
 from backend.app.llm.allocation import INTERVIEW_QUESTIONS, Allocation
 from backend.app.llm.spending import _cap_micros
 from backend.app.orchestrator import interviews, progress
@@ -716,6 +716,17 @@ async def revoke_human_companion_task(
 
 
 # The link itself is the permission: it opens one task, expires, can be revoked and accepts bounded rows only.
+@router.get("/api/public/evidence-key")
+async def evidence_key(key_id: Annotated[str | None, Query(max_length=32)] = None) -> dict[str, str]:
+    """Publish the key that signs run manifests, so that a report can be checked without trusting this service."""
+    try:
+        chosen, public = manifest_public_key(key_id)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Unknown signing key.") from None
+    return {"key_id": chosen, "algorithm": "Ed25519", "public_key_hex": public,
+            "message": "envelope prefix (empty for the legacy key), then the manifest as JSON with sorted keys and no spaces"}
+
+
 @router.get("/api/public/companion/{share_token}")
 async def get_human_companion_task(share_token: str, db: AsyncSession = Depends(get_db_dependency)) -> dict[str, Any]:
     row = (await db.execute(text("SELECT * FROM public.cl_companion(:token)"), {"token": share_token[:96]})).mappings().one_or_none()

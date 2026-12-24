@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import json
 import os
 import re
+import shutil
 import tempfile
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -95,6 +98,32 @@ class EvidenceStore:
 
     def read_bytes(self, storage_key: str) -> bytes:
         return self._artifact_path(storage_key).read_bytes()
+
+    def erase(self, org_id: str, run_id: str | None = None) -> int:
+        """Remove a run's or a workspace's bytes and prove they are gone. Safe to repeat."""
+        if not _SAFE_PART.fullmatch(org_id) or (run_id is not None and not _SAFE_PART.fullmatch(run_id)):
+            raise ValueError("Invalid evidence identity.")
+        target = self.base_dir / org_id / run_id if run_id else self.base_dir / org_id
+        if target.resolve() != target:
+            raise ValueError("Invalid evidence destination.")
+        if not target.exists():
+            return 0
+        count = sum(1 for path in target.rglob("*") if path.is_file())
+        shutil.rmtree(target)
+        if target.exists():
+            raise OSError("Evidence remains after erasure.")
+        return count
+
+    def aged_keys(self, before: float) -> Iterator[str]:
+        """Objects last written before a moment, as storage keys. Interrupted temporary files are included."""
+        for path in self.base_dir.glob("*/*/*"):
+            with contextlib.suppress(FileNotFoundError):
+                if path.is_file() and not path.is_symlink() and path.stat().st_mtime < before:
+                    yield path.relative_to(self.base_dir).as_posix()
+
+    def discard(self, storage_key: str) -> None:
+        with contextlib.suppress(FileNotFoundError):
+            self._artifact_path(storage_key).unlink()
 
     def verify_bytes(self, storage_key: str, expected_sha256: str) -> bool:
         try:

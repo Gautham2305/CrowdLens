@@ -5,8 +5,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
-import hashlib
-import hmac
 import json
 import uuid
 from dataclasses import replace
@@ -38,7 +36,6 @@ from backend.app.db.models import (
     LoadAuthorization,
     LoadTest,
     Organization,
-    OutboundWebhook,
     Persona,
     Run,
     StateUnderstandingCache,
@@ -73,9 +70,10 @@ from backend.app.orchestrator.coordination import (
 from backend.app.orchestrator.queue import get_job_queue
 from backend.app.orchestrator.recovery import KEY as UNITS_KEY
 from backend.app.orchestrator.recovery import EngineResult, ObserveUnits, current_claim
+from backend.app.orchestrator.webhooks import queue_event
 from backend.app.personas.generator import build_coverage_map, generate_persona_population
 from backend.app.reporting.exporters import diff_findings_against_baseline
-from backend.app.security.http_client import http_origin, pinned_http_client
+from backend.app.security.http_client import http_origin
 from backend.app.security.policy_gate import EnvironmentMode
 from backend.app.security.redactor import redact_evidence, redact_evidence_url, redact_session_memory
 from backend.app.security.vault import decrypt_secret
@@ -1116,19 +1114,15 @@ async def execute_full_run(
             },
         }
 
-        # Dispatch outbound signed webhooks
-        hooks = (await db.execute(select(OutboundWebhook).where(
-            OutboundWebhook.org_id == org_id, OutboundWebhook.project_id == project_id,
-            OutboundWebhook.enabled.is_(True), OutboundWebhook.url.startswith("https://"),
-        ))).scalars().all()
-        for hook in hooks:
-            if not was_cancelled and "run.completed" in hook.events:
-                payload_bytes = json.dumps({"event": "run.completed", "run_id": run_id_str, "findings": len(verified_findings)}).encode("utf-8")
-                with contextlib.suppress(Exception):
-                    hsec = decrypt_secret(org_id, hook.secret_hmac).encode("utf-8")
-                    hsig = hmac.new(hsec, payload_bytes, hashlib.sha256).hexdigest()
-                    async with pinned_http_client(hook.url, request_timeout=5.0) as client:
-                        await client.post(hook.url, content=payload_bytes, headers={"X-CrowdLens-Signature": hsig, "Content-Type": "application/json"})
+        if not was_cancelled:
+            result = {"run_id": run_id_str, "findings": len(verified_findings), "status": "completed",
+                      "severity": {level: run_row.summary_json["finding_counts"][level] for level in ("critical", "high", "medium", "low")},
+                      "report_url": f"{get_settings().app_base_url}/runs/{run_id_str}/report"}
+            await queue_event(db, org_id=org_id, project_id=project_id, event="run.completed", subject=run_id, data=result)
+            appeared = diff_summary.get("new_count", 0)
+            if appeared:
+                await queue_event(db, org_id=org_id, project_id=project_id, event="regression.detected", subject=run_id,
+                                  data={**result, "baseline_run_id": str(baseline_run_id), "new_findings": appeared})
 
     await bus.publish(
         run_id_str,

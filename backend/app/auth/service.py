@@ -199,6 +199,8 @@ async def upsert_google_user_and_create_session(
             else:
                 o_res = await db.execute(select(Organization).where(Organization.id == membership.org_id))
                 org = o_res.scalar_one()
+                if org.status != "active":
+                    raise HTTPException(status_code=403, detail="This workspace is being closed. Try again after erasure ends.")
 
         raw_token = _record_login(db, user, org, "google" if google_sub else "test_harness", user_agent, ip_address)
         return user, org, raw_token
@@ -230,7 +232,7 @@ async def start_linked_whop_session(
             .join(User, User.id == WhopAccountLink.user_id)
             .join(Organization, Organization.id == WhopAccountLink.org_id)
             .join(Membership, (Membership.user_id == User.id) & (Membership.org_id == Organization.id))
-            .where(WhopAccountLink.whop_user_id == whop_user_id, User.is_active.is_(True)).limit(2))).all()
+            .where(WhopAccountLink.whop_user_id == whop_user_id, User.is_active.is_(True), Organization.status == "active").limit(2))).all()
         if len(matches) != 1:
             raise HTTPException(status_code=403, detail="Link the Whop identity from an active workspace first.")
         user, org = matches[0]

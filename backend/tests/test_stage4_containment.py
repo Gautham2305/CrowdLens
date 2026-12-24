@@ -30,8 +30,8 @@ async def test_anonymous_surfaces_and_membership():
             # GET /runs/{run_id} still owns this path shape, with no POST handler.
             ("POST", "/api/runs/instant-audit", 405),
             ("GET", f"/api/audit/{uuid4()}", 404),
-            ("GET", "/api/public/companion/unknown", 401),
-            ("POST", "/api/public/companion/unknown/submit", 401),
+            ("GET", "/api/public/companion/unknown", 404),
+            ("POST", "/api/public/companion/unknown/submit", 422),
             ("DELETE", "/api/auth/account", 401),
         ]:
             response = await client.request(method, url, headers={"X-Forwarded-For": "192.0.2.1"})

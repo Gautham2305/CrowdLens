@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.auth.capabilities import record, require_capability
@@ -29,6 +29,7 @@ from backend.app.db.models import (
 )
 from backend.app.orchestrator.admission import get_run_environment
 from backend.app.orchestrator.queue import parse_simple_cron_next
+from backend.app.orchestrator.webhooks import EVENTS, new_secret
 from backend.app.security.ssrf import SSRFBlockedError, validate_and_pin_url
 from backend.app.security.vault import compute_auth_context_hash, encrypt_extra_fields, encrypt_secret
 from backend.app.verification.service import (
@@ -103,9 +104,9 @@ class ScheduleCreateRequest(BaseModel):
 
 
 class WebhookCreateRequest(BaseModel):
-    url: str
-    secret_hmac: str = Field(min_length=8)
-    events: list[str] = Field(default_factory=lambda: ["run.completed", "regression.detected"])
+    url: str = Field(max_length=2048)
+    events: list[Literal["run.completed", "regression.detected"]] = Field(
+        default_factory=lambda: list(EVENTS), min_length=1, max_length=len(EVENTS))
 
 
 class OrgSettingsUpdate(BaseModel):
@@ -581,6 +582,18 @@ async def create_schedule(
     return {"id": str(sched.id), "next_run_at": sched.next_run_at.isoformat()}
 
 
+@router.delete("/projects/{project_id}/schedules/{schedule_id}")
+async def disable_schedule(
+    project_id: uuid.UUID, schedule_id: uuid.UUID, auth: AuthContext = Depends(require_capability("schedule.manage")),
+    db: AsyncSession = Depends(get_tenant_db_for_auth),
+) -> dict[str, bool]:
+    schedule = await db.get(ScheduledRun, schedule_id, with_for_update=True)
+    if not schedule or schedule.org_id != auth.org.id or schedule.project_id != project_id:
+        raise HTTPException(status_code=404, detail="Schedule not found")
+    schedule.enabled = False
+    return {"disabled": True}
+
+
 @router.get("/projects/{project_id}/webhooks")
 async def list_webhooks(
     project_id: uuid.UUID,
@@ -607,16 +620,55 @@ async def create_webhook(
         await asyncio.to_thread(validate_and_pin_url, body.url)
     except SSRFBlockedError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if await db.scalar(select(func.count()).select_from(OutboundWebhook).where(
+            OutboundWebhook.project_id == project_id, OutboundWebhook.enabled.is_(True))) >= 5:
+        raise HTTPException(status_code=409, detail="A project can have five active webhooks.")
+    secret = new_secret()
     wh = OutboundWebhook(
         project_id=project_id,
         org_id=auth.org.id,
         url=body.url,
-        secret_hmac=encrypt_secret(auth.org.id, body.secret_hmac),
-        events=body.events,
+        secret_hmac=encrypt_secret(auth.org.id, secret),
+        events=sorted(set(body.events)),
     )
     db.add(wh)
     await db.flush()
-    return {"id": str(wh.id), "url": wh.url}
+    # The only time the signing secret leaves the vault.
+    return {"id": str(wh.id), "url": wh.url, "events": wh.events, "signing_secret": secret}
+
+
+@router.post("/projects/{project_id}/webhooks/{hook_id}/rotate")
+async def rotate_webhook_secret(
+    project_id: uuid.UUID, hook_id: uuid.UUID, auth: AuthContext = Depends(require_capability("webhook.manage")),
+    db: AsyncSession = Depends(get_tenant_db_for_auth),
+) -> dict[str, str]:
+    hook = await _webhook(db, auth, project_id, hook_id)
+    if not hook.enabled:
+        raise HTTPException(status_code=409, detail="This webhook was revoked.")
+    secret = new_secret()
+    hook.secret_hmac = encrypt_secret(auth.org.id, secret)
+    return {"id": str(hook.id), "signing_secret": secret}
+
+
+@router.get("/projects/{project_id}/webhooks/{hook_id}/deliveries")
+async def list_webhook_deliveries(
+    project_id: uuid.UUID, hook_id: uuid.UUID, auth: AuthContext = Depends(require_capability("project.manage")),
+    db: AsyncSession = Depends(get_tenant_db_for_auth),
+) -> list[dict[str, Any]]:
+    await _webhook(db, auth, project_id, hook_id)
+    rows = await db.execute(text("""
+        SELECT id, event, status, attempts, response_status, last_error, created_at, delivered_at,
+               CASE WHEN status = 'pending' THEN next_attempt_at END AS next_attempt_at
+        FROM public.webhook_deliveries WHERE webhook_id = :hook ORDER BY created_at DESC LIMIT 50"""), {"hook": hook_id})
+    return [{key: value.isoformat() if isinstance(value, datetime) else str(value) if isinstance(value, uuid.UUID) else value
+             for key, value in row.items()} for row in rows.mappings()]
+
+
+async def _webhook(db: AsyncSession, auth: AuthContext, project_id: uuid.UUID, hook_id: uuid.UUID) -> OutboundWebhook:
+    hook = await db.get(OutboundWebhook, hook_id, with_for_update=True)
+    if not hook or hook.org_id != auth.org.id or hook.project_id != project_id:
+        raise HTTPException(status_code=404, detail="Webhook not found")
+    return hook
 
 
 @router.delete("/projects/{project_id}/webhooks/{hook_id}")
@@ -624,10 +676,7 @@ async def revoke_webhook(
     project_id: uuid.UUID, hook_id: uuid.UUID, auth: AuthContext = Depends(require_capability("webhook.manage")),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, bool]:
-    hook = await db.get(OutboundWebhook, hook_id, with_for_update=True)
-    if not hook or hook.org_id != auth.org.id or hook.project_id != project_id:
-        raise HTTPException(status_code=404, detail="Webhook not found")
-    hook.enabled = False
+    (await _webhook(db, auth, project_id, hook_id)).enabled = False
     return {"revoked": True}
 
 

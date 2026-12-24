@@ -6,7 +6,7 @@ import uuid
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from backend.app.auth.service import AuthContext, require_admin
 from backend.app.billing.economics import recent_costs
@@ -38,6 +38,19 @@ async def pending_events(_admin: AuthContext = Depends(require_admin), offset: i
         return {"events": [{"type": r.event_type, "received": r.received_at.isoformat(),
                             "payment_id": r.payment_id, "workspace": r.org_id} for r in rows[:50]],
                 "next_offset": offset + 50 if len(rows) > 50 else None}
+
+
+@router.get("/alerts")
+async def operational_alerts(_admin: AuthContext = Depends(require_admin)) -> dict[str, Any]:
+    """Open conditions first, then the most recent resolved ones."""
+    async with get_service_session("platform") as db:
+        rows = (await db.execute(text("""
+            SELECT code, scope, detail, first_seen_at, last_seen_at, resolved_at FROM public.operational_alerts
+            ORDER BY resolved_at IS NOT NULL, last_seen_at DESC LIMIT 100"""))).mappings().all()
+        closures = (await db.execute(text("""
+            SELECT org_id, state, attempts, last_error, created_at, purge_after FROM public.workspace_closures
+            WHERE state <> 'purged' ORDER BY created_at DESC LIMIT 100"""))).mappings().all()
+    return {"alerts": [dict(row) for row in rows], "closures": [dict(row) for row in closures]}
 
 
 @router.get("/overview")

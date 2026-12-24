@@ -79,6 +79,7 @@ class Organization(Base, TimestampMixin):
     credit_debt: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
     reserved_credits: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     retention_days: Mapped[int] = mapped_column(Integer, default=90, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), default="active", server_default="active", nullable=False)
     owner_user_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
@@ -365,6 +366,7 @@ class Run(Base, TimestampMixin):
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    evidence_expired_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class Persona(Base, TimestampMixin):
@@ -681,4 +683,7 @@ class HumanCompanionTask(Base, TimestampMixin):
     share_token: Mapped[str] = mapped_column(String(96), unique=True, nullable=False, index=True)
     task_title: Mapped[str] = mapped_column(String(240), nullable=False)
     task_instructions: Mapped[str] = mapped_column(Text, nullable=False)
+    # Imported into companion_submissions by migration 019. Kept only for rollback.
     submissions_json: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list, nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

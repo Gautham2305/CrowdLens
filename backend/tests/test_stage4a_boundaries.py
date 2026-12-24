@@ -102,7 +102,7 @@ async def test_companion_parallel_expiry_cap_and_peer(workspaces):
     from datetime import UTC, datetime, timedelta
 
     from backend.app.db.models import HumanCompanionTask
-    from sqlalchemy import select
+    from sqlalchemy import select, text
     client, [(org, _, env, auth), (_, _, _, peer)] = workspaces
     run = (await client.post("/api/runs", headers=auth, json={
         "environment_id": str(env), "agent_count": 1})).raise_for_status().json()
@@ -112,21 +112,24 @@ async def test_companion_parallel_expiry_cap_and_peer(workspaces):
     token = (await client.post(url, headers=auth, json=payload)).raise_for_status().json()["share_token"]
     path = "/api/public/companion/" + token
 
-    async def send(index, headers=auth):
-        return await client.post(path + "/submit", headers=headers, json={
+    client.cookies.clear()
+
+    # The link is the permission (SEC-08): a volunteer has no account. Its limits are what protect the task.
+    async def send(index):
+        return await client.post(path + "/submit", json={
             "participant_label": str(index), "duration_seconds": 10, "completed": True})
-    assert (await send(0, peer)).status_code == 404
-    assert (await client.get(path, headers=peer)).status_code == 404
-    for batch in (0, 50):
-        results = await asyncio.gather(*(send(i) for i in range(batch, batch+50)))
-        assert sorted(r.raise_for_status().json()["submissions_count"] for r in results) == list(range(batch+1,batch+51))
-    assert (await send(101)).status_code == 429
+    accepted = await asyncio.gather(*(send(i) for i in range(50)))
+    assert {r.status_code for r in accepted} == {200}
+    assert [r.status_code for r in await asyncio.gather(*(send(i) for i in range(50, 65)))].count(429) == 5  # 60 an hour per source
     async with get_admin_session() as db:
+        await db.execute(text("UPDATE companion_submissions SET source_digest = 'elsewhere' WHERE org_id = :o"), {"o": org})
+    assert [r.status_code for r in await asyncio.gather(*(send(i) for i in range(60, 105)))].count(429) == 5  # 100 in all
+    async with get_admin_session() as db:
+        assert await db.scalar(text("SELECT count(*) FROM companion_submissions WHERE org_id = :o"), {"o": org}) == 100
         task = await db.scalar(select(HumanCompanionTask).filter_by(org_id=org, share_token=token))
-        assert {row["participant_label"] for row in task.submissions_json} == {str(i) for i in range(100)}
-        task.created_at = datetime.now(UTC) - timedelta(days=8)
+        task.expires_at = datetime.now(UTC) - timedelta(seconds=1)
     assert (await send(0)).status_code == 404
-    assert (await client.get(path, headers=auth)).status_code == 404
+    assert (await client.get(path)).status_code == 404
 
 
 @pytest.mark.asyncio

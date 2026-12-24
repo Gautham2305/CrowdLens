@@ -78,7 +78,7 @@ class Settings(BaseSettings):
     )
 
     app_env: Literal["development", "test", "production"] = "development"
-    service_role: Literal["all", "api", "worker"] = "all"
+    service_role: Literal["all", "api", "worker", "maintenance"] = "all"
     isolate_target_processes: bool = False
     app_base_url: str = "http://localhost:3000"
     api_base_url: str = "http://localhost:8000"
@@ -173,6 +173,11 @@ class Settings(BaseSettings):
     k6_binary_path: str = "k6"
     node_engines_dir: str = "packages/node-engines"
 
+    # Pseudonymised billing records outlive a closed workspace. The period needs the owner's legal confirmation.
+    financial_retention_days: int = Field(default=2555, ge=365, le=3650)
+    # Optional HTTPS endpoint (Slack-compatible JSON) that receives each new operational alert once.
+    alert_webhook_url: str = Field(default="", repr=False)
+
     # Admin bootstrap emails (comma-separated)
     admin_emails: str = ""
 
@@ -257,6 +262,8 @@ class Settings(BaseSettings):
         users = [make_url(url).username for url in urls.values() if url]
         if len(set(users)) != len(users):
             problems.append("each database URL must use its own role")
+        if self.alert_webhook_url and urlsplit(self.alert_webhook_url).scheme != "https":
+            problems.append("ALERT_WEBHOOK_URL must use https")
         if self.inference_micros_per_credit <= 0:
             problems.append("INFERENCE_MICROS_PER_CREDIT must be positive")
         for name in ("max_run_cost_usd", "max_workspace_cost_usd", "max_experiment_budget_usd"):
@@ -304,6 +311,8 @@ class Settings(BaseSettings):
                     ("WHOP_WEBHOOK_SECRET", self.whop_webhook_secret),
                 ))
                 durable_fields.append("session_secret")
+            elif self.service_role == "maintenance":
+                required_non_default.append(("WHOP_API_KEY", self.whop_api_key))
             missing = [k for k, v in required_non_default if not v or "replace_with" in v]
             for field in durable_fields:
                 if field not in self.model_fields_set or len(getattr(self, field)) < 32:

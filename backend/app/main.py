@@ -36,6 +36,7 @@ from backend.app.orchestrator.admission import (
     lock_job_run,
     release_run,
 )
+from backend.app.orchestrator.maintenance import run_forever
 from backend.app.orchestrator.queue import get_job_queue
 from backend.app.orchestrator.recovery import KEY as UNITS_KEY
 from backend.app.orchestrator.recovery import active_claim
@@ -145,17 +146,22 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
     settings.validate_production_readiness()
     logger.info("CrowdLens API configuration %s", settings.fingerprint())
-    if settings.service_role == "worker":
-        raise RuntimeError("The worker uses its dedicated entry point.")
+    if settings.service_role in {"worker", "maintenance"}:
+        raise RuntimeError("This service role uses its dedicated entry point.")
     await get_global_egress_proxy()
     if settings.app_env != "test":
         get_inbox_service().start_smtp()
+    halt, upkeep = asyncio.Event(), None
     q = get_job_queue()
     q.register_handler("execute_run", _handle_execute_run)
     q.register_handler("trigger_scheduled_run", _handle_scheduled_trigger)
     if settings.app_env != "test" and settings.service_role == "all":
         q.start_background()
+        upkeep = asyncio.create_task(run_forever(halt))
     yield
+    halt.set()
+    if upkeep:
+        await upkeep
     await q.stop_background()
     get_inbox_service().stop_smtp()
     await get_browser_pool().shutdown()

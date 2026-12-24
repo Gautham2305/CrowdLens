@@ -8,7 +8,8 @@ from uuid import UUID
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.auth import run_grant
 from backend.app.auth.capabilities import require_capability
@@ -21,6 +22,7 @@ from backend.app.auth.service import (
     exchange_google_code,
     generate_pkce_pair,
     get_current_auth,
+    get_tenant_db_for_auth,
     hash_session_token,
     revoke_session,
     set_session_cookie,
@@ -256,7 +258,7 @@ async def create_run_token(
     session: str | None = Cookie(default=None, alias=SESSION_COOKIE_NAME),
 ) -> dict[str, object]:
     if not session:
-        raise HTTPException(403, "Interactive workspace sign-in required outside sealed evaluation.")
+        raise HTTPException(403, "A run token needs an interactive sign-in.")
     async with get_tenant_session(auth.org.id) as db:
         env = await db.get(Environment, body.environment_id)
         if env is None:
@@ -286,9 +288,24 @@ async def logout(
     return {"logged_out": True}
 
 
+class CloseWorkspaceRequest(BaseModel):
+    confirm_name: str = Field(max_length=200)
+
+
 @router.delete("/account")
 async def delete_account(
+    body: CloseWorkspaceRequest,
     response: Response,
     auth: AuthContext = Depends(require_capability("workspace.delete")),
-) -> dict[str, bool]:
-    raise HTTPException(status_code=409, detail="Deletion requires subscription and retention review.")
+    db: AsyncSession = Depends(get_tenant_db_for_auth),
+) -> dict[str, object]:
+    """Close the workspace now. Cancellation at the provider and erasure continue in the background."""
+    if body.confirm_name.strip() != auth.org.name.strip():
+        raise HTTPException(status_code=422, detail="Enter the workspace name exactly to confirm.")
+    result = await db.scalar(text("SELECT public.cl_close_workspace(:session)"), {"session": auth.session_id})
+    if result == "stale":
+        raise HTTPException(status_code=403, detail="Sign in again, then close the workspace within 15 minutes.")
+    if result != "accepted":
+        raise HTTPException(status_code=409, detail="This workspace cannot be closed from this session.")
+    response.delete_cookie(SESSION_COOKIE_NAME, path="/", secure=get_settings().app_env == "production")
+    return {"closing": True, "financial_records_kept_days": get_settings().financial_retention_days}

@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
 import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select, tuple_
+from sqlalchemy import select, text, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.agent.runtime import interview_persona
@@ -35,7 +36,7 @@ from backend.app.db.models import (
     Persona,
     Run,
 )
-from backend.app.db.session import get_tenant_session
+from backend.app.db.session import get_db_dependency, get_tenant_session
 from backend.app.detectors.load import compile_har_to_k6, run_authorized_load_test
 from backend.app.evidence.confirmation import publication_v2, summary_v2
 from backend.app.evidence.native_review import apply_review
@@ -109,6 +110,7 @@ class RunLoadRequest(BaseModel):
 class CompanionCreateRequest(BaseModel):
     task_title: str = Field(min_length=3, max_length=240)
     task_instructions: str = Field(min_length=10, max_length=2000)
+    expires_in_days: int = Field(default=7, ge=1, le=30)
 
 
 class CompanionSubmitRequest(BaseModel):
@@ -239,11 +241,16 @@ async def get_run_detail(
             row["disposition"] == disposition for row in labels.values()
         )
 
+    if run.evidence_expired_at:
+        # The recorded totals outlive the evidence. Absent rows must not read as a clean result.
+        summary["finding_counts"] = (run.summary_json or {}).get("finding_counts")
+
     return {
         "id": str(run.id),
         "project_id": str(run.project_id),
         "environment_id": str(run.environment_id),
         "status": run.status,
+        "evidence_expired_at": run.evidence_expired_at.isoformat() if run.evidence_expired_at else None,
         "mode": run.mode,
         "agent_count": run.agent_count,
         "concurrency": run.concurrency,
@@ -510,6 +517,8 @@ async def export_run_report(
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> Response:
     detail = await get_run_detail(run_id=run_id, auth=auth, db=db)
+    if detail["evidence_expired_at"]:
+        raise HTTPException(status_code=410, detail="The evidence of this run has expired under the workspace's retention setting.")
     env = (await db.execute(select(Environment).where(Environment.id == uuid.UUID(detail["environment_id"])))).scalar_one()
     entry_url = env.base_url
     findings = detail["findings"]
@@ -658,48 +667,67 @@ async def create_human_companion_task(
         share_token=token,
         task_title=body.task_title,
         task_instructions=body.task_instructions,
+        expires_at=datetime.now(UTC) + timedelta(days=body.expires_in_days),
     )
     db.add(task)
     await db.flush()
-    return {"share_token": token, "share_url": f"{get_settings().app_base_url}/companion/{token}"}
+    return {"id": str(task.id), "share_token": token, "share_url": f"{get_settings().app_base_url}/companion/{token}",
+            "expires_at": task.expires_at.isoformat()}
 
 
-@router.get("/api/public/companion/{share_token}")
-async def get_human_companion_task(
-    share_token: str,
+@router.get("/api/runs/{run_id}/human-companion")
+async def list_human_companion_tasks(
+    run_id: uuid.UUID,
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
-) -> dict[str, Any]:
-    task = await _companion_task(db, auth.org.id, share_token, lock=False)
-    return {
-        "task_title": task.task_title,
-        "task_instructions": task.task_instructions,
-        "submissions_count": len(task.submissions_json),
-    }
+) -> list[dict[str, Any]]:
+    """What volunteers reported. This is human testimony and stays separate from measured findings."""
+    tasks = (await db.scalars(select(HumanCompanionTask).where(
+        HumanCompanionTask.run_id == run_id, HumanCompanionTask.org_id == auth.org.id,
+    ).order_by(HumanCompanionTask.created_at.desc()).limit(50))).all()
+    rows = (await db.execute(text("""SELECT task_id, payload, created_at FROM public.companion_submissions
+        WHERE task_id = ANY(:tasks) ORDER BY created_at"""), {"tasks": [task.id for task in tasks]})).all()
+    now = datetime.now(UTC)
+    return [{
+        "id": str(task.id), "task_title": task.task_title, "task_instructions": task.task_instructions,
+        "expires_at": task.expires_at.isoformat() if task.expires_at else None,
+        "open": task.revoked_at is None and task.expires_at is not None and task.expires_at > now,
+        "submissions": [{**payload, "submitted_at": created.isoformat()} for owner, payload, created in rows if owner == task.id],
+    } for task in tasks]
 
 
-async def _companion_task(db: AsyncSession, org_id: uuid.UUID, token: str, *, lock: bool) -> HumanCompanionTask:
-    query = select(HumanCompanionTask).where(
-        HumanCompanionTask.share_token == token,
-        HumanCompanionTask.org_id == org_id,
-        HumanCompanionTask.created_at > func.clock_timestamp() - timedelta(days=7),
-    )
-    task = await db.scalar(query.with_for_update() if lock else query)
-    if task is None:
+@router.delete("/api/runs/{run_id}/human-companion/{task_id}")
+async def revoke_human_companion_task(
+    run_id: uuid.UUID, task_id: uuid.UUID, auth: AuthContext = Depends(require_capability("companion.manage")),
+    db: AsyncSession = Depends(get_tenant_db_for_auth),
+) -> dict[str, bool]:
+    task = await db.get(HumanCompanionTask, task_id, with_for_update=True)
+    if not task or task.org_id != auth.org.id or task.run_id != run_id:
         raise HTTPException(status_code=404, detail="Companion task not found")
-    return task
+    task.revoked_at = task.revoked_at or datetime.now(UTC)
+    return {"revoked": True}
+
+
+# The link itself is the permission: it opens one task, expires, can be revoked and accepts bounded rows only.
+@router.get("/api/public/companion/{share_token}")
+async def get_human_companion_task(share_token: str, db: AsyncSession = Depends(get_db_dependency)) -> dict[str, Any]:
+    row = (await db.execute(text("SELECT * FROM public.cl_companion(:token)"), {"token": share_token[:96]})).mappings().one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Companion task not found")
+    return {"task_title": row["title"], "task_instructions": row["instructions"], "submissions_count": row["submissions"]}
 
 
 @router.post("/api/public/companion/{share_token}/submit")
 async def submit_human_companion_task(
-    share_token: str,
-    body: CompanionSubmitRequest,
-    auth: AuthContext = Depends(get_current_auth),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    share_token: str, body: CompanionSubmitRequest, request: Request, db: AsyncSession = Depends(get_db_dependency),
 ) -> dict[str, Any]:
-    task = await _companion_task(db, auth.org.id, share_token, lock=True)
-    if len(task.submissions_json) >= 100:
-        raise HTTPException(status_code=429, detail="Companion task is full.")
-    submission = {**body.model_dump(), "submitted_at": datetime.now(UTC).isoformat()}
-    task.submissions_json = [*task.submissions_json, submission]
-    return {"recorded": True, "submissions_count": len(task.submissions_json)}
+    # A keyed daily digest limits one source without storing its address.
+    source = f"{datetime.now(UTC):%Y-%m-%d}:{request.client.host if request.client else ''}"
+    digest = hmac.new(get_settings().session_secret.encode(), source.encode(), hashlib.sha256).hexdigest()
+    result = await db.scalar(text("SELECT public.cl_companion_submit(:token, :source, CAST(:payload AS jsonb))"), {
+        "token": share_token[:96], "source": digest, "payload": body.model_dump_json()})
+    if result in {"full", "throttled"}:
+        raise HTTPException(status_code=429, detail="This companion task is not accepting more submissions now.")
+    if result != "recorded":
+        raise HTTPException(status_code=404, detail="Companion task not found")
+    return {"recorded": True}

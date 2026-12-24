@@ -517,6 +517,9 @@ async def _apply_whop_billing_observation(
     if not one_time and not membership_id:
         return finish("pending_reconciliation")
     row.org_id = org_id
+    if await db.scalar(select(Organization.status).where(Organization.id == org_id)) != "active":
+        # Money arrived for a workspace that is closing. An operator decides whether to refund it.
+        return finish("pending_reconciliation")
     await grant_credits(
         db, org_id=org_id, delta=credits, entry_type="grant_topup" if one_time else "grant_subscription",
         reference_id=f"whop_pay:{payment_id}", description=f"Verified Whop payment for {plan_slug}.",

@@ -147,6 +147,46 @@ services:
     volumes:
       - artifacts_prod:/app/artifacts
 
+  maintenance:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    command: ["python", "-m", "backend.app.orchestrator.maintenance"]
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,time,sys; sys.exit(int(time.time()-os.stat('/tmp/crowdlens-maintenance-alive').st_mtime > 60))"]
+      interval: 15s
+      timeout: 4s
+      retries: 3
+      start_period: 45s
+    restart: unless-stopped
+    init: true
+    environment:
+      <<: *runtime-environment
+      SERVICE_ROLE: maintenance
+      DATABASE_ADMIN_URL: ${DATABASE_ADMIN_URL:?Set the control role DSN}
+      WHOP_API_KEY: ${WHOP_API_KEY:?Set the payment provider key}
+      WHOP_COMPANY_ID: ${WHOP_COMPANY_ID:?Set the payment provider company}
+      WHOP_ENV: ${WHOP_ENV:-production}
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+      FINANCIAL_RETENTION_DAYS: ${FINANCIAL_RETENTION_DAYS:-2555}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 512m
+    volumes:
+      - artifacts_prod:/app/artifacts
+
   web:
     build:
       context: .

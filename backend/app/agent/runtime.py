@@ -17,6 +17,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from backend.app.agent.completion import matches_visible_name, normalize_visible_text
 from backend.app.agent.journey import (
+    STALLED_LIMIT,
+    UNPRODUCTIVE_LIMIT,
     Action,
     Evidence,
     EvidenceKind,
@@ -26,7 +28,9 @@ from backend.app.agent.journey import (
     page_context,
 )
 from backend.app.agent.observations import ObservedControl, unnamed_controls
+from backend.app.agent.termination import Termination
 from backend.app.appintel.explorer import detect_bot_challenge
+from backend.app.appintel.operators import shows
 from backend.app.browser.capabilities import reads as observe_grants
 from backend.app.browser.network import origin_response, resource_identity
 from backend.app.browser.pool import BrowserSessionSpec, ManagedBrowserSession, get_browser_pool
@@ -151,6 +155,9 @@ async def walk_keyboard_focus(page, selector, observed_url):
     raise ValueError("Keyboard target unreachable within 50 Tabs")
 
 
+MAX_PANELS, MAX_PRESSES, MAX_OFFERED = 14, 14, 44
+
+
 def bound_observe_actions(obs, journey: Journey, policy_ctx: PolicyContext, allowed_actions: list[str],
                           *, include_inspection: bool = False, focused_index: int | None = None,
                           include_sections: bool = False,
@@ -175,12 +182,13 @@ def bound_observe_actions(obs, journey: Journey, policy_ctx: PolicyContext, allo
         return not (state and journey.exhausted(state, "activate", element_identity(context, element.css, element.role)))
 
     if include_inspection:
-        for el in [el for el in obs.elements if el.panel_control and not el.disabled and available(el)][:8]:
+        panels = sorted((el for el in obs.elements if el.panel_control and not el.disabled and available(el)), key=lambda e: not e.in_viewport)
+        for el in panels[:MAX_PANELS]:
             check = ProposedAction("click", obs.url, el.name, el.role, observed_panel_control=True)
             if "click" in allowed_actions and evaluate_action(check, policy_ctx).allowed:
                 actions[f"panel_{el.index}"] = (el.name[:90], {"action_type": "click", "element_index": el.index})
         presses = [el for el in obs.elements if effects_contained(el) and not el.panel_control and not el.disabled and available(el)]
-        for el in sorted(presses, key=lambda item: not item.in_viewport)[:8]:
+        for el in sorted(presses, key=lambda item: not item.in_viewport)[:MAX_PRESSES]:
             check = ProposedAction("click", obs.url, el.name, el.role, effects_contained=True)
             if "click" in allowed_actions and evaluate_action(check, policy_ctx).allowed:
                 actions[f"press_{el.index}"] = (el.name[:90], {"action_type": "click", "element_index": el.index})
@@ -195,12 +203,12 @@ def bound_observe_actions(obs, journey: Journey, policy_ctx: PolicyContext, allo
                                       element_role=element.role, target_is_external_link=True)
             if permitted_document(link) and evaluate_action(proposed, policy_ctx).allowed:
                 actions[f"open_{element.index}"] = (element.name[:90], {"action_type": "click", "element_index": element.index})
-                if len(actions) >= 19:
+                if len(actions) >= (MAX_OFFERED if include_inspection else 19):
                     break
     else:
         actions["tab"] = ("Advance keyboard focus", {"action_type": "press_key", "key_name": "Tab"})
         if include_inspection:
-            for el in [e for e in obs.elements if e.index != focused_index and not e.disabled and (e.href or operable(e))][:16]:
+            for el in [e for e in obs.elements if e.index != focused_index and not e.disabled and (e.href or operable(e))][:28]:
                 if not state or not journey.exhausted(state, "Tab", element_identity(context, el.css, el.role)):
                     actions[f"tab_to_{el.index}"] = (f"Tab to {el.name[:60]}", {"action_type": "press_key", "key_name": "Tab", "element_index": el.index})
         focused = next((element for element in obs.elements if element.index == focused_index), None)
@@ -343,6 +351,7 @@ class AgentSessionOutcome:
     memory: dict[str, Any]
     abandonment_cause: str | None
     har_path: str | None = None
+    termination: Termination = "unverified_finish"
     trace_path: str | None = None
     video_path: str | None = None
     blocked_reason: str | None = None
@@ -404,7 +413,7 @@ def verify_postconditions(
                   for rule in postconditions)
     kinds = {rule.get("type") for rule in postconditions if rule.get("value", "").strip()}
     measured_navigation = "url_exact" in kinds and bool(kinds & {
-        "heading_exact", "visible_role_name", "control_panel", "viewport_heading", "viewport_role_name",
+        "heading_exact", "visible_role_name", "control_panel", "viewport_heading", "viewport_role_name", "revealed",
     })
     if require_task_evidence and not (literal or measured_navigation):
         return False, "The mission has no explicit task completion evidence."
@@ -436,6 +445,8 @@ def verify_postconditions(
                     return False, "The visible panel has no table."
             elif normalize_visible_text(expected) not in normalize_visible_text(controls[0].panel_text):
                 return False, "The visible panel does not contain the required evidence."
+        if ctype == "revealed" and not shows(obs, cval):
+            return False, "The revealed content is not on the page."
         if ctype == "text_contains" and normalize_visible_text(cval) not in normalize_visible_text(obs.visible_text):
             return False, f"Expected page text to contain '{cval}'"
         if ctype == "text_contains_any":
@@ -449,7 +460,7 @@ def verify_postconditions(
                            r.get("outcome", "http_failure") == "http_failure"]
             if server_errs:
                 return False, f"Encountered HTTP {server_errs[0]['status']} on {server_errs[0]['url']}"
-        if ctype not in {"url_contains", "url_exact", "heading_exact", "visible_role_name", "control_panel", "viewport_heading", "viewport_role_name", "text_contains", "text_contains_any",
+        if ctype not in {"url_contains", "url_exact", "heading_exact", "visible_role_name", "control_panel", "viewport_heading", "viewport_role_name", "revealed", "text_contains", "text_contains_any",
                          "no_console_errors", "http_status_ok"}:
             return False, "The mission uses an unsupported completion predicate."
     return True, "All independent postconditions verified."
@@ -475,13 +486,13 @@ def verify_journey_completion(
                 return True, "Verified newly rendered content for the activated fragment link."
         return verified, reason
     task_rules = [rule for rule in postconditions if rule.get("type") in
-                  {"text_contains", "url_exact", "heading_exact", "visible_role_name", "control_panel", "viewport_heading", "viewport_role_name"}]
+                  {"text_contains", "url_exact", "heading_exact", "visible_role_name", "control_panel", "viewport_heading", "viewport_role_name", "revealed"}]
     section_rules = [rule for rule in task_rules if rule["type"] == "viewport_heading"]
     if section_rules:
         observed = [action.label for action in journey.actions if action.intent == "inspect_text"
                     and action.effect == "observation" and action.outcome == "observed"
                     and action.result_context == page_context(current.url)]
-        if initial.url != current.url or not all(matches_visible_name(rule["value"], observed) for rule in section_rules):
+        if not all(matches_visible_name(rule["value"], observed) for rule in section_rules):
             return False, "No executed inspection observed the named section."
         return True, reason
     if verify_postconditions(task_rules, initial, session, require_task_evidence=True)[0]:
@@ -500,13 +511,59 @@ def verify_journey_completion(
                 return False, "The named control did not establish the witnessed panel."
         if initial.url == current.url:
             return True, reason
-    effects = {"navigation"} if any(rule["type"] == "url_exact" for rule in task_rules) else {"navigation", "content"}
+    kinds = {rule["type"] for rule in task_rules}
+    # A reveal is content that some action put there. Arriving at the page that hosts it proves nothing.
+    effects = {"content"} if "revealed" in kinds else {"navigation"} if "url_exact" in kinds else {"navigation", "content"}
     if not any(action.outcome == "changed" and action.intent not in {"inspect_text", "wait_for", "finish", "scroll", "Tab", "Shift+Tab"}
                and ((not require_attested_effect and action.effect is None)
                     or (action.effect in effects and action.result_context == page_context(current.url)))
                for action in journey.actions):
         return False, "No executed interaction established the task evidence."
     return True, reason
+
+
+class WorkflowProgress:
+    """Establish each outcome of a workflow in order. A later outcome cannot stand in for an earlier one."""
+
+    def __init__(self, mission) -> None:
+        self.stages = [*mission.milestones, mission.postconditions]
+        self.goals = mission.stage_goals or [mission.goal_description]
+        self.reached: list[dict[str, Any]] = []
+        self._baseline: PageObservation | None = None
+        self._first_action = 0
+
+    @property
+    def index(self) -> int:
+        return len(self.reached)
+
+    @property
+    def current_goal(self) -> str:
+        return self.goals[min(self.index, len(self.goals) - 1)]
+
+    @property
+    def current_rules(self) -> list[dict[str, str]]:
+        return self.stages[min(self.index, len(self.stages) - 1)]
+
+    def advance(self, initial: PageObservation, current: PageObservation, session: ManagedBrowserSession, journey: Journey,
+                step: int, *, require_attested_effect: bool) -> tuple[bool, str]:
+        reason = "The workflow is already complete."
+        while self.index < len(self.stages):
+            rules = self.stages[self.index]
+            verified, reason = verify_journey_completion(rules, self._baseline or initial, current, session,
+                                                         journey.since(self._first_action), require_attested_effect=require_attested_effect)
+            if not verified and self.index:
+                # One action can establish two outcomes. Both must still be absent from the first observation.
+                verified, reason = verify_journey_completion(rules, initial, current, session, journey,
+                                                             require_attested_effect=require_attested_effect)
+            if not verified:
+                return False, reason
+            self.reached.append({"stage": self.index + 1, "step": step, "context": page_context(current.url),
+                                 "state": current.inference_observation_id})
+            self._baseline, self._first_action = current, len(journey.actions)
+        return True, reason
+
+    def record(self) -> dict[str, Any]:
+        return {"total": len(self.stages), "reached": self.reached}
 
 
 def fragment_objective(postconditions: list[dict[str, str]], url: str) -> tuple[str | None, str | None]:
@@ -628,10 +685,11 @@ async def run_persona_session(
     outcome_text = "Finished mission steps"
     outcome_verified = False
     exploration_quota = persona.mission.exploration_sections_required
-    section_goal = bool(exploration_quota) or bool(persona.mission.objective_contract and any(
-        condition.type == "viewport_heading" for condition in persona.mission.objective_contract.completion
-    ))
+    section_goal = bool(exploration_quota) or any(
+        rule["type"] == "viewport_heading" for stage in [*persona.mission.milestones, persona.mission.postconditions] for rule in stage)
     initial_observation: PageObservation | None = None
+    workflow = WorkflowProgress(persona.mission)
+    termination: Termination | None = None
     completion_reason: str | None = None
     initially_met_external_check = False
     abandonment_cause: str | None = None
@@ -671,20 +729,20 @@ async def run_persona_session(
                 recorded_actions=[],
                 memory={"load_documents": sess.resources.eligible_documents(initial_observation.url) if initial_observation and not extra_secrets and mode == "load" else [],
                 "episodic": []},
-                abandonment_cause="Entry URL unreachable",
+                abandonment_cause="Entry URL unreachable", termination="entry_unreachable",
             )
         measured_latency_ms += int((time.perf_counter() - t_nav0) * 1000)
 
         for step_idx in range(1, persona.mission.max_steps + 1):
             if cancel_check and await cancel_check():
-                status = "cancelled"
+                status, termination = "cancelled", "cancelled"
                 outcome_text = "Cancelled by user or spend cap"
                 break
 
             html = await page.content()
             bot = detect_bot_challenge(html, await page.title())
             if bot:
-                status = "blocked"
+                status, termination = "blocked", "bot_challenge"
                 blocked_reason = f"Bot challenge encountered ({bot}); never bypassed."
                 outcome_text = blocked_reason
                 break
@@ -703,17 +761,18 @@ async def run_persona_session(
                     valid_start = obs.url == contract.start_url and verify_postconditions(
                         [condition.model_dump() for condition in contract.start_conditions], obs, sess)[0]
                     if not valid_start:
-                        status = "blocked"
+                        status, termination = "blocked", "start_state_changed"
                         blocked_reason = "The witnessed starting state did not match the admitted objective."
                         outcome_text = blocked_reason
                         break
                 if isolated_completion_check:
                     initially_met_external_check = await isolated_completion_check(page)
             elif unified_intelligence and not isolated_completion_check and persona.mission.objective_kind == "navigation":
-                verified, reason = verify_journey_completion(persona.mission.postconditions, initial_observation, obs, sess, journey,
-                                                             require_attested_effect=contract is not None)
+                verified, reason = workflow.advance(initial_observation, obs, sess, journey, step_idx,
+                                                    require_attested_effect=contract is not None)
                 if verified:
                     status, outcome_verified, completion_reason = "completed", True, reason
+                    termination = "goal_verified"
                     verified_observation = obs
                     outcome_text = f"Verified completion: {reason}"
                     observed_scope_ids.add(fingerprint(obs.url))
@@ -746,15 +805,17 @@ async def run_persona_session(
                 frustration = min(1.5, frustration + 0.15)
             visited_sigs.append(obs.state_signature)
 
-            if journey.stalled_decisions >= 5:
+            if journey.not_progressing:
                 if sum(bool(step.action_payload.get("policy_limited")) for step in steps[-5:]) >= 3:
                     # The site was never allowed to answer, so this says nothing about the site.
-                    status = "blocked"
+                    status, termination = "blocked", "read_only_boundary"
                     blocked_reason = "The read-only boundary refused the requests this journey depends on."
                     outcome_text = blocked_reason
                     break
-                status = "abandoned"
-                abandonment_cause = "No new content or destination after five ineffective decisions."
+                status, termination = "abandoned", "no_progress"
+                abandonment_cause = ("No new content or destination after five ineffective decisions."
+                                     if journey.stalled_decisions >= STALLED_LIMIT else
+                                     f"Looked around for {UNPRODUCTIVE_LIMIT} decisions without reaching anything new.")
                 outcome_text = abandonment_cause
                 break
 
@@ -765,7 +826,7 @@ async def run_persona_session(
                 or (modeled_human_ms / 1000.0) > bp.patience.max_modeled_seconds
                 or backtracks > bp.patience.max_backtracks
             ):
-                status = "abandoned"
+                status, termination = "abandoned", "patience_exhausted"
                 abandonment_cause = (
                     f"Mechanical patience exhausted (frustration={frustration:.2f}, "
                     f"failed_actions={failed_actions}, modeled_sec={modeled_human_ms / 1000:.1f}s)"
@@ -915,8 +976,12 @@ async def run_persona_session(
                                                   recovery=context_memory["recovery"],
                                                   evidence=[item["reference"] for item in context_memory["evidence"][-5:]])
                             if unified_intelligence:
-                                action_context["persona"].update(role=persona.mission.user_role,
-                                                                 motivation=persona.mission.user_motivation)
+                                action_context["persona"].update(role=persona.mission.user_role, motivation=persona.mission.user_motivation,
+                                                                 expertise=bp.domain_expertise, caution=bp.risk_aversion,
+                                                                 price_sensitivity=bp.price_sensitivity)
+                                if len(workflow.goals) > 1:
+                                    action_context["workflow"] = {"current_goal": workflow.current_goal,
+                                                                  "finished": workflow.index, "total": len(workflow.goals)}
                             if quality_first and not assistance_attempted and len(offered) >= 8 and not extra_secrets:
                                 assistance_attempted = True
                                 try:
@@ -972,13 +1037,13 @@ async def run_persona_session(
                                                 input_tokens=receipt.input_tokens, output_tokens=receipt.output_tokens,
                                                 attempt_id=receipt.attempt_id)
                 except BudgetExceededError:
-                    status = "failed"
+                    status, termination = "failed", "allowance_exhausted"
                     outcome_text = "The inference admission or spending gate closed for this persona."
                     break
                 except StructuredOutputError as exc:
                     if route and exc.correlation.get("attempt_id"):
                         model_routes[-1]["attempt_id"] = exc.correlation["attempt_id"]
-                    status = "failed"
+                    status, termination = "failed", "invalid_model_response"
                     outcome_text = "Planner response failed schema validation. No action was executed."
                     planner_issue = {"step": step_idx, "schema": exc.schema, "issues": exc.issues,
                                      "run_id": run_id, "session_id": session_id, "persona_id": persona.id,
@@ -1029,18 +1094,18 @@ async def run_persona_session(
                         episodic_memory.append("Additional distinct visible section evidence is required.")
                         continue
                     outcome_text = "Exploratory coverage reached."
-                    status = "completed"
+                    status, termination = "completed", "exploration_finished"
                     break
                 if isolated_completion_check:
                     ok = (not initially_met_external_check and any(action.outcome == "changed" for action in journey.actions)
                           and await isolated_completion_check(page))
                     reason = "Isolated browser predicate passed." if ok else "The independent browser predicate has not passed."
                 else:
-                    ok, reason = verify_journey_completion(persona.mission.postconditions, initial_observation, obs, sess, journey,
-                                                          require_attested_effect=persona.mission.objective_contract is not None)
+                    ok, reason = workflow.advance(initial_observation, obs, sess, journey, step_idx,
+                                                  require_attested_effect=persona.mission.objective_contract is not None)
                 completion_reason = reason
                 if ok:
-                    status = "completed"
+                    status, termination = "completed", "goal_verified"
                     outcome_text = f"Verified completion: {reason}"
                     outcome_verified = True
                     verified_observation = obs
@@ -1052,7 +1117,7 @@ async def run_persona_session(
                 break
 
             if proposal.action_type == "abandon":
-                status = "abandoned"
+                status, termination = "abandoned", "gave_up"
                 abandonment_cause = proposal.rationale
                 outcome_text = f"Agent abandoned: {proposal.rationale}"
                 break
@@ -1259,14 +1324,14 @@ async def run_persona_session(
             fragment_context = None
             if (mode == "observe" and intent == "activate" and link and effect == "content" and outcome == "changed"
                     and not restricted and len(sess.page_errors) == err_before):
-                destination, heading = fragment_objective(persona.mission.postconditions, page.url)
+                destination, heading = fragment_objective(workflow.current_rules, page.url)
                 if destination == link and heading and not matches_visible_name(heading, obs.headings):
                     with contextlib.suppress(PlaywrightError):
                         observed = await capture_observation(page, include_screenshot=False, extra_secrets=extra_secrets)
                         if observed.url == url_before and matches_visible_name(heading, observed.headings):
                             fragment_context = page_context(destination)
             journey.record(Action(step_idx, context, state_before, state_after, intent, element, label, outcome,
-                                  effect, page_context(page.url), fragment_context))
+                                  effect, page_context(page.url), fragment_context, fingerprint(focus_after, viewport_after)))
             loc_bundle = build_locator_bundle(target_el) if target_el else {}
             recorded_actions.append(
                 RecordedStepAction(
@@ -1353,12 +1418,17 @@ async def run_persona_session(
             steps.append(step_rec)
             if step_callback:
                 await step_callback(step_rec)
+        else:
+            termination = "step_limit"
 
         if status == "completed" and persona.mission.objective_kind == "exploration":
             observed_sections = len(journey.explored_sections())
             if not exploration_quota or observed_sections < exploration_quota:
                 status = "abandoned"
                 abandonment_cause = "Insufficient exploratory evidence."
+                termination = "unverified_finish" if termination == "exploration_finished" else termination
+            else:
+                termination = "exploration_finished"
             outcome_verified = False
             outcome_text = f"Exploration inspected {observed_sections} distinct sections against a target of {exploration_quota}. Excluded from journey successes."
             completion_reason = outcome_text
@@ -1370,14 +1440,15 @@ async def run_persona_session(
                       and await isolated_completion_check(page))
                 reason = "Isolated browser predicate passed." if ok else "The independent browser predicate has not passed."
             else:
-                ok, reason = verify_journey_completion(persona.mission.postconditions, initial_observation, final_obs, sess, journey,
-                                                      require_attested_effect=persona.mission.objective_contract is not None)
+                ok, reason = workflow.advance(initial_observation, final_obs, sess, journey, len(steps),
+                                              require_attested_effect=persona.mission.objective_contract is not None)
             completion_reason = reason
             if not ok:
                 status = "failed"
             outcome_verified = ok
             if ok:
                 verified_observation = final_obs
+                termination = "goal_verified"
             outcome_text = reason
 
     har_str = str(sess.har_path) if sess.har_path and sess.har_path.exists() else None
@@ -1435,12 +1506,14 @@ async def run_persona_session(
                 "action_history": [asdict(action) for action in journey.actions],
                 "browser_evidence": [asdict(evidence) for evidence in journey.evidence.values()],
                 "planner_issue": planner_issue, "completion_reason": completion_reason, "model_routing": model_routes,
-                "completion_evidence": completion_evidence},
+                "completion_evidence": completion_evidence, "milestones": workflow.record(),
+                "termination": termination or "unverified_finish"},
         abandonment_cause=abandonment_cause,
         har_path=har_str,
         trace_path=str(trace_p) if trace_p.exists() else None,
         video_path=str(video_files[0]) if video_files else None,
         blocked_reason=blocked_reason,
+        termination=termination or "unverified_finish",
     )
 
 

@@ -15,7 +15,7 @@ MODALITIES: tuple[Modality, ...] = ("pointer", "touch", "keyboard_only", "ax_tre
 
 class ObjectiveCondition(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
-    type: Literal["url_exact", "heading_exact", "visible_role_name", "control_panel", "viewport_heading", "viewport_role_name"]
+    type: Literal["url_exact", "heading_exact", "visible_role_name", "control_panel", "viewport_heading", "viewport_role_name", "revealed"]
     value: str = Field(min_length=1, max_length=2048)
 
     @model_validator(mode="after")
@@ -24,6 +24,10 @@ class ObjectiveCondition(BaseModel):
             role, _, name = self.value.partition("|")
             if not role.strip() or not name.strip():
                 raise ValueError("A role and its observable name are required.")
+        if self.type == "revealed":
+            kind, _, name = self.value.partition("|")
+            if not kind.strip() or not name.strip() or "|" in name:
+                raise ValueError("Revealed evidence requires a kind and the exact text that appeared.")
         if self.type == "control_panel":
             role, separator, rest = self.value.partition("|")
             name, marker, expected = rest.partition("|")
@@ -40,13 +44,15 @@ class ObjectiveCondition(BaseModel):
 class ObjectiveContract(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
     id: str = Field(min_length=1, max_length=80)
-    goal: str = Field(min_length=5, max_length=360)
+    goal: str = Field(min_length=5, max_length=900)
     start_url: str = Field(min_length=1, max_length=2048)
     kind: Literal["journey", "exploration"]
-    feasibility: Literal["witnessed_link", "witnessed_control", "witnessed_section", "observed_surface", "independently_specified"]
+    feasibility: Literal["witnessed_link", "witnessed_control", "witnessed_section", "witnessed_operator", "observed_surface", "independently_specified"]
     complexity: Literal["simple", "moderate", "complex"] | None = None
     start_conditions: tuple[ObjectiveCondition, ...] = Field(default=(), max_length=4)
     completion: tuple[ObjectiveCondition, ...] = Field(default=(), max_length=4)
+    # Outcomes that must be established, in order, before the completion counts.
+    milestones: tuple[tuple[ObjectiveCondition, ...], ...] = Field(default=(), max_length=2)
     compatible_modalities: tuple[Modality, ...] = Field(default=MODALITIES, min_length=1, max_length=4)
     authorization: Literal["read_only_navigation"] = "read_only_navigation"
 
@@ -55,18 +61,24 @@ class ObjectiveContract(BaseModel):
         kinds = {rule.type for rule in self.completion}
         destinations = [rule.value for rule in self.completion if rule.type == "url_exact"]
         if self.kind == "journey":
-            named_evidence = {"heading_exact", "visible_role_name", "control_panel", "viewport_heading", "viewport_role_name"}
+            named_evidence = {"heading_exact", "visible_role_name", "control_panel", "viewport_heading", "viewport_role_name", "revealed"}
+            for stage in self.milestones:
+                rules = {rule.type for rule in stage}
+                if "url_exact" not in rules or not rules & named_evidence:
+                    raise ValueError("Each milestone requires a destination and named observable evidence.")
             if self.feasibility == "observed_surface" or len(destinations) != 1 or not kinds & named_evidence:
                 raise ValueError("A journey requires a feasible destination and named observable completion state.")
-            if destinations[0] == self.start_url and not kinds & {"control_panel", "viewport_heading"}:
+            if destinations[0] == self.start_url and not self.milestones and not kinds & {"control_panel", "viewport_heading", "revealed"}:
                 raise ValueError("A navigation journey must establish a new destination.")
             if self.feasibility == "witnessed_control" and "control_panel" not in kinds:
                 raise ValueError("A witnessed control requires independently observable panel evidence.")
+            if self.feasibility == "witnessed_operator" and "revealed" not in kinds:
+                raise ValueError("A witnessed operator requires the evidence it revealed.")
             if self.feasibility == "witnessed_section" and ("viewport_heading" not in kinds or destinations[0] != self.start_url):
                 raise ValueError("A witnessed section requires an in-page viewport transition.")
             if {"viewport_heading", "control_panel"} <= kinds:
                 raise ValueError("Section and panel evidence must use distinct journey contracts.")
-        elif self.completion or self.feasibility != "observed_surface":
+        elif self.completion or self.milestones or self.feasibility != "observed_surface":
             raise ValueError("Exploration cannot claim a verified journey completion.")
         if any(rule.type == "url_exact" and rule.value != self.start_url for rule in self.start_conditions):
             raise ValueError("The starting predicates contradict the entry URL.")
@@ -85,7 +97,8 @@ class ObjectiveContract(BaseModel):
             raise ValueError("A required journey cannot be filled by exploration.")
         if modality not in self.compatible_modalities:
             raise ValueError("The objective is incompatible with the persona's input modality.")
-        for url in (self.start_url, self.destination):
+        stages = [rule.value for stage in self.milestones for rule in stage if rule.type == "url_exact"]
+        for url in (self.start_url, *stages, self.destination):
             if url is None:
                 continue
             if not destination_in_scope(url, policy.allowed_origins) or not evaluate_action(

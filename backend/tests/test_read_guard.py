@@ -192,6 +192,7 @@ async def visit(labels, scope):
         persona, = await generate_persona_population(discovery=discovery, agent_count=1)
         persona.behavioral_profile.input_modality = "pointer"
         persona.mission.max_steps = len(labels) + 1
+        persona.mission.objective_kind = None  # The script decides when to stop, not a goal that a press happens to meet.
         visitor = ScriptedVisitor(*labels)
         outcome = await run_persona_session(
             run_id=options["run_id"], org_id=options["org_id"], session_id=str(uuid4()), persona=persona, app_brief_summary="",

@@ -19,6 +19,7 @@ from sqlalchemy import select
 from backend.app.agent.journey import fingerprint, page_context
 from backend.app.agent.objectives import ObjectiveContract
 from backend.app.agent.runtime import AgentSessionOutcome, CandidateFinding, run_persona_session
+from backend.app.agent.termination import SITE_OUTCOMES, seat_summary
 from backend.app.appintel.explorer import DiscoveryResult, discover_application, route_family
 from backend.app.billing.ledger import settle_run_credits
 from backend.app.browser.pool import get_browser_pool
@@ -71,7 +72,7 @@ from backend.app.orchestrator.queue import get_job_queue
 from backend.app.orchestrator.recovery import KEY as UNITS_KEY
 from backend.app.orchestrator.recovery import EngineResult, ObserveUnits, current_claim
 from backend.app.orchestrator.webhooks import queue_event
-from backend.app.personas.generator import build_coverage_map, generate_persona_population
+from backend.app.personas.generator import build_coverage_map, generate_persona_population, population_coverage
 from backend.app.reporting.exporters import diff_findings_against_baseline
 from backend.app.security.http_client import http_origin
 from backend.app.security.policy_gate import EnvironmentMode
@@ -618,7 +619,7 @@ async def execute_full_run(
                         status="failed", outcome="Interrupted before checkpoint. No action or inference was retried.",
                         outcome_verified=False, frustration_score=0.0, modeled_human_ms=0, measured_latency_ms=0,
                         steps=[], candidate_findings=[], recorded_actions=[], memory={"interrupted": True},
-                        abandonment_cause=None,
+                        abandonment_cause=None, termination="interrupted",
                     )
                     await checkpoint_session(interrupted)
                     return interrupted
@@ -630,7 +631,7 @@ async def execute_full_run(
                         status="failed", outcome="No authorized, witnessed journey could be assigned.",
                         outcome_verified=False, frustration_score=0.0, modeled_human_ms=0,
                         measured_latency_ms=0, steps=[], candidate_findings=[], recorded_actions=[],
-                        memory={}, abandonment_cause=None,
+                        memory={}, abandonment_cause=None, termination="no_objective",
                     )
                 else:
                     with persona_wallet(persona.id):
@@ -641,7 +642,7 @@ async def execute_full_run(
                     status="failed", outcome="The inference admission or spending gate closed for this persona.",
                     outcome_verified=False, frustration_score=0.0, modeled_human_ms=0,
                     measured_latency_ms=0, steps=[], candidate_findings=[], recorded_actions=[],
-                    memory={"inference_admission_closed": True}, abandonment_cause=None,
+                    memory={"inference_admission_closed": True}, abandonment_cause=None, termination="allowance_exhausted",
                 )
             except (BrowserCapacityError, BrowserError):
                 outcome = AgentSessionOutcome(
@@ -649,11 +650,12 @@ async def execute_full_run(
                     status="failed", outcome="The persona's browser session became unavailable.",
                     outcome_verified=False, frustration_score=0.0, modeled_human_ms=0,
                     measured_latency_ms=0, steps=[], candidate_findings=[], recorded_actions=[],
-                    memory={"browser_failure": True}, abandonment_cause=None,
+                    memory={"browser_failure": True}, abandonment_cause=None, termination="browser_unavailable",
                 )
             if persona.mission.assignment_status:
                 outcome.memory["objective_assignment"] = {"status": persona.mission.assignment_status,
                                                            "failure": persona.mission.assignment_failure}
+            outcome.memory.setdefault("termination", outcome.termination)
             await checkpoint_session(outcome)
             return outcome
 
@@ -1069,7 +1071,8 @@ async def execute_full_run(
                 org_id=org_id,
                 run_id=run_id,
                 credits_reserved=credits_reserved,
-                credits_consumed=sum(outcome.status in {"completed", "abandoned"} for outcome in agent_outcomes),
+                # A seat is charged when the application decided its result. A seat that we could not run is free.
+                credits_consumed=sum(outcome.termination in SITE_OUTCOMES for outcome in agent_outcomes),
             )
 
         was_cancelled = run_row.cancel_requested
@@ -1084,6 +1087,9 @@ async def execute_full_run(
                                      else "deterministic_intake" if unified else "deterministic_preview" if preview else None),
             "objective_assignments": {status: sum(persona.mission.assignment_status == status for persona in personas)
                                       for status in ("master", "repaired", "unrecoverable")},
+            "cohort": seat_summary(agent_outcomes, len(personas)),
+            "persona_coverage": population_coverage(personas),
+            "operator_discovery": discovery.app_model.get("operator_discovery"),
             "journey_analytics": journey_analytics,
             "engine_execution": engine_execution,
             "recovered_observe_units": resumed,

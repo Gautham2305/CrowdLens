@@ -6,6 +6,8 @@ import contextlib
 import hashlib
 import re
 from collections import Counter, deque
+from dataclasses import replace
+from itertools import count
 from typing import Any
 from urllib.parse import urldefrag, urljoin, urlparse, urlsplit
 
@@ -14,6 +16,8 @@ from pydantic import BaseModel, Field
 
 from backend.app.agent.completion import normalize_visible_text
 from backend.app.appintel.intelligence import IntelligenceMode, build_intelligence
+from backend.app.appintel.operators import SECONDS as OPERATOR_SECONDS
+from backend.app.appintel.operators import explore_operators
 from backend.app.browser.capabilities import reads
 from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
 from backend.app.detectors.semantic_states import DISCLOSURES_JS, open_native_disclosure
@@ -501,6 +505,11 @@ async def discover_application(
                             (element.role, element.name) for element in obs.elements
                             if element.role in {"slider", "spinbutton"} and element.name and not element.is_sensitive
                         ][:4]
+                        state["named_fields"] = [
+                            (element.role, element.name) for element in obs.elements
+                            if element.role in {"textbox", "searchbox", "combobox"} and element.name
+                            and not element.is_sensitive and not element.is_payment
+                        ][:12]
                     if unified_intelligence and urlsplit(obs.url).fragment:
                         state["fragment_heading"] = await page.evaluate("""() => {
                             let fragment;
@@ -594,6 +603,17 @@ async def discover_application(
 
         read_limits = sess.resources.refusals()
 
+    operators, operator_meta = [], {"presses": 0, "revealed": 0}
+    if unified_intelligence and mode == "observe" and not extra_secrets and states_by_sig:
+        attempts = count(1)
+
+        def fresh_session():
+            return pool.open_session(replace(spec, session_id=f"op{next(attempts)}_{run_id[:8]}", action_documents=None))
+
+        operators, operator_meta = await explore_operators(
+            fresh_session, list(states_by_sig.values()), policy_ctx, contained=scope is not None,
+            seconds=30.0 if is_instant_audit else OPERATOR_SECONDS)
+
     states_list = list(states_by_sig.values())
     if not states_list:
         raise RuntimeError(f"Failed to load entry URL {entry_url}: {blocked_routes}")
@@ -636,7 +656,8 @@ async def discover_application(
         "payment_providers": sorted(fingerprint["payment_providers"]),
         "frameworks": sorted(fingerprint["frameworks"]),
     }
-    graph = {"states": states_list, "edges": edges, "read_limits": read_limits}
+    graph = {"states": states_list, "edges": edges, "read_limits": read_limits,
+             "operators": [operator.model_dump() for operator in operators], "operator_discovery": operator_meta}
     if intelligence_mode != "legacy":
         persona_slots = None
         if unified_intelligence:
@@ -647,7 +668,7 @@ async def discover_application(
         intelligence = await build_intelligence(
             intelligence_mode, states_list, edges, bool(fingerprint["has_auth_flow"]), llm_gateway,
             run_id=run_id, org_id=org_id, extra_secrets=extra_secrets, budget_cap=budget_cap,
-            quality_first=quality_first, layout_png=layout_png, persona_slots=persona_slots,
+            quality_first=quality_first, layout_png=layout_png, persona_slots=persona_slots, operators=operators,
         )
         graph["intelligence"] = intelligence.model_dump()
         if intelligence.advisory_status == "accepted" and intelligence.interpretation:

@@ -9,6 +9,8 @@ from dataclasses import asdict, dataclass
 from typing import Literal
 from urllib.parse import urlsplit
 
+STALLED_LIMIT = 5
+UNPRODUCTIVE_LIMIT = 12
 EvidenceKind = Literal["unnamed_control", "ineffective_activation"]
 
 
@@ -58,6 +60,8 @@ class Action:
     effect: Literal["navigation", "content", "focus", "viewport", "observation", "none"] | None = None
     result_context: str | None = None
     fragment_destination_context: str | None = None
+    # Digest of scroll position and focus after a view-only action. It tells a new view from a repeated one.
+    view: str | None = None
 
 
 class Journey:
@@ -67,7 +71,10 @@ class Journey:
         self._attempts: Counter[tuple[str, str, str]] = Counter()
         self._visits: Counter[str] = Counter()
         self._transitions: set[tuple[str, str, str, str]] = set()
+        self._views: set[tuple[str, str]] = set()
         self.stalled_decisions = 0
+        # Consecutive decisions of any kind that led to no new destination, content or section.
+        self.unproductive = 0
 
     def record(self, action: Action) -> None:
         self.actions.append(action)
@@ -76,19 +83,31 @@ class Journey:
         if (action.outcome == "changed" and action.effect in {"content", "navigation"}
                 and transition not in self._transitions):
             self._transitions.add(transition)
-            self.stalled_decisions = 0
+            self.stalled_decisions = self.unproductive = 0
         elif action.intent == "inspect_text" and action.outcome == "observed":
             already_seen = any(previous.intent == action.intent and previous.context == action.context
                                and previous.label == action.label for previous in self.actions[:-1])
             self.stalled_decisions = self.stalled_decisions + 1 if already_seen else 0
+            self.unproductive = self.unproductive + 1 if already_seen else 0
         elif action.intent in {"activate", "back", "wait_for", "finish", "report_issue"} or action.outcome == "blocked":
             self.stalled_decisions += 1
+            self.unproductive += 1
+        else:
+            # Scrolling and moving focus are how a person looks around. Repeating the same view is not.
+            view = (action.after, action.view or f"{action.intent}:{action.element}")
+            self.stalled_decisions += view in self._views or action.outcome in {"unchanged", "failed"}
+            self._views.add(view)
+            self.unproductive += 1
         repeated_view_only = (action.intent == "activate" and action.before == action.after
                               and action.effect in {"focus", "viewport"})
         if action.outcome in {"failed", "unchanged"} or repeated_view_only:
             self._attempts[action.before, action.intent, action.element] += 1
         if action.outcome != "blocked":
             self._visits[action.before] += 1
+
+    @property
+    def not_progressing(self) -> bool:
+        return self.stalled_decisions >= STALLED_LIMIT or self.unproductive >= UNPRODUCTIVE_LIMIT
 
     def exhausted(self, state: str, intent: str, element: str) -> bool:
         return self._attempts[state, intent, element] >= 2
@@ -101,6 +120,11 @@ class Journey:
     def find(self, reference: str | None, kind: EvidenceKind | None) -> Evidence | None:
         evidence = self.evidence.get(reference or "")
         return evidence if evidence and evidence.kind == kind else None
+
+    def since(self, position: int) -> Journey:
+        view = Journey()
+        view.actions = self.actions[position:]
+        return view
 
     def explored_sections(self) -> list[str]:
         return sorted({fingerprint(a.context, a.label.casefold().strip()) for a in self.actions

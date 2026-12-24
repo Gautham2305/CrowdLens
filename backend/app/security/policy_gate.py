@@ -69,6 +69,9 @@ class ProposedAction:
     is_credential_handle: bool = False
     target_is_external_link: bool = False
     observed_panel_control: bool = False
+    # Set only while the owner's read scope refuses every state-changing request at the network boundary.
+    # Labels can still deny the press. They never permit it.
+    effects_contained: bool = False
 
 
 @dataclass(frozen=True)
@@ -113,7 +116,7 @@ def classify_action_risk(action: ProposedAction, ctx: PolicyContext) -> ActionRi
     if ctx.mode == "observe":
         if action.action_type == "click" and (
             not action.target_is_external_link or action.element_role != "link"
-        ) and not action.observed_panel_control:
+        ) and not action.observed_panel_control and not action.effects_contained:
             return ActionRisk.SUBMIT
         if action.action_type == "press_key" and action.element_label not in {"Tab", "Shift+Tab"} and not (
             action.observed_panel_control and action.element_role == "tab" and action.element_label in {"ArrowRight", "ArrowLeft"}
@@ -151,8 +154,10 @@ def classify_action_risk(action: ProposedAction, ctx: PolicyContext) -> ActionRi
     if ACCOUNT_MUTATION_KEYWORDS.search(combined_text):
         return ActionRisk.ACCOUNT_MUTATION
 
-    if action.is_form_submit or (
-        action.action_type == "click" and action.element_role in {"button", "submit"} and not action.observed_panel_control
+    contained = action.effects_contained and ctx.mode == "observe"
+    if (action.is_form_submit and not contained) or (
+        action.action_type == "click" and action.element_role in {"button", "submit"}
+        and not action.observed_panel_control and not contained
     ):
         return ActionRisk.SUBMIT
 

@@ -30,6 +30,13 @@ LOCAL_CONTROL_JS = """el => !el.closest('form,a,[contenteditable],[inert],[aria-
     (el.matches('details > summary:first-of-type') ||
      el.matches('button[type=button],button:not([type]),[role=button],[role=menuitem],[role=tab],[role=option],[role=combobox]'))"""
 
+# Any control a visitor could press. The request boundary decides what pressing it may do.
+PRESSABLE_JS = """el => !el.closest('[contenteditable],[inert],[aria-disabled=true]') && !el.matches(':disabled,[download]') &&
+    !el.closest('form')?.querySelector('input[type=password],[autocomplete^=cc-]') &&
+    (el.matches('button,summary,input[type=button],input[type=submit],input[type=checkbox],input[type=radio]') ||
+     el.matches('[role=button],[role=menuitem],[role=tab],[role=option],[role=switch],[role=checkbox],[role=radio]') &&
+     !el.matches('a[href]:not([href^="#"]):not([href^="javascript:"])'))"""
+
 EXTRACT_ELEMENTS_JS = """
 (pendingSelector) => {
   const interactiveSelector = [
@@ -143,6 +150,7 @@ EXTRACT_ELEMENTS_JS = """
       panel_text: panelVisible ? (panel.innerText || '').trim().slice(0, 1200) : '',
       panel_has_table: panelVisible && (panel.matches('table,[role=table]') || [...panel.querySelectorAll('table,[role=table]')].some(isVisible)),
       panel_control: !isSensitive && (""" + LOCAL_CONTROL_JS + """)(el),
+      pressable: !isSensitive && (""" + PRESSABLE_JS + """)(el),
       type: typeAttr,
       href: el.getAttribute('href') || '',
       test_id: el.getAttribute('data-testid') || '',
@@ -260,6 +268,7 @@ class InteractiveElement:
     landmark: str = ""
     focused: bool = False
     panel_control: bool = False
+    pressable: bool = False
     panel_visible: bool = False
     panel_text: str = ""
     panel_has_table: bool = False

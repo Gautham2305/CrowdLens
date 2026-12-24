@@ -217,6 +217,7 @@ class Environment(Base, TimestampMixin):
     sandbox_attestation_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     allowed_third_party_origins: Mapped[list[str]] = mapped_column(JSONB, default=list, nullable=False)
     observe_read_paths: Mapped[list[str]] = mapped_column(JSONB, default=list, nullable=False)
+    observe_scope: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict, nullable=False)
 
 
 class DomainVerification(Base, TimestampMixin):

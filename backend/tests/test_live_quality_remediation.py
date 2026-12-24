@@ -8,7 +8,7 @@ from backend.app.agent.journey import Action, Journey, page_context
 from backend.app.agent.runtime import verify_journey_completion
 from backend.app.appintel.explorer import route_family
 from backend.app.appintel.intelligence import destination_heading
-from backend.app.browser import pool
+from backend.app.browser import guard
 from backend.app.browser.network import ResourceJournal, browser_failure, origin_response
 from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
 from backend.app.detectors.functional import run_functional_engine
@@ -136,8 +136,8 @@ async def test_real_browser_keeps_denial_and_invalid_bytes_out_of_site_findings(
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     entry = "http://127.0.0.1:8765/"
-    in_scope = pool.destination_in_scope
-    monkeypatch.setattr(pool, "destination_in_scope", lambda url, *scope: not url.endswith("/denied") and in_scope(url, *scope))
+    in_scope = guard.destination_in_scope
+    monkeypatch.setattr(guard, "destination_in_scope", lambda url, *scope: not url.endswith("/denied") and in_scope(url, *scope))
     run = str(uuid4())
     try:
         stats = {}

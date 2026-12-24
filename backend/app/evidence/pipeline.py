@@ -16,7 +16,12 @@ from pydantic import BaseModel, Field
 
 from backend.app.agent.journey import element_identity, fingerprint, page_context
 from backend.app.agent.observations import ObservedControl, unnamed_controls
-from backend.app.agent.runtime import CandidateFinding, activate_observed_control
+from backend.app.agent.runtime import (
+    CandidateFinding,
+    activate_observed_control,
+    effects_contained,
+    operable,
+)
 from backend.app.browser.network import usable_document
 from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
 from backend.app.browser.replay import RecordedStepAction, replay_recorded_steps
@@ -210,10 +215,11 @@ async def run_three_x_replay(
                     if not el or el.disabled or el.is_sensitive or el.is_payment:
                         return False
                     link = urljoin(observed.url, el.href) if el.tag == "a" and el.href else None
-                    if not link and not el.panel_control:
+                    if not link and not operable(el):
                         return False
                     if not evaluate_action(ProposedAction("click", link or observed.url, el.name, el.role,
-                        target_is_external_link=bool(link), observed_panel_control=el.panel_control), policy).allowed:
+                        target_is_external_link=bool(link), observed_panel_control=el.panel_control,
+                        effects_contained=effects_contained(el)), policy).allowed:
                         return False
                     if link and link != step.expected_url_after:
                         return False

@@ -1,5 +1,6 @@
 """Browser-side resource evidence with explicit attribution at the trusted route gate."""
 
+import re
 from collections import deque
 from dataclasses import dataclass
 from hashlib import sha256
@@ -22,6 +23,7 @@ class ResourceEvent:
     outcome: str
     status: int | None = None
     method: str | None = None
+    reason: str | None = None
 
     @property
     def site_failure(self) -> bool:
@@ -34,10 +36,11 @@ class ResourceJournal:
         self._events: deque[ResourceEvent] = deque(maxlen=4096)
         self.position = 0
 
-    def add(self, url: str, resource_type: str, outcome: str, status: int | None = None, method: str | None = None) -> ResourceEvent:
+    def add(self, url: str, resource_type: str, outcome: str, status: int | None = None, method: str | None = None,
+            reason: str | None = None) -> ResourceEvent:
         self.position += 1
         event = ResourceEvent(self.position, resource_identity(url), redact_evidence_url(url, self._secrets),
-                              resource_type, outcome, status, method)
+                              resource_type, outcome, status, method, reason)
         self._events.append(event)
         return event
 
@@ -58,6 +61,23 @@ class ResourceJournal:
             return {"testing_limitation": True, "reason": "restricted_or_unknown_layout_inputs"}
         return {}
 
+    def caused_by_refusal(self, error: str) -> bool:
+        """A script that reports a failed request after we refused one is describing our boundary, not a defect."""
+        return bool(re.search(r"failed to fetch|networkerror|load failed|network request failed|err_blocked", error, re.IGNORECASE)
+                    and any(event.reason for event in self._events))
+
+    def refusals(self) -> list[dict[str, object]]:
+        """Summarize what the read-only boundary refused, so an owner can see and widen the scope."""
+        groups: dict[tuple[str, str, str, str], int] = {}
+        for event in self._events:
+            if event.reason:
+                parts = urlsplit(event.url)
+                path = re.sub(r"/(?:\d+|[0-9a-fA-F-]{16,})(?=/|$)", "/:id", parts.path or "/")
+                key = event.reason, parts.netloc, path[:160], event.resource_type
+                groups[key] = groups.get(key, 0) + 1
+        return [{"reason": reason, "host": host, "path": path, "type": kind, "count": count}
+                for (reason, host, path, kind), count in sorted(groups.items(), key=lambda item: -item[1])[:60]]
+
     def since(self, after: int) -> tuple[ResourceEvent, ...]:
         return tuple(event for event in self._events if event.sequence > after)
 
@@ -68,6 +88,8 @@ class ResourceJournal:
 
 
 def browser_failure(error: str) -> str:
+    if "BLOCKED_BY_CLIENT" in error:
+        return "policy_rejected"
     if "ERR_ABORTED" in error:
         return "browser_cancelled"
     if any(value in error for value in ("TIMED_OUT", "ERR_CONNECTION_", "ERR_NETWORK_CHANGED", "ERR_NAME_NOT_RESOLVED")):

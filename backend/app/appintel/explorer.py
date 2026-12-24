@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 
 from backend.app.agent.completion import normalize_visible_text
 from backend.app.appintel.intelligence import IntelligenceMode, build_intelligence
+from backend.app.browser.capabilities import reads
 from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
 from backend.app.detectors.semantic_states import DISCLOSURES_JS, open_native_disclosure
 from backend.app.llm.gateway import LLMGateway
@@ -326,6 +327,7 @@ async def discover_application(
     if bounded:
         max_states = min(max_states, 24)
 
+    scope = reads.get()
     async with pool.open_session(spec) as sess:
         page = sess.page
         while (queue or deferred) and len(states_by_sig) < max_states and len(visited_urls) < max_states * 2:
@@ -347,6 +349,9 @@ async def discover_application(
                                                       element_label=discovered_label), policy_ctx)
             if not decision.allowed:
                 blocked_routes.append({"url": norm_url, "reason": decision.reason})
+                continue
+            if scope is not None and (refused := scope.refusal(norm_url)):
+                blocked_routes.append({"url": redact_evidence_url(norm_url, extra_secrets), "reason": f"read_scope:{refused}"})
                 continue
             if len(visited_urls) and len(visited_urls) % 10 == 0:
                 await page.close()
@@ -587,6 +592,8 @@ async def discover_application(
                 finally:
                     await page.close()
 
+        read_limits = sess.resources.refusals()
+
     states_list = list(states_by_sig.values())
     if not states_list:
         raise RuntimeError(f"Failed to load entry URL {entry_url}: {blocked_routes}")
@@ -629,7 +636,7 @@ async def discover_application(
         "payment_providers": sorted(fingerprint["payment_providers"]),
         "frameworks": sorted(fingerprint["frameworks"]),
     }
-    graph = {"states": states_list, "edges": edges}
+    graph = {"states": states_list, "edges": edges, "read_limits": read_limits}
     if intelligence_mode != "legacy":
         persona_slots = None
         if unified_intelligence:

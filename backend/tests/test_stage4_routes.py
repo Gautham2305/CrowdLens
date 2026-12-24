@@ -15,6 +15,8 @@ ROUTES = {
     "POST /api/environments/{env_id}/verify/check": "environment.verify",
     "DELETE /api/environments/{env_id}/verification": "environment.verify",
     "POST /api/environments/{env_id}/sandbox-attest": "environment.attest",
+    "PUT /api/environments/{env_id}/scope": "environment.scope",
+    "POST /api/environments/{env_id}/scope/preview": "project.manage",
     "POST /api/environments/{env_id}/load-authorizations": "load.authorize",
     "GET /api/environments/{env_id}/credentials": "get_current_auth",
     "POST /api/environments/{env_id}/credentials": "credential.manage",

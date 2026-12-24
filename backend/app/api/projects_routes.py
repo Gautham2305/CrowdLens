@@ -8,12 +8,13 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.app.auth.capabilities import require_capability
+from backend.app.auth.capabilities import record, require_capability
 from backend.app.auth.service import AuthContext, get_current_auth, get_tenant_db_for_auth
 from backend.app.billing.entitlements import require_access
 from backend.app.db.models import (
@@ -54,6 +55,21 @@ class EnvironmentCreate(BaseModel):
     base_url: str
     mode: Literal["observe", "standard", "sandbox", "load"] = "observe"
     allowed_third_party_origins: list[str] = Field(default_factory=list, max_length=0)
+
+
+class ObserveScope(BaseModel):
+    """What the owner attests can be read without changing anything."""
+    model_config = {"extra": "forbid"}
+
+    prefixes: list[str] = Field(default_factory=list, max_length=64)
+    exclusions: list[str] = Field(default_factory=list, max_length=128)
+    asset_hosts: list[str] = Field(default_factory=list, max_length=64)
+    graphql_paths: list[str] = Field(default_factory=list, max_length=8)
+
+
+class ObserveScopeUpdate(ObserveScope):
+    read_paths: list[str] = Field(default_factory=list, max_length=256)
+    attested: Literal[True]
 
 
 class VerifyInitRequest(BaseModel):
@@ -206,6 +222,7 @@ async def get_project(
                 **await _effective_access(db, e),
                 "allowed_third_party_origins": e.allowed_third_party_origins,
                 "observe_read_paths": e.observe_read_paths,
+                "observe_scope": ObserveScope(**e.observe_scope).model_dump(),
             }
             for e in envs
         ],
@@ -243,6 +260,47 @@ async def create_environment(
     db.add(env)
     await db.flush()
     return {"id": str(env.id), "name": env.name, "origin_host": env.origin_host, "mode": env.mode}
+
+
+async def _verified_environment(db: AsyncSession, env_id: uuid.UUID) -> Environment:
+    env = await db.get(Environment, env_id, with_for_update=True)
+    if not env:
+        raise HTTPException(status_code=404, detail="Environment not found")
+    if not await has_current_authority(db, env):
+        raise HTTPException(status_code=403, detail="Verify domain ownership before choosing what CrowdLens may read.")
+    return env
+
+
+@router.put("/environments/{env_id}/scope")
+async def set_observe_scope(
+    env_id: uuid.UUID, body: ObserveScopeUpdate,
+    auth: AuthContext = Depends(require_capability("environment.scope")),
+    db: AsyncSession = Depends(get_tenant_db_for_auth),
+) -> dict[str, Any]:
+    from backend.app.browser.capabilities import read_scope
+    env = await _verified_environment(db, env_id)
+    options = body.model_dump(include=set(ObserveScope.model_fields))
+    try:
+        read_scope(env.base_url, body.read_paths, options)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    env.observe_scope = options
+    env.observe_read_paths = body.read_paths
+    await record(db, auth, "environment.scope_changed", "environment", str(env.id), {**options, "read_paths": body.read_paths})
+    return {"observe_scope": options, "observe_read_paths": body.read_paths}
+
+
+@router.post("/environments/{env_id}/scope/preview")
+async def preview_observe_scope(
+    env_id: uuid.UUID, auth: AuthContext = Depends(require_capability("project.manage")),
+    db: AsyncSession = Depends(get_tenant_db_for_auth),
+) -> dict[str, Any]:
+    from backend.app.verification.scope_preview import preview_scope
+    env = await _verified_environment(db, env_id)
+    try:
+        return await preview_scope(env.base_url)
+    except (SSRFBlockedError, ValueError, httpx.HTTPError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc) or "The entry page could not be read.") from exc
 
 
 @router.post("/environments/{env_id}/verify/init")

@@ -41,6 +41,7 @@ from backend.app.orchestrator.recovery import KEY as UNITS_KEY
 from backend.app.orchestrator.recovery import active_claim
 from backend.app.orchestrator.runner import execute_full_run
 from backend.app.security.egress_proxy import get_global_egress_proxy
+from backend.app.verification.service import has_current_authority
 
 logger = logging.getLogger("crowdlens")
 
@@ -82,6 +83,7 @@ async def _handle_execute_run(job: DurableJob) -> None:
             if coordination not in ("legacy", "deterministic", "sonnet") or (coordination != "legacy" and env.mode != "observe"):
                 raise HTTPException(status_code=409, detail="The job coordination mode is no longer eligible.")
             settings = get_settings()
+            verified = await has_current_authority(db, env)
             if coordination == "sonnet" and (settings.unified_intelligence or not settings.enable_orchestration_adviser):
                 raise HTTPException(status_code=403, detail="The orchestration adviser is disabled.")
             if settings.unified_intelligence and env.mode == "observe":
@@ -98,9 +100,8 @@ async def _handle_execute_run(job: DurableJob) -> None:
         if not resume:
             run.started_at = datetime.now(UTC)
         run_id = run.id
-    from backend.app.browser.capabilities import approved_reads, authorized_reads
-    grants = (approved_reads(env.base_url, env.observe_read_paths)
-              if run.mode == "observe" and settings.app_env == "production" else None)
+    from backend.app.browser.capabilities import authorized_reads, run_scope
+    grants = run_scope(env, verified=verified)
     with active_claim(current), authorized_reads(grants):
         if coordination == "legacy":
             await execute_full_run(run_id, org_id=job.org_id)

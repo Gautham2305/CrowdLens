@@ -9,21 +9,20 @@ from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 import psutil
 from playwright.async_api import Browser, BrowserContext, CDPSession, Page, Playwright
 from playwright.async_api import Error as BrowserError
 
-from backend.app.browser.capabilities import reads
+from backend.app.browser.capabilities import NOTHING, reads
 from backend.app.browser.driver import browser_environment, start_browser_driver
+from backend.app.browser.guard import NO_SPECULATION, ReadGuard, is_static
 from backend.app.browser.network import ResourceJournal, browser_failure, origin_response, resource_identity
 from backend.app.browser.resources import BrowserSlots
 from backend.app.config import get_settings
 from backend.app.security.egress_proxy import EgressScopePolicy, get_global_egress_proxy, isolated_egress_proxy
 from backend.app.security.process_sandbox import PROXY_PORT, target_process_isolation_required
 from backend.app.security.redactor import redact_evidence_url, redact_text
-from backend.app.security.ssrf import destination_in_scope
 
 
 @dataclass
@@ -69,7 +68,35 @@ class ManagedBrowserSession:
     proxy_challenges: int = 0
     _closed: bool = False
 
+    async def settle(self, *, quiet: float = 0.3, limit: float = 4.0) -> bool:
+        """Wait for the effects of an interaction. A page's load state never becomes busy again after a click."""
+        loop = asyncio.get_running_loop()
+        deadline, since, seen = loop.time() + limit, loop.time(), self._activity
+        while loop.time() < deadline:
+            await asyncio.sleep(0.05)
+            if self._inflight or self._activity != seen:
+                since, seen = loop.time(), self._activity
+            elif loop.time() - since >= quiet:
+                return True
+        return False
+
     async def attach_observers(self) -> None:
+        # Streams stay open by design and say nothing about whether the page has settled.
+        def started(req) -> None:
+            self._activity += 1
+            if req.resource_type not in {"eventsource", "websocket", "media", "ping"}:
+                self._inflight.add(req)
+
+        def ended(req) -> None:
+            self._activity += 1
+            self._inflight.discard(req)
+
+        self._inflight.clear()
+        self.page.on("request", started)
+        self.page.on("requestfinished", ended)
+        self.page.on("requestfailed", ended)
+        self.page.on("framenavigated", lambda _: setattr(self, "_activity", self._activity + 1))
+
         def failed(req) -> None:
             recorded = self._denied.pop(req, None)
             outcome = recorded or browser_failure(req.failure or "")
@@ -107,6 +134,8 @@ class ManagedBrowserSession:
         self.page.on("response", response)
 
     _denied: dict[Any, str] = field(default_factory=dict, repr=False)
+    _inflight: set[Any] = field(default_factory=set, repr=False)
+    _activity: int = 0
 
 
 class BoundedBrowserPool:
@@ -220,11 +249,16 @@ class BoundedBrowserPool:
         try:
             await self.check_memory_headroom()
             settings = get_settings()
+            scope = reads.get() if spec.read_only else None
+            if spec.read_only and scope is None and settings.app_env == "production":
+                scope = NOTHING
             policy = EgressScopePolicy(
                 run_id=spec.run_id,
                 primary_hosts=set(spec.allowed_primary_hosts),
-                third_party_allowlist=set(spec.allowed_third_party_hosts),
+                third_party_allowlist=set(spec.allowed_third_party_hosts) | (scope.asset_hosts if scope else set()),
             )
+            # Browser-wide interception needs a browser that no other session shares.
+            guarded = spec.read_only and spec.engine == "chromium"
             if isolated:
                 proxy, proxy_socket = await cleanup.enter_async_context(isolated_egress_proxy(policy))
                 driver = await start_browser_driver(proxy_socket)
@@ -235,8 +269,12 @@ class BoundedBrowserPool:
             else:
                 proxy = await get_global_egress_proxy()
                 proxy.register_run(policy)
-                browser = await self._get_browser(spec.engine)
-                browser_acquired = True
+                if guarded:
+                    browser = await self._launch(await self._ensure_playwright(), spec.engine, isolated=False)
+                    cleanup.push_async_callback(browser.close)
+                else:
+                    browser = await self._get_browser(spec.engine)
+                    browser_acquired = True
                 proxy_port = proxy.port
             har_path = temp_dir / "session.har" if spec.record_har and allow_raw_capture else None
             video_dir = str(temp_dir / "video") if spec.record_video and allow_raw_capture else None
@@ -264,76 +302,62 @@ class BoundedBrowserPool:
 
             context = await browser.new_context(**ctx_kwargs)
             resources = ResourceJournal(spec.extra_secrets)
-            grants = reads.get()
-            if spec.read_only and settings.app_env == "production" and grants is None:
-                grants = frozenset()
+            guard = ReadGuard(scope, policy.primary_hosts | policy.third_party_allowlist, resources)
             denied: dict[Any, str] = {}
+            if guarded:
+                await guard.attach(browser)
 
-            async def refuse(route: Any, outcome: str) -> None:
+            async def refuse(route: Any, reason: str) -> None:
                 req = route.request
                 if len(denied) >= 4096:
                     denied.pop(next(iter(denied)))
-                denied[req] = outcome
                 # Record before abort so absence of a browser callback cannot promote a denial.
-                resources.add(req.url, req.resource_type, outcome)
-                await route.abort("blockedbyclient")
+                denied[req] = guard.deny(req.url, req.method, req.resource_type, reason)
+                # An aborted navigation leaves the visitor on the page it started from.
+                await route.abort("aborted" if req.resource_type == "document" else "blockedbyclient")
 
-            # Secondary route guard for non-HTTP schemes & strict origin checks inside Playwright too
             async def _route_guard(route: Any) -> None:
                 req = route.request
-                if spec.read_only and req.method not in {"GET", "HEAD", "OPTIONS"}:
-                    await refuse(route, "policy_rejected")
+                if not spec.read_only:
+                    reason = None if req.url.lower().startswith(("ws://", "wss://")) else \
+                        ReadGuard(None, guard.hosts, resources).refusal(req.url, "GET", req.resource_type)
+                    await (refuse(route, reason) if reason else route.continue_())
                     return
-                if grants is not None and (req.method != "GET" or req.url not in grants):
-                    await refuse(route, "policy_rejected")
+                guard.armed = spec.action_documents is not None
+                body = req.post_data_buffer if req.method == "POST" and scope is not None else None
+                if reason := guard.refusal(req.url, req.method, req.resource_type, body):
+                    await refuse(route, reason)
                     return
-                url_lower = req.url.lower()
-                if url_lower.startswith(("data:image/", "blob:", "about:blank")):
-                    await route.continue_()
-                    return
-                if not url_lower.startswith(("http://", "https://", "ws://", "wss://")):
-                    await refuse(route, "policy_rejected")
-                    return
-                if spec.read_only and spec.action_documents is not None:
-                    # Allow new documents only when the executor has admitted that exact target.
-                    # A handler cannot turn an image into an arbitrary GET. Retain this gate for
-                    # delayed callbacks and newly opened pages.
-                    document = req.resource_type == "document" and req.url in spec.action_documents
-                    if document:
+                if spec.action_documents is not None and not req.url.lower().startswith(("data:image/", "blob:", "about:blank")):
+                    # An interaction may read what the owner granted. Without a grant it may only open the
+                    # exact document the executor admitted, so a handler cannot turn a click into another GET.
+                    # The window stays armed for delayed callbacks.
+                    admitted = scope is not None and (is_static(req.resource_type) or req.resource_type in {"xhr", "fetch"})
+                    if req.resource_type == "document" and (scope is not None or req.url in spec.action_documents):
                         try:
-                            document = req.is_navigation_request() and req.frame == page.main_frame
+                            admitted = req.is_navigation_request() and req.frame == session_page()
                         except BrowserError:
-                            document = False
-                    static = req.resource_type in {"image", "font", "script", "stylesheet"}
-                    approved_static = static and grants is not None
-                    if document:
+                            admitted = False
                         spec.action_documents.discard(req.url)
-                    if req.method not in {"GET", "HEAD"} or not (document or approved_static):
-                        await refuse(route, "policy_rejected")
+                    if not admitted:
+                        await refuse(route, "unattested_interaction")
                         return
-                if spec.read_only and spec.action_documents is not None and req.resource_type == "document":
-                    from backend.app.security.policy_gate import PolicyContext, ProposedAction, evaluate_action
-                    if not evaluate_action(
-                        ProposedAction("navigate", req.url),
-                        PolicyContext("observe", spec.allowed_primary_hosts, set(), False, False),
-                    ).allowed:
-                        await refuse(route, "policy_rejected")
-                        return
-                if destination_in_scope(req.url, policy.primary_hosts | policy.third_party_allowlist):
+                if guarded or req.url.lower().startswith(("data:", "blob:", "about:")):
                     await route.continue_()
-                else:
-                    cause = "policy_rejected" if (urlsplit(req.url).hostname or "").lower() in {
-                        host.split(":", 1)[0] for host in policy.primary_hosts
-                    } else "third_party_restricted"
-                    await refuse(route, cause)
+                elif reason := await guard.fetch_one_hop(route):
+                    await refuse(route, reason)
+
+            def session_page() -> Any:
+                return (session.page if session is not None else page).main_frame
 
             await context.route("**/*", _route_guard)
             if spec.read_only:
                 async def refuse_websocket(websocket: Any) -> None:
-                    resources.add(websocket.url, "websocket", "policy_rejected")
+                    guard.deny(websocket.url, "GET", "websocket", "socket")
                     await websocket.close(code=1008, reason="Observe mode")
 
                 await context.route_web_socket("**/*", refuse_websocket)
+                await context.add_init_script(NO_SPECULATION)
             if tracing:
                 await context.tracing.start(screenshots=True, snapshots=True, sources=False)
             page = await context.new_page()
@@ -342,25 +366,6 @@ class BoundedBrowserPool:
             if spec.engine == "chromium":
                 cdp_sess = await context.new_cdp_session(page)
                 cdp = cdp_sess
-                if spec.read_only:
-                    async def guard_redirect(parameters):
-                        request_id = parameters["requestId"]
-                        try:
-                            # Chromium can follow a redirect without a second Playwright route callback.
-                            if (grants is not None or spec.action_documents is not None) and parameters.get("responseStatusCode") in {301, 302, 303, 307, 308}:
-                                resources.add(parameters["request"]["url"], parameters["resourceType"].lower(), "policy_rejected")
-                                await cdp_sess.send("Fetch.failRequest", {"requestId": request_id, "errorReason": "BlockedByClient"})
-                            else:
-                                await cdp_sess.send("Fetch.continueRequest", {"requestId": request_id})
-                        except BrowserError:
-                            if not page.is_closed():
-                                with contextlib.suppress(BrowserError):
-                                    await cdp_sess.send("Fetch.failRequest", {"requestId": request_id, "errorReason": "BlockedByClient"})
-
-                    cdp_sess.on("Fetch.requestPaused", lambda parameters: asyncio.create_task(guard_redirect(parameters)))
-                    await cdp_sess.send("Fetch.enable", {"patterns": [
-                        {"urlPattern": "http*", "requestStage": "Response"},
-                    ]})
                 if spec.vision_deficiency and spec.vision_deficiency != "none":
                     with contextlib.suppress(Exception):
                         await cdp_sess.send("Emulation.setEmulatedVisionDeficiency", {"type": spec.vision_deficiency})

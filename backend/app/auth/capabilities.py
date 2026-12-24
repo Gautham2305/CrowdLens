@@ -32,6 +32,7 @@ CAPABILITIES: dict[str, frozenset[str]] = {
     "billing.manage": OWNER,
     "account.link": OWNER,
     "environment.attest": OWNER,
+    "environment.scope": OWNER,
     "load.authorize": OWNER,
     "credential.manage": OWNER,
     "webhook.manage": OWNER,
@@ -40,7 +41,7 @@ CAPABILITIES: dict[str, frozenset[str]] = {
     "workspace.audit": OWNER,
 }
 # Written in the operation's own transaction, so a record exists exactly when the change does.
-# Attestation and verification revocation write their own richer event through cl_authority_event.
+# Attestation, verification revocation and read scope write their own richer event.
 AUDITED = frozenset({
     "billing.manage", "account.link", "load.authorize", "load.dispatch", "credential.manage", "webhook.manage",
     "workspace.settings", "workspace.delete", "schedule.manage", "finding.triage", "run.token",

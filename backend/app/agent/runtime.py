@@ -108,6 +108,15 @@ async def validate_observed_link(page, selector: str, target_url: str, *, requir
     }""", [selector, target_url, require_focus])
 
 
+def effects_contained(element) -> bool:
+    """A press is contained when the owner's scope refuses any request that could change state."""
+    return bool(observe_grants.get() is not None and getattr(element, "pressable", False))
+
+
+def operable(element) -> bool:
+    return bool(element.panel_control or effects_contained(element))
+
+
 async def activate_observed_control(page, element, observed_url, link=None, *, keyboard=False):
     """Run the real event handler in the existing request-intercepted read-only context."""
     if page.url != observed_url:
@@ -118,9 +127,10 @@ async def activate_observed_control(page, element, observed_url, link=None, *, k
     if link:
         valid = await validate_observed_link(page, element.css, link, require_focus=keyboard)
     else:
-        from backend.app.perception.serializer import LOCAL_CONTROL_JS
-        valid = element.panel_control and await locator.evaluate(
-            "(el,focused) => (!focused || document.activeElement === el) && (" + LOCAL_CONTROL_JS + ")(el)", keyboard)
+        from backend.app.perception.serializer import LOCAL_CONTROL_JS, PRESSABLE_JS
+        predicate = LOCAL_CONTROL_JS if element.panel_control else PRESSABLE_JS
+        valid = operable(element) and await locator.evaluate(
+            "(el,focused) => (!focused || document.activeElement === el) && (" + predicate + ")(el)", keyboard)
     if not valid:
         raise ValueError("Control no longer matches its authorization")
     if keyboard:
@@ -169,6 +179,11 @@ def bound_observe_actions(obs, journey: Journey, policy_ctx: PolicyContext, allo
             check = ProposedAction("click", obs.url, el.name, el.role, observed_panel_control=True)
             if "click" in allowed_actions and evaluate_action(check, policy_ctx).allowed:
                 actions[f"panel_{el.index}"] = (el.name[:90], {"action_type": "click", "element_index": el.index})
+        presses = [el for el in obs.elements if effects_contained(el) and not el.panel_control and not el.disabled and available(el)]
+        for el in sorted(presses, key=lambda item: not item.in_viewport)[:8]:
+            check = ProposedAction("click", obs.url, el.name, el.role, effects_contained=True)
+            if "click" in allowed_actions and evaluate_action(check, policy_ctx).allowed:
+                actions[f"press_{el.index}"] = (el.name[:90], {"action_type": "click", "element_index": el.index})
     if "click" in allowed_actions:
         candidates = [element for element in (obs.elements if include_inspection else obs.elements[:16])
                       if element.tag == "a" and element.href and not element.disabled and available(element)]
@@ -185,16 +200,17 @@ def bound_observe_actions(obs, journey: Journey, policy_ctx: PolicyContext, allo
     else:
         actions["tab"] = ("Advance keyboard focus", {"action_type": "press_key", "key_name": "Tab"})
         if include_inspection:
-            for el in [e for e in obs.elements if e.index != focused_index and not e.disabled and (e.href or e.panel_control)][:16]:
+            for el in [e for e in obs.elements if e.index != focused_index and not e.disabled and (e.href or operable(e))][:16]:
                 if not state or not journey.exhausted(state, "Tab", element_identity(context, el.css, el.role)):
                     actions[f"tab_to_{el.index}"] = (f"Tab to {el.name[:60]}", {"action_type": "press_key", "key_name": "Tab", "element_index": el.index})
         focused = next((element for element in obs.elements if element.index == focused_index), None)
         if focused and focused.role == "tab" and focused.panel_control:
             for key in ("ArrowLeft", "ArrowRight"):
                 actions[key] = (f"Move tab focus with {key}", {"action_type": "press_key", "key_name": key, "element_index": focused.index})
-        if focused and (focused.tag == "a" and focused.href or focused.panel_control) and not focused.disabled and available(focused):
+        if focused and (focused.tag == "a" and focused.href or operable(focused)) and not focused.disabled and available(focused):
             proposed = ProposedAction(action_type="click", target_url=urljoin(obs.url, focused.href),
-                                      element_label=focused.name, element_role=focused.role, target_is_external_link=bool(focused.href), observed_panel_control=focused.panel_control)
+                                      element_label=focused.name, element_role=focused.role, target_is_external_link=bool(focused.href), observed_panel_control=focused.panel_control,
+                                      effects_contained=effects_contained(focused))
             if (not focused.href or permitted_document(proposed.target_url)) and evaluate_action(proposed, policy_ctx).allowed:
                 actions["activate_focus"] = (f"Activate focused control: {focused.name[:65]}",
                                              {"action_type": "press_key", "key_name": "Enter", "element_index": focused.index})
@@ -731,6 +747,12 @@ async def run_persona_session(
             visited_sigs.append(obs.state_signature)
 
             if journey.stalled_decisions >= 5:
+                if sum(bool(step.action_payload.get("policy_limited")) for step in steps[-5:]) >= 3:
+                    # The site was never allowed to answer, so this says nothing about the site.
+                    status = "blocked"
+                    blocked_reason = "The read-only boundary refused the requests this journey depends on."
+                    outcome_text = blocked_reason
+                    break
                 status = "abandoned"
                 abandonment_cause = "No new content or destination after five ineffective decisions."
                 outcome_text = abandonment_cause
@@ -851,7 +873,7 @@ async def run_persona_session(
                     if bind_observe_actions or (grounded_intelligence and mode == "observe"):
                         focused_index = None
                         if unified_intelligence and "click" not in allowed_actions:
-                            links = [element for element in obs.elements if element.css and (element.tag == "a" and element.href or element.panel_control)]
+                            links = [element for element in obs.elements if element.css and (element.tag == "a" and element.href or operable(element))]
                             focused = await page.evaluate("selectors => selectors.findIndex(selector => "
                                                           "document.activeElement?.matches(selector))", [element.css for element in links])
                             if focused >= 0:
@@ -1065,13 +1087,14 @@ async def run_persona_session(
                 is_payment_field=bool(target_el and target_el.is_payment),
                 target_is_external_link=bool(link),
                 observed_panel_control=bool(target_el and target_el.panel_control),
+                effects_contained=bool(mode == "observe" and target_el and effects_contained(target_el)),
             )
             decision = evaluate_action(proposed_action, policy_ctx)
             target_required = proposal.action_type in {"click", "type", "select"}
             invalid_target = target_required and (not target_el or target_el.disabled or
                                                   (proposal.action_type == "select" and target_el.tag != "select"))
             if focused_navigation:
-                invalid_target = target_el is None or target_el.index != proposal.element_index or not (link or target_el.panel_control)
+                invalid_target = target_el is None or target_el.index != proposal.element_index or not (link or operable(target_el))
             if proposal.action_type not in allowed_actions or (
                 intent in {"activate", "back", "wait_for"} and journey.exhausted(state_before, intent, element)
             ) or invalid_target or (proposal.action_type == "back" and history_depth == 0 and grounded_intelligence):
@@ -1192,9 +1215,12 @@ async def run_persona_session(
                     else:
                         await page.wait_for_timeout(500)
 
-                with contextlib.suppress(Exception):
-                    await page.wait_for_load_state("networkidle", timeout=2500)
+                if proposal.action_type in {"click", "press_key", "back", "select"}:
+                    await sess.settle(quiet=0.3 if intent in {"activate", "back"} else 0.1)
                 if intent == "activate":
+                    if page.url == url_before and not await page.evaluate("() => !!window.__clMutated"):
+                        # Give a delayed handler time before calling the control dead.
+                        await sess.settle(quiet=1.2)
                     dom_mutated = await page.evaluate("() => { window.__clObserver?.disconnect(); return !!window.__clMutated; }")
                 mutation_completed = True
             except Exception as exc:
@@ -1274,7 +1300,7 @@ async def run_persona_session(
                     published.add(evidence.reference)
                     findings.append(_observed_finding(evidence, obs.url, persona, obs.som_screenshot_png, recorded_actions))
 
-            if len(sess.page_errors) > err_before and not restricted:
+            if len(sess.page_errors) > err_before and not restricted and not sess.resources.caused_by_refusal(sess.page_errors[-1]):
                 new_err = sess.page_errors[-1]
                 frustration = min(1.5, frustration + 0.30)
                 detectors_hit.append({"type": "pageerror", "error": new_err})
@@ -1302,6 +1328,7 @@ async def run_persona_session(
             episodic_memory.append(
                 f"Step {step_idx}: {proposal.action_type} '{target_el.name if target_el else proposal.key_name}'"
                 f" -> {redact_evidence_url(page.url, extra_secrets)}"
+                + (" (read-only boundary refused a request)" if restricted else "")
             )
             step_rec = AgentStepRecord(
                 step_index=step_idx,

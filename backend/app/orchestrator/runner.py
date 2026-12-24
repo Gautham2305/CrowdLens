@@ -214,6 +214,8 @@ async def execute_full_run(
                  "ceiling": run_row.inference_ceiling_micros}
         if env_row.observe_read_paths:
             scope["reads"] = sorted(set(env_row.observe_read_paths))
+        if env_row.observe_scope:
+            scope["observe_scope"] = env_row.observe_scope
 
         # Decrypt vault credentials strictly inside worker memory (never serialized to DB/logs/LLMs)
         decrypted_creds: dict[str, dict[str, str]] = {}

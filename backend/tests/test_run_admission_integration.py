@@ -291,6 +291,7 @@ async def test_unified_worker_runs_twenty_scheduled_personas_offline(workspaces,
         monkeypatch.setattr(product_runner, "run_accessibility_engine", lose_worker)
     async with get_admin_session() as db:
         (await db.get(Organization, org_id)).credit_balance = 25
+        (await db.get(Environment, env_id)).observe_read_paths = ["/guide"]
     with ThreadingHTTPServer(("127.0.0.1", 8765), Fixture) as service:
         server = threading.Thread(target=service.serve_forever, daemon=True)
         server.start()

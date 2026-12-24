@@ -17,6 +17,7 @@ from backend.app.appintel.intelligence import (
     observed_objectives,
     production_master_schema,
 )
+from backend.app.browser.network import ResourceJournal
 from backend.app.llm.gateway import AnthropicAdapter
 from backend.app.llm.routing import FAST_MODEL, REASONING_MODEL, choose_persona_model
 from backend.app.llm.structured import StructuredOutputError, validate_output
@@ -75,7 +76,7 @@ async def test_discovery_keeps_fragment_views_and_excludes_failed_documents(monk
 
     @asynccontextmanager
     async def open_session(_):
-        yield SimpleNamespace(page=Page())
+        yield SimpleNamespace(page=Page(), resources=ResourceJournal())
 
     async def capture(page, **_):
         links = [SimpleNamespace(role="link", name=name, href=url, type="", is_sensitive=False)

@@ -409,7 +409,7 @@ def production_persona_slots(brief: AppBrief, is_instant_audit: bool, agent_coun
     ]
 
 
-def _assign_master_population(personas, intelligence, states, policy, sealed):
+def _assign_master_population(personas, intelligence, states, policy):
     objectives = {objective.id: objective for objective in intelligence.objectives}
     assignments = {assignment.slot: assignment for assignment in intelligence.persona_assignments}
     issues = intelligence.assignment_issues or {}
@@ -420,7 +420,7 @@ def _assign_master_population(personas, intelligence, states, policy, sealed):
         if (objective is None or objective.source_state not in states
                 or (objective.destination_state and objective.destination_state not in states)):
             return False
-        if objective.kind == "exploration" and not sealed:
+        if objective.kind == "exploration":
             state = states[objective.source_state]
             sections = {str(name).strip().casefold() for name in state.get("content_sections", []) if str(name).strip()}
             if len(sections) < 2 or objective.interaction in {"form", "canvas"}:
@@ -432,7 +432,7 @@ def _assign_master_population(personas, intelligence, states, policy, sealed):
             if require_journey and contract.kind != "journey":
                 return False
             if policy is not None:
-                contract.admit(policy, persona.behavioral_profile.input_modality, sealed=sealed,
+                contract.admit(policy, persona.behavioral_profile.input_modality,
                                require_journey=require_journey)
         except ValueError:
             return False
@@ -479,7 +479,6 @@ async def generate_persona_population(
     specified_objectives: tuple[ObjectiveContract, ...] | None = None,
     assign_independent_modalities: bool = False,
     assignment_policy: PolicyContext | None = None,
-    sealed_assignments: bool = False,
 ) -> list[GeneratedPersona]:
     """Generate 1..20 application-specific, mechanically-enforceable personas."""
     brief = discovery.app_brief
@@ -607,7 +606,7 @@ async def generate_persona_population(
             persona.expectations = ["Clear controls and observable progress."]
     elif intelligence and use_master_assignments:
         _assign_master_population(personas, intelligence, {state["state_signature"]: state for state in states},
-                                  assignment_policy, sealed_assignments)
+                                  assignment_policy)
     elif intelligence and intelligence.objectives:
         states_by_id = {state["state_signature"]: state for state in states}
         for index, persona in enumerate(personas):

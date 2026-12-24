@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
 from backend.app.auth import run_grant
+from backend.app.auth.capabilities import require_capability
 from backend.app.auth.challenges import CHALLENGE_AGE_SECONDS, consume_oauth_challenge, issue_oauth_challenge
 from backend.app.auth.service import (
     OAUTH_STATE_COOKIE,
@@ -21,7 +22,6 @@ from backend.app.auth.service import (
     generate_pkce_pair,
     get_current_auth,
     hash_session_token,
-    require_workspace_manager,
     revoke_session,
     set_session_cookie,
     start_linked_whop_session,
@@ -31,7 +31,7 @@ from backend.app.billing.entitlements import dispute_hold, resolve_access
 from backend.app.billing.whop import WhopBillingProvider
 from backend.app.config import get_settings
 from backend.app.db.models import Environment, WhopAccountLink
-from backend.app.db.session import get_admin_session, get_tenant_session
+from backend.app.db.session import get_service_session, get_tenant_session
 from backend.app.security.vault import encrypt_secret
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
@@ -117,7 +117,7 @@ async def google_oauth_callback(
 
 
 @router.post("/whop/connect")
-async def whop_connect_start(response: Response, auth: AuthContext = Depends(get_current_auth)) -> dict[str, str]:
+async def whop_connect_start(response: Response, auth: AuthContext = Depends(require_capability("account.link"))) -> dict[str, str]:
     settings = get_settings()
     provider = WhopBillingProvider()
     state, nonce = await issue_oauth_challenge(
@@ -130,7 +130,7 @@ async def whop_connect_start(response: Response, auth: AuthContext = Depends(get
 
 @router.get("/whop/callback")
 async def whop_connect_callback(
-    code: str, state: str, auth: AuthContext = Depends(get_current_auth),
+    code: str, state: str, auth: AuthContext = Depends(require_capability("account.link")),
     nonce: str | None = Cookie(default=None, alias=WHOP_STATE_COOKIE),
 ) -> RedirectResponse:
     settings = get_settings()
@@ -145,7 +145,7 @@ async def whop_connect_callback(
         raise HTTPException(status_code=400, detail="Missing Whop user ID")
 
     enc_token = encrypt_secret(org_id, str(res["tokens"].get("access_token", "")))
-    async with get_admin_session() as db:
+    async with get_service_session("auth") as db:
         await db.execute(select(func.pg_advisory_xact_lock(8234511, func.hashtext(whop_uid))))
         links = (
             await db.execute(select(WhopAccountLink).where(WhopAccountLink.whop_user_id == whop_uid))
@@ -252,10 +252,10 @@ class RunTokenRequest(BaseModel):
 @router.post("/run-token")
 async def create_run_token(
     body: RunTokenRequest,
-    auth: AuthContext = Depends(require_workspace_manager),
+    auth: AuthContext = Depends(require_capability("run.token")),
     session: str | None = Cookie(default=None, alias=SESSION_COOKIE_NAME),
 ) -> dict[str, object]:
-    if not session or get_settings().live_validation_admission:
+    if not session:
         raise HTTPException(403, "Interactive workspace sign-in required outside sealed evaluation.")
     async with get_tenant_session(auth.org.id) as db:
         env = await db.get(Environment, body.environment_id)
@@ -289,6 +289,6 @@ async def logout(
 @router.delete("/account")
 async def delete_account(
     response: Response,
-    auth: AuthContext = Depends(get_current_auth),
+    auth: AuthContext = Depends(require_capability("workspace.delete")),
 ) -> dict[str, bool]:
     raise HTTPException(status_code=409, detail="Deletion requires subscription and retention review.")

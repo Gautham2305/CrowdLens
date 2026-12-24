@@ -127,10 +127,3 @@ def test_production_requires_persisted_keys(monkeypatch):
     assert config.admin_email_set == set()
     with pytest.raises(RuntimeError, match="SESSION_SECRET"):
         config.validate_production_readiness()
-    configured = Settings(
-        _env_file=None, app_env="production", service_role="api", google_client_id="synthetic", google_client_secret="synthetic",
-        whop_api_key="synthetic", whop_webhook_secret="synthetic",
-        session_secret="synthetic-session-key" * 3, vault_master_key="synthetic-vault-key" * 3,
-        manifest_signing_key="synthetic-manifest-key" * 3,
-    )
-    assert configured.validate_production_readiness() == []

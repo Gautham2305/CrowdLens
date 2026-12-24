@@ -58,7 +58,7 @@ async def require_access(db: AsyncSession, org_id: UUID, count: int, *, schedule
     if await dispute_hold(db, org_id):
         raise HTTPException(402, "New work is paused during payment dispute review.")
     settings = get_settings()
-    if settings.app_env == "production" and not settings.live_validation_admission:
+    if settings.app_env == "production":
         reason = (await resolve_access(db, org_id)).reason(count, scheduled=scheduled)
         if reason:
             raise HTTPException(status_code=403, detail=reason)

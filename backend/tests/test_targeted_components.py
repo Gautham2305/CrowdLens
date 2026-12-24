@@ -32,16 +32,16 @@ def test_objective_admission_exact_transition_and_three_separate_scores():
                                          ObjectiveCondition(type="heading_exact", value="Keeping old receipts")))
     policy = PolicyContext(mode="observe", allowed_origins={"example.test"}, test_inbox_domains=set(),
                            payment_sandbox_verified=False, live_payment_detected=False)
-    goal.admit(policy, "keyboard_only", sealed=False, require_journey=True)
+    goal.admit(policy, "keyboard_only", require_journey=True)
     with pytest.raises(ValueError, match="incompatible"):
-        goal.admit(policy, "touch", sealed=False, require_journey=True)
+        goal.admit(policy, "touch", require_journey=True)
     wrong_scope = goal.model_copy(update={"start_url": "https://other.test/guides"})
     with pytest.raises(ValueError, match="outside"):
-        wrong_scope.admit(policy, "keyboard_only", sealed=False)
+        wrong_scope.admit(policy, "keyboard_only")
     explore = ObjectiveContract(id="walkthrough", goal="Explore the guide index.", start_url=entry,
                                kind="exploration", feasibility="observed_surface")
     with pytest.raises(ValueError, match="exploration"):
-        explore.admit(policy, "keyboard_only", sealed=False, require_journey=True)
+        explore.admit(policy, "keyboard_only", require_journey=True)
 
     states = [{"state_signature": "intro", "url": entry, "headings": ["Guides"], "title": "Guides", "forms": [], "element_count": 3},
               {"state_signature": "section", "url": destination, "headings": ["Guides", "Keeping old receipts"],
@@ -119,30 +119,6 @@ async def test_target_size_confirmation_requires_same_target_after_font_fallback
     page = Page()
     assert await _match_probes(page, page.url, probes, 390, "axe", False) == {3: "exact_axe_target_replay"}
     assert not page.fallback
-
-
-def test_switch_holdout_scope_and_budget_are_bounded(monkeypatch):
-    from backend.app.security import validation_scope
-    from backend.app.security.apg_diagnostic import (
-        APG_CONTINUATION_COUNTS,
-        APG_CONTINUATION_LIMITS,
-        APG_ORIGIN,
-        APG_SWITCH_ENTRY,
-        APG_SWITCH_MAX_NEW,
-        apg_stages,
-    )
-
-    settings = SimpleNamespace(validation_apg_profile=True, validation_apg_continuation=True,
-                               validation_apg_switch_holdout=True, validation_apg_layout_holdout=False, validation_apg_heldout_documents=False)
-    monkeypatch.setattr(validation_scope, "get_settings", lambda: settings)
-    allowed = validation_scope.validation_request_allowed
-    assert apg_stages(True, True) == {(APG_SWITCH_ENTRY, 5): "J"}
-    assert allowed(APG_SWITCH_ENTRY, "GET", "document")
-    assert allowed(APG_ORIGIN + "/patterns/switch/examples/switch.html", "GET", "document")
-    assert not allowed(APG_SWITCH_ENTRY, "POST", "document")
-    assert not allowed(APG_ORIGIN + "/patterns/library/benchmark.json", "GET", "document")
-    assert not allowed(APG_ORIGIN + "/patterns/slider/slider-pattern.html", "GET", "document")
-    assert sum(count * limit[2] for count, limit in zip(APG_CONTINUATION_COUNTS["J"], APG_CONTINUATION_LIMITS.values())) == APG_SWITCH_MAX_NEW  # noqa: B905
 
 
 @pytest.mark.asyncio

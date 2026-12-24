@@ -20,13 +20,10 @@ from backend.app.browser.driver import browser_environment, start_browser_driver
 from backend.app.browser.network import ResourceJournal, browser_failure, origin_response, resource_identity
 from backend.app.browser.resources import BrowserSlots
 from backend.app.config import get_settings
-from backend.app.security.apg_diagnostic import APG_HOST
 from backend.app.security.egress_proxy import EgressScopePolicy, get_global_egress_proxy, isolated_egress_proxy
 from backend.app.security.process_sandbox import PROXY_PORT, target_process_isolation_required
 from backend.app.security.redactor import redact_evidence_url, redact_text
 from backend.app.security.ssrf import destination_in_scope
-from backend.app.security.validation_fixture import apg_resources, heldout_resources
-from backend.app.security.validation_scope import HELDOUT_HOST, validation_request_allowed
 
 
 @dataclass
@@ -223,21 +220,9 @@ class BoundedBrowserPool:
         try:
             await self.check_memory_headroom()
             settings = get_settings()
-            fixture = None
-            if settings.validation_heldout_profile or settings.validation_apg_profile:
-                if settings.validation_heldout_profile and settings.validation_apg_profile:
-                    raise RuntimeError("Validation browser profiles are mutually exclusive.")
-                fixture_host = APG_HOST if settings.validation_apg_profile else HELDOUT_HOST
-                allowed_fixture_authorities = {fixture_host, f"{fixture_host}:443"}
-                if (not settings.live_validation_admission or not isolated or not spec.read_only
-                        or not spec.allowed_primary_hosts or not spec.allowed_primary_hosts <= allowed_fixture_authorities
-                        or spec.allowed_third_party_hosts
-                        or spec.storage_state or spec.extra_secrets or spec.engine != "chromium"):
-                    raise RuntimeError("The held-out bundle requires a credential-free sealed Chromium session.")
-                fixture = apg_resources() if settings.validation_apg_profile else heldout_resources()
             policy = EgressScopePolicy(
                 run_id=spec.run_id,
-                primary_hosts=set(spec.allowed_primary_hosts) if fixture is None else set(),
+                primary_hosts=set(spec.allowed_primary_hosts),
                 third_party_allowlist=set(spec.allowed_third_party_hosts),
             )
             if isolated:
@@ -280,7 +265,7 @@ class BoundedBrowserPool:
             context = await browser.new_context(**ctx_kwargs)
             resources = ResourceJournal(spec.extra_secrets)
             grants = reads.get()
-            if spec.read_only and settings.app_env == "production" and not settings.live_validation_admission and grants is None:
+            if spec.read_only and settings.app_env == "production" and grants is None:
                 grants = frozenset()
             denied: dict[Any, str] = {}
 
@@ -311,9 +296,8 @@ class BoundedBrowserPool:
                     return
                 if spec.read_only and spec.action_documents is not None:
                     # Allow new documents only when the executor has admitted that exact target.
-                    # Other requests require a previous successful GET of the same static resource
-                    # or the sealed validation asset policy. A handler cannot turn an image into an
-                    # arbitrary GET. Retain this gate for delayed callbacks and newly opened pages.
+                    # A handler cannot turn an image into an arbitrary GET. Retain this gate for
+                    # delayed callbacks and newly opened pages.
                     document = req.resource_type == "document" and req.url in spec.action_documents
                     if document:
                         try:
@@ -321,8 +305,7 @@ class BoundedBrowserPool:
                         except BrowserError:
                             document = False
                     static = req.resource_type in {"image", "font", "script", "stylesheet"}
-                    approved_static = static and (grants is not None or (
-                        settings.live_validation_admission and validation_request_allowed(req.url, req.method, req.resource_type)))
+                    approved_static = static and grants is not None
                     if document:
                         spec.action_documents.discard(req.url)
                     if req.method not in {"GET", "HEAD"} or not (document or approved_static):
@@ -336,20 +319,6 @@ class BoundedBrowserPool:
                     ).allowed:
                         await refuse(route, "policy_rejected")
                         return
-                if settings.live_validation_admission and not validation_request_allowed(req.url, req.method, req.resource_type):
-                    await refuse(route, "policy_rejected")
-                    return
-                if fixture is not None:
-                    asset = fixture.get(req.url) or fixture.get(urlsplit(req.url).path)
-                    if asset is None:
-                        await refuse(route, "policy_rejected")
-                    else:
-                        mime, body = asset
-                        headers = ({"Access-Control-Allow-Origin": f"https://{APG_HOST}"}
-                                   if settings.validation_apg_playground_workload else {})
-                        await route.fulfill(status=200, content_type=mime, headers=headers,
-                                            body=body if req.method == "GET" else b"")
-                    return
                 if destination_in_scope(req.url, policy.primary_hosts | policy.third_party_allowlist):
                     await route.continue_()
                 else:
@@ -373,7 +342,7 @@ class BoundedBrowserPool:
             if spec.engine == "chromium":
                 cdp_sess = await context.new_cdp_session(page)
                 cdp = cdp_sess
-                if spec.read_only and fixture is None:
+                if spec.read_only:
                     async def guard_redirect(parameters):
                         request_id = parameters["requestId"]
                         try:

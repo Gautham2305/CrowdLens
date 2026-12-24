@@ -79,7 +79,7 @@ async def test_thirty_days_period_rollover_preserves_open_exposure(scopes, monke
     settings, accounts = scopes
     from backend.app.llm.pricing import estimate_from_token_limits
     # Exercise the production calculation only. Keep the test DB and network fixtures unchanged.
-    policy = settings.model_copy(update={"app_env": "production", "live_validation_admission": False,
+    policy = settings.model_copy(update={"app_env": "production",
                                          "max_workspace_cost_usd": 0.30, "max_run_cost_usd": 1.0,
                                          "max_experiment_budget_usd": 20.0})
     monkeypatch.setattr(spending, "get_settings", lambda: policy)
@@ -117,10 +117,6 @@ async def test_thirty_days_period_rollover_preserves_open_exposure(scopes, monke
         assert (after.workspace_micros, after.run_micros) == (777, 0)
         assert (await commitments(db, org, month_start(now)))[1] == 777
         assert (await spending._exposure(db, org, closed)).run_micros == 300_777
-        # Historical validation scopes retain cumulative exposure across the same date.
-        policy.live_validation_admission = True
-        assert (await spending._exposure(db, org, fresh)).workspace_micros == 300_777
-        policy.live_validation_admission = False
         run = await db.get(Run, fresh)
         run.status = "running"
         run.agent_count = run.credits_reserved = 1

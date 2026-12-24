@@ -8,7 +8,6 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -604,69 +603,3 @@ async def test_started_run_failure_preserves_first_reason_and_is_terminal(worksp
     assert (balance, reserved) == (3, 0)
     assert runs[0].status == jobs[0].status == "failed"
     assert jobs[0].attempts == 1 and jobs[0].last_error == reason
-
-
-async def test_discovery_rejection_preserves_signed_reason_without_starting_personas(workspaces, monkeypatch):
-    client, [(org_id, _, env_id, headers), (_, _, _, peer_headers)] = workspaces
-    settings = get_settings()
-    monkeypatch.setattr(type(settings), "unified_intelligence", property(lambda _: True))
-    async with get_admin_session() as db:
-        (await db.get(Organization, org_id)).credit_balance = 20
-        environment = await db.get(Environment, env_id)
-        entry = environment.base_url
-    response = await client.post("/api/runs", headers=headers, json={"environment_id": str(env_id),
-        "agent_count": product_runner.VALIDATION_PERSONAS_PER_RUN, "focus_areas": sorted(product_runner.VALIDATION_ENGINES)})
-    assert response.status_code == 200
-    run_id = uuid.UUID(response.json()["id"])
-    failure = {"code": "invalid_slot_coverage", "received": 9, "expected": 10, "distinct": 9}
-
-    async def rejected_discovery(**_):
-        return SimpleNamespace(app_model={"states": [], "intelligence": {"advisory_status": "rejected", "advisory_failure": failure}})
-
-    monkeypatch.setattr(settings, "live_validation_admission", True)
-    monkeypatch.setattr(product_runner, "validation_entries", lambda: {entry})
-    monkeypatch.setattr(product_runner, "discover_application", rejected_discovery)
-    worker = DurableJobQueue(worker_id="discovery-failure-evidence")
-    job = await worker.claim_next_job()
-    assert job.run_id == run_id
-    with pytest.raises(RuntimeError, match="requires accepted Opus assignments"):
-        await main._handle_execute_run(job)
-    await worker.fail_job(job.id, "Discovery rejected.", job.attempts)
-    url = f"/api/runs/{run_id}"
-    report = (await client.get(url, headers=headers)).json()
-    assert report["status"] == "failed" and report["manifest_verified"] and report["manifest_scope"] == "partial"
-    assert report["summary"]["discovery_admission"]["failure"] == failure and not report["sessions"]
-    async with get_tenant_session(org_id) as db:
-        persisted = await db.get(Run, run_id)
-        [artifact] = persisted.manifest_json["artifacts"]
-        assert artifact["kind"] == "discovery_failure_json" and (await db.get(Organization, org_id)).reserved_credits == 0
-    evidence_url = f"{url}/artifacts/{artifact['sha256']}"
-    assert (await client.get(evidence_url, headers=peer_headers)).status_code == 404
-    assert (await client.get(evidence_url, headers=headers)).json()["failure"] == failure
-
-
-async def test_one_versioned_private_admission_after_the_named_discovery_failure(workspaces, monkeypatch):
-    client, [(org_id, _, env_id, headers), _] = workspaces
-    async with get_admin_session() as db:
-        (await db.get(Organization, org_id)).credit_balance = 25
-    response = await client.post("/api/runs", headers=headers, json={"environment_id": str(env_id), "agent_count": 20})
-    assert response.status_code == 200
-    old_id = uuid.UUID(response.json()["id"])
-    async with get_admin_session() as db:
-        run = await db.get(Run, old_id)
-        await admission.release_run(db, run, status="failed")
-        (await db.get(DurableJob, old_id)).status = "failed"
-        (await db.get(Environment, env_id)).base_url = admission.APG_WIKI_ENTRY
-    monkeypatch.setattr(admission, "APG_WIKI_FAILED_RUN", str(old_id))
-    settings = get_settings()
-    for flag in ("validation_apg_profile", "live_validation_admission", "validation_apg_continuation",
-                 "validation_apg_wiki_workload"):
-        monkeypatch.setattr(settings, flag, True)
-    body = {"environment_id": str(env_id), "agent_count": 20, "concurrency": 1,
-            "focus_areas": sorted(product_runner.VALIDATION_ENGINES)}
-    assert (await client.post("/api/runs", headers={**headers, "Idempotency-Key": "unapproved"}, json=body)).status_code == 409
-    allowed = {**headers, "Idempotency-Key": admission.APG_WIKI_ADMISSION_KEY}
-    first = await client.post("/api/runs", headers=allowed, json=body)
-    assert first.status_code == 200 and first.json()["id"] != str(old_id)
-    assert (await client.post("/api/runs", headers=allowed, json=body)).json()["id"] == first.json()["id"]
-    assert (await client.post("/api/runs", headers={**headers, "Idempotency-Key": "another"}, json=body)).status_code == 409

@@ -23,7 +23,7 @@ async def test_restricted_session_lookup_and_scoped_audit(workspaces, monkeypatc
         assert not await db.scalar(text("SELECT session_id FROM public.cl_session('invalid')"))
     def forbidden():
         raise AssertionError("ordinary session lookup used privileged credentials")
-    monkeypatch.setattr("backend.app.auth.service.get_admin_session", forbidden)
+    monkeypatch.setattr("backend.app.auth.service.get_service_session", forbidden)
     response = await client.post("/api/runs/estimate", headers=headers, json={"agent_count": 5})
     assert response.status_code == 200 and response.json()["blocking_reason"]
     url = f"/api/environments/{env}/verification"

@@ -48,7 +48,6 @@ from backend.app.security.http_client import http_origin
 from backend.app.security.policy_gate import EnvironmentMode, PolicyContext, ProposedAction, evaluate_action
 from backend.app.security.redactor import redact_evidence_url, redact_text
 from backend.app.security.ssrf import is_proving_ground_allowed
-from backend.app.security.validation_scope import validation_request_allowed
 
 
 class AgentActionProposal(BaseModel):
@@ -155,7 +154,6 @@ def bound_observe_actions(obs, journey: Journey, policy_ctx: PolicyContext, allo
         del actions["finish"]
     if can_go_back and not (state and journey.exhausted(state, "back", "")):
         actions["back"] = ("Go back", {"action_type": "back"})
-    scoped_validation = get_settings().live_validation_admission
     context = page_context(obs.url)
     grants = observe_grants.get()
 
@@ -180,9 +178,7 @@ def bound_observe_actions(obs, journey: Journey, policy_ctx: PolicyContext, allo
             link = urljoin(obs.url, element.href)
             proposed = ProposedAction(action_type="click", target_url=link, element_label=element.name,
                                       element_role=element.role, target_is_external_link=True)
-            if permitted_document(link) and evaluate_action(proposed, policy_ctx).allowed and (
-                not scoped_validation or validation_request_allowed(link, "GET", "document")
-            ):
+            if permitted_document(link) and evaluate_action(proposed, policy_ctx).allowed:
                 actions[f"open_{element.index}"] = (element.name[:90], {"action_type": "click", "element_index": element.index})
                 if len(actions) >= 19:
                     break
@@ -199,9 +195,7 @@ def bound_observe_actions(obs, journey: Journey, policy_ctx: PolicyContext, allo
         if focused and (focused.tag == "a" and focused.href or focused.panel_control) and not focused.disabled and available(focused):
             proposed = ProposedAction(action_type="click", target_url=urljoin(obs.url, focused.href),
                                       element_label=focused.name, element_role=focused.role, target_is_external_link=bool(focused.href), observed_panel_control=focused.panel_control)
-            if (not focused.href or permitted_document(proposed.target_url)) and evaluate_action(proposed, policy_ctx).allowed and (
-                not scoped_validation or validation_request_allowed(proposed.target_url, "GET", "document")
-            ):
+            if (not focused.href or permitted_document(proposed.target_url)) and evaluate_action(proposed, policy_ctx).allowed:
                 actions["activate_focus"] = (f"Activate focused control: {focused.name[:65]}",
                                              {"action_type": "press_key", "key_name": "Enter", "element_index": focused.index})
     if include_inspection:

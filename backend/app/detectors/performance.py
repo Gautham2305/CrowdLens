@@ -20,7 +20,8 @@ from backend.app.config import get_settings
 
 VITALS_OBS_JS = """
 () => {
-  window.__clVitals = { lcp: 0, cls: 0, inp: null, fcp: null, ttfb: null, blocking_ms: 0, long_tasks: 0 };
+  window.__clVitals = { lcp: 0, cls: 0, inp: null, fcp: null, ttfb: null, blocking_ms: 0, long_tasks: 0,
+    stalled_ms: 0 };
   try {
     let start = -Infinity, last = -Infinity, sum = 0;
     new PerformanceObserver((list) => {
@@ -40,6 +41,14 @@ VITALS_OBS_JS = """
     new PerformanceObserver((list) => {
       for (const e of list.getEntries()) if (e.duration > 50) { window.__clVitals.long_tasks++; window.__clVitals.blocking_ms += e.duration - 50; }
     }).observe({ type: 'longtask', buffered: true });
+    // Chromium omits the longtask entry on some loads. A heartbeat cannot run while the main thread is
+    // busy, so the delay between beats measures the same work without relying on that entry.
+    let beat = performance.now();
+    setInterval(() => {
+      const now = performance.now(), late = now - beat - 50;
+      beat = now;
+      if (late > 50) window.__clVitals.stalled_ms += late - 50;
+    }, 50);
   } catch (e) {}
 }
 """
@@ -144,7 +153,7 @@ async def run_performance_engine(
               const nav = performance.getEntriesByType('navigation')[0];
               const fcp = performance.getEntriesByName('first-contentful-paint')[0];
               const v = window.__clVitals || {};
-              return {lcp:v.lcp, cls:v.cls, blocking_ms:v.blocking_ms, long_tasks:v.long_tasks,
+              return {lcp:v.lcp, cls:v.cls, blocking_ms:Math.round(Math.max(v.blocking_ms, v.stalled_ms)), long_tasks:v.long_tasks,
                 ttfb:nav?.responseStart ? Math.round(nav.responseStart) : null,
                 fcp:fcp ? Math.round(fcp.startTime) : null, inp:null};
             }""")

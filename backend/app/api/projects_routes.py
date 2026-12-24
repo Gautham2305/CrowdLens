@@ -13,9 +13,9 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.app.auth.service import AuthContext, get_current_auth, get_tenant_db_for_auth, require_workspace_manager
+from backend.app.auth.capabilities import require_capability
+from backend.app.auth.service import AuthContext, get_current_auth, get_tenant_db_for_auth
 from backend.app.billing.entitlements import require_access
-from backend.app.config import get_settings
 from backend.app.db.models import (
     CredentialSet,
     DomainVerification,
@@ -28,7 +28,6 @@ from backend.app.db.models import (
 )
 from backend.app.orchestrator.admission import get_run_environment
 from backend.app.orchestrator.queue import parse_simple_cron_next
-from backend.app.security.apg_diagnostic import APG_DISCOVERY, configured_apg_stages
 from backend.app.security.ssrf import SSRFBlockedError, validate_and_pin_url
 from backend.app.security.vault import compute_auth_context_hash, encrypt_extra_fields, encrypt_secret
 from backend.app.verification.service import (
@@ -147,17 +146,11 @@ async def list_projects(
 @router.post("/projects")
 async def create_project(
     body: ProjectCreate,
-    auth: AuthContext = Depends(require_workspace_manager),
+    auth: AuthContext = Depends(require_capability("project.manage")),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, Any]:
     try:
-        settings = get_settings()
-        if not (settings.live_validation_admission and settings.validation_apg_profile
-                and ((settings.validation_apg_switch_holdout or settings.validation_apg_layout_holdout
-                      or settings.validation_apg_wiki_workload or settings.validation_apg_playground_workload)
-                     and body.primary_url == APG_DISCOVERY
-                     or any(body.primary_url == entry for entry, _ in configured_apg_stages(settings)))):
-            await asyncio.to_thread(validate_and_pin_url, body.primary_url)
+        await asyncio.to_thread(validate_and_pin_url, body.primary_url)
         host = normalize_target_host(body.primary_url)
     except (SSRFBlockedError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -223,17 +216,14 @@ async def get_project(
 async def create_environment(
     project_id: uuid.UUID,
     body: EnvironmentCreate,
-    auth: AuthContext = Depends(require_workspace_manager),
+    auth: AuthContext = Depends(require_capability("project.manage")),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, Any]:
     proj = (await db.execute(select(Project).where(Project.id == project_id))).scalar_one_or_none()
     if not proj:
         raise HTTPException(status_code=404, detail="Project not found")
     try:
-        settings = get_settings()
-        if not (settings.live_validation_admission and settings.validation_apg_profile
-                and body.mode == "observe" and any(body.base_url == entry for entry, _ in configured_apg_stages(settings))):
-            await asyncio.to_thread(validate_and_pin_url, body.base_url)
+        await asyncio.to_thread(validate_and_pin_url, body.base_url)
         host = normalize_target_host(body.base_url)
         from backend.app.browser.capabilities import approved_reads
         approved_reads(body.base_url.strip(), body.observe_read_paths)
@@ -259,7 +249,7 @@ async def create_environment(
 async def init_domain_verification(
     env_id: uuid.UUID,
     body: VerifyInitRequest,
-    auth: AuthContext = Depends(require_workspace_manager),
+    auth: AuthContext = Depends(require_capability("environment.verify")),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, Any]:
     env = (await db.execute(select(Environment).where(Environment.id == env_id))).scalar_one_or_none()
@@ -291,7 +281,7 @@ async def init_domain_verification(
 async def check_domain_verification(
     env_id: uuid.UUID,
     verification_id: uuid.UUID,
-    auth: AuthContext = Depends(require_workspace_manager),
+    auth: AuthContext = Depends(require_capability("environment.verify")),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, Any]:
     env = await db.get(Environment, env_id, with_for_update=True)
@@ -333,7 +323,7 @@ async def check_domain_verification(
 
 @router.delete("/environments/{env_id}/verification")
 async def revoke_verification(
-    env_id: uuid.UUID, auth: AuthContext = Depends(require_workspace_manager),
+    env_id: uuid.UUID, auth: AuthContext = Depends(require_capability("environment.verify")),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, bool]:
     env = await db.get(Environment, env_id, with_for_update=True)
@@ -354,7 +344,7 @@ async def revoke_verification(
 async def attest_sandbox_environment(
     env_id: uuid.UUID,
     body: SandboxAttestRequest,
-    auth: AuthContext = Depends(require_workspace_manager),
+    auth: AuthContext = Depends(require_capability("environment.attest")),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, Any]:
     env = await db.get(Environment, env_id, with_for_update=True)
@@ -377,7 +367,7 @@ async def attest_sandbox_environment(
 async def create_load_authorization(
     env_id: uuid.UUID,
     body: LoadAuthCreateRequest,
-    auth: AuthContext = Depends(require_workspace_manager),
+    auth: AuthContext = Depends(require_capability("load.authorize")),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, Any]:
     env = (await db.execute(select(Environment).where(Environment.id == env_id))).scalar_one_or_none()
@@ -450,7 +440,7 @@ async def list_credentials(
 async def create_credential(
     env_id: uuid.UUID,
     body: CredentialCreateRequest,
-    auth: AuthContext = Depends(require_workspace_manager),
+    auth: AuthContext = Depends(require_capability("credential.manage")),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, Any]:
     env = (await db.execute(select(Environment).where(Environment.id == env_id))).scalar_one_or_none()
@@ -478,7 +468,7 @@ async def create_credential(
 async def delete_credential(
     env_id: uuid.UUID,
     cred_id: uuid.UUID,
-    auth: AuthContext = Depends(require_workspace_manager),
+    auth: AuthContext = Depends(require_capability("credential.manage")),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, bool]:
     await db.execute(
@@ -511,7 +501,7 @@ async def list_schedules(
 async def create_schedule(
     project_id: uuid.UUID,
     body: ScheduleCreateRequest,
-    auth: AuthContext = Depends(require_workspace_manager),
+    auth: AuthContext = Depends(require_capability("schedule.manage")),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, Any]:
     await get_run_environment(db, org_id=auth.org.id, environment_id=body.environment_id, project_id=project_id)
@@ -547,7 +537,7 @@ async def list_webhooks(
 async def create_webhook(
     project_id: uuid.UUID,
     body: WebhookCreateRequest,
-    auth: AuthContext = Depends(require_workspace_manager),
+    auth: AuthContext = Depends(require_capability("webhook.manage")),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, Any]:
     project = await db.get(Project, project_id)
@@ -573,7 +563,7 @@ async def create_webhook(
 
 @router.delete("/projects/{project_id}/webhooks/{hook_id}")
 async def revoke_webhook(
-    project_id: uuid.UUID, hook_id: uuid.UUID, auth: AuthContext = Depends(require_workspace_manager),
+    project_id: uuid.UUID, hook_id: uuid.UUID, auth: AuthContext = Depends(require_capability("webhook.manage")),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, bool]:
     hook = await db.get(OutboundWebhook, hook_id, with_for_update=True)
@@ -586,7 +576,7 @@ async def revoke_webhook(
 @router.patch("/settings/organization")
 async def update_org_settings(
     body: OrgSettingsUpdate,
-    auth: AuthContext = Depends(require_workspace_manager),
+    auth: AuthContext = Depends(require_capability("workspace.settings")),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, int]:
     org = (await db.execute(select(Organization).where(Organization.id == auth.org.id))).scalar_one()

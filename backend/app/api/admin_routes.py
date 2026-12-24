@@ -20,7 +20,7 @@ from backend.app.db.models import (
     Subscription,
     User,
 )
-from backend.app.db.session import get_admin_session
+from backend.app.db.session import get_service_session, get_tenant_session
 from backend.app.orchestrator.queue import get_job_queue
 from backend.app.security.egress_proxy import get_global_egress_proxy
 
@@ -31,7 +31,7 @@ router = APIRouter(prefix="/api/admin", tags=["admin"])
 async def pending_events(_admin: AuthContext = Depends(require_admin), offset: int = 0) -> dict[str, Any]:
     if not 0 <= offset <= 1_000_000:
         raise HTTPException(422, "Invalid page offset")
-    async with get_admin_session() as db:
+    async with get_service_session("platform") as db:
         rows = list(await db.scalars(select(BillingWebhookEvent).where(
             BillingWebhookEvent.status == "pending_reconciliation"
         ).order_by(BillingWebhookEvent.received_at, BillingWebhookEvent.webhook_id).offset(offset).limit(51)))
@@ -43,7 +43,7 @@ async def pending_events(_admin: AuthContext = Depends(require_admin), offset: i
 @router.get("/overview")
 async def admin_overview(_admin: AuthContext = Depends(require_admin)) -> dict[str, Any]:
     settings = get_settings()
-    async with get_admin_session() as db:
+    async with get_service_session("platform") as db:
         users_count = (await db.execute(select(func.count(User.id)))).scalar() or 0
         orgs_count = (await db.execute(select(func.count(Organization.id)))).scalar() or 0
         active_subs = (
@@ -117,7 +117,11 @@ async def admin_overview(_admin: AuthContext = Depends(require_admin)) -> dict[s
 async def admin_retry_job(
     job_id: uuid.UUID, _admin: AuthContext = Depends(require_admin)
 ) -> dict[str, bool]:
-    async with get_admin_session() as db:
+    async with get_service_session("platform") as db:
+        owner = await db.scalar(select(DurableJob.org_id).where(DurableJob.id == job_id))
+    if owner is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    async with get_tenant_session(owner) as db:
         job = await db.get(DurableJob, job_id, with_for_update=True)
         if not job:
             raise HTTPException(status_code=404, detail="Job not found")
@@ -137,7 +141,9 @@ async def admin_retry_job(
 async def admin_emergency_kill(
     run_id: uuid.UUID, _admin: AuthContext = Depends(require_admin)
 ) -> dict[str, bool]:
-    result = await get_job_queue().request_run_cancellation(run_id)
+    async with get_service_session("platform") as db:
+        owner = await db.scalar(select(Run.org_id).where(Run.id == run_id))
+    result = await get_job_queue().request_run_cancellation(run_id, org_id=owner) if owner else "missing"
     if result == "missing":
         raise HTTPException(status_code=404, detail="Run not found")
     if result == "terminal":

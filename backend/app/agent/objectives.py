@@ -8,7 +8,6 @@ from backend.app.agent.completion import normalize_visible_text
 from backend.app.agent.journey import fingerprint, page_context
 from backend.app.security.policy_gate import PolicyContext, ProposedAction, evaluate_action
 from backend.app.security.ssrf import destination_in_scope
-from backend.app.security.validation_scope import validation_request_allowed
 
 Modality = Literal["pointer", "touch", "keyboard_only", "ax_tree_probe"]
 MODALITIES: tuple[Modality, ...] = ("pointer", "touch", "keyboard_only", "ax_tree_probe")
@@ -81,7 +80,7 @@ class ObjectiveContract(BaseModel):
     def destination_context(self) -> str | None:
         return page_context(self.destination) if self.destination else None
 
-    def admit(self, policy: PolicyContext, modality: Modality, *, sealed: bool, require_journey: bool = False) -> None:
+    def admit(self, policy: PolicyContext, modality: Modality, *, require_journey: bool = False) -> None:
         if require_journey and self.kind != "journey":
             raise ValueError("A required journey cannot be filled by exploration.")
         if modality not in self.compatible_modalities:
@@ -93,5 +92,3 @@ class ObjectiveContract(BaseModel):
                 ProposedAction(action_type="navigate", target_url=url), policy
             ).allowed:
                 raise ValueError("The objective is outside the authorized browser scope.")
-            if sealed and not validation_request_allowed(url, "GET", "document"):
-                raise ValueError("The objective is outside the sealed document scope.")

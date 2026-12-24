@@ -1,9 +1,8 @@
-"""Operator-only validation controls, exact financial bounds and archive reconciliation."""
+"""Operator-only scoring of a signed run against frozen goals and independent dispositions."""
 
 from __future__ import annotations
 
 import argparse
-import asyncio
 import csv
 import hashlib
 import json
@@ -11,34 +10,11 @@ import re
 from collections import Counter
 from decimal import Decimal
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin
 
 from backend.app.agent.completion import matches_visible_name
 from backend.app.agent.journey import page_context
 from backend.app.evidence.confirmation import evidence_status
-from backend.app.llm.pricing import estimate_from_token_limits, usage_micros
-from backend.app.llm.spending import VALIDATION_LIMITS, VALIDATION_MAX_DECISIONS, VALIDATION_RUNS
-
-
-def finances(historical: int) -> dict:
-    maxima = {model: estimate_from_token_limits(model, *limits[:2]).micros for model, limits in VALIDATION_LIMITS.items()}
-    nominal = {model: usage_micros(model, *limits[:2]) for model, limits in VALIDATION_LIMITS.items()}
-    master, sonnet = "claude-opus-5-5", "claude-sonnet-5-5"
-    schedule = [model for _ in range(VALIDATION_RUNS) for model in [master, *([sonnet] * VALIDATION_MAX_DECISIONS)]]
-    nominal_paid = max_nominal_sequence = 0
-    for model in schedule:
-        max_nominal_sequence = max(max_nominal_sequence, nominal_paid + maxima[model])
-        nominal_paid += nominal[model]
-    conservative = sum(maxima[model] for model in schedule)
-    return {"historical_exposure_micros": historical, "outstanding_sonnet_reservation_micros": 28880,
-            "total_request_limit": len(schedule), "old_combined_bound_micros": 6417633,
-            "max_reservation_per_request_micros": maxima, "no_cache_list_max_per_request_micros": nominal,
-            "no_cache_account_credit_bound_micros": nominal_paid,
-            "no_cache_combined_local_bound_micros": historical + max_nominal_sequence,
-            "conservative_account_credit_bound_micros": conservative,
-            "conservative_combined_local_bound_micros": historical + conservative,
-            "active_combined_ceiling_micros": 2250000, "remaining_current_ceiling_micros": 2250000 - historical,
-            "paid_dispatch_authorized": False}
 
 
 def archive_review(archive: Path, adjudication: Path, destination: Path) -> dict:
@@ -66,96 +42,6 @@ def archive_review(archive: Path, adjudication: Path, destination: Path) -> dict
             "adjudication_sha256": hashlib.sha256(adjudication.read_bytes()).hexdigest(),
             "independent_dispositions": Counter(row["independent_disposition"] for row in result),
             "new_labels": Counter(row["current_product_evidence_status"] for row in result)}
-
-
-async def verify_sites(benchmark: dict, site_filter: str | None = None) -> dict:
-    from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
-    from backend.app.config import get_settings
-
-    settings = get_settings()
-    if settings.anthropic_api_key or not settings.live_validation_admission or settings.app_env != "production":
-        raise RuntimeError("The controls require a production-style worker with the scoped guard and no API key.")
-    results = []
-    pool = get_browser_pool()
-    for site in benchmark["sites"]:
-        if site_filter is not None and site["id"] != site_filter:
-            continue
-        host = urlsplit(site["entry"]).hostname
-        entry = site["entry"]
-        for goal in site["goals"]:
-            url = urljoin(entry, goal["path"])
-            for attempt in range(1, 3):
-                spec = BrowserSessionSpec(run_id="sealed-public-controls", session_id=f"{goal['id']}-{attempt}",
-                                          allowed_primary_hosts={host}, read_only=True, record_video=False, record_har=False)
-                async with pool.open_session(spec) as session:
-                    page = session.page
-
-                    async def matches():
-                        title = page.get_by_role("heading", name=goal["heading"], exact=True).first  # noqa: B023
-                        extra = goal.get("additional_text")  # noqa: B023
-                        return page.url == url and await title.is_visible() and (  # noqa: B023
-                            not extra or await page.get_by_text(extra, exact=True).first.is_visible())  # noqa: B023
-
-                    await page.goto(entry, wait_until="domcontentloaded", timeout=25000)
-                    before = await matches()
-                    response = await page.goto(url, wait_until="load", timeout=25000)
-                    after = await matches()
-                    row = {"site": site["id"], "goal": goal["id"], "repeat": attempt, "destination": url,
-                           "status": response.status if response else None, "negative_pass": not before, "positive_pass": after}
-                    label = site["label"]
-                    if label["goal"] == goal["id"] and after:
-                        positive, negative = page.locator(label["selector"]), page.locator(label["negative_selector"])
-                        if await positive.count() != 1 or await negative.count() != 1:
-                            row["label"] = {"id": label["id"], "positive_pass": False, "negative_pass": False,
-                                            "reason": "Independent selector missing or ambiguous"}
-                            results.append(row)
-                            continue
-                        rating = await positive.evaluate("""el => ({
-                            tag: el.tagName, text: (el.innerText || '').trim(), css: el.className,
-                            alt: el.getAttribute('alt'), ariaLabel: el.getAttribute('aria-label'),
-                            ariaLabelledBy: el.getAttribute('aria-labelledby'), title: el.getAttribute('title'),
-                            stars: el.querySelectorAll('.icon-star').length,
-                            painted: !!el.querySelector('.icon-star') && getComputedStyle(el.querySelector('.icon-star'), '::before').content !== 'none',
-                            loaded_width: el.naturalWidth || 0
-                        })""")
-                        no_equivalent = not any(rating[field] for field in ("text", "ariaLabel", "ariaLabelledBy", "title"))
-                        if site["id"] == "books":
-                            observed = rating["css"] == "star-rating Three" and rating["stars"] == 5 and rating["painted"] and not rating["alt"]
-                        else:
-                            observed = rating["tag"] == "IMG" and rating["loaded_width"] > 0 and rating["alt"] == "ecommerce website products"
-                        row["label"] = {"id": label["id"], "positive_pass": await positive.is_visible() and observed and no_equivalent,
-                                        "negative_pass": await negative.is_visible() and await negative.get_attribute("alt") == label["negative_alt"],
-                                        "independent_dom": rating}
-                    results.append(row)
-                    if row["status"] in {403, 429, 503}:
-                        return {"verified": False, "observations": results, "provider_requests": 0,
-                                "stop_reason": "Independent practice site returned a blocking HTTP status"}
-    return {"verified": bool(results) and all(row["status"] == 200 and row["positive_pass"] and row["negative_pass"]
-                            and all(row.get("label", {}).get(check, True) for check in ("positive_pass", "negative_pass"))
-                            for row in results), "observations": results, "provider_requests": 0}
-
-
-async def inspect_discovery(benchmark: dict) -> dict:
-    from backend.app.appintel.explorer import discover_application
-    from backend.app.config import get_settings
-
-    settings = get_settings()
-    if settings.anthropic_api_key or not settings.live_validation_admission:
-        raise RuntimeError("Discovery preflight requires the guard and no provider key.")
-    rows = []
-    for site in benchmark["sites"]:
-        result = await discover_application(entry_url=site["entry"], run_id=f"final-intake-{site['id']}",
-                                            org_id="preflight-only", mode="observe", max_states=8,
-                                            intelligence_mode="observed", llm_gateway=None)
-        views = {state["state_signature"]: state for state in result.app_model["states"]}
-        objectives = result.app_model["intelligence"]["objectives"]
-        goal_urls = {urljoin(site["entry"], goal["path"]) for goal in site["goals"]}
-        objective_urls = sorted({views[obj["destination_state"]]["url"] for obj in objectives
-                                 if obj.get("destination_state") in views})
-        rows.append({"site": site["id"], "observed_states": len(views), "navigation_objective_urls": objective_urls,
-                     "frozen_goal_overlap": len(goal_urls.intersection(objective_urls)), "unfrozen_objectives":
-                     len(set(objective_urls) - goal_urls)})
-    return {"sites": rows, "provider_requests": 0}
 
 
 def score_site(site: dict, capture: dict, adjudication: dict, seats: int, *, heading_comparison: str = "exact",
@@ -322,82 +208,21 @@ async def capture_site(run_id: str, headers: dict, peer_headers: dict, owner_id)
                                    for attempt, receipt in rows if receipt is not None]}
 
 
-async def validation_owner():
-    from backend.app.auth.service import upsert_google_user_and_create_session
-    from backend.app.config import get_settings
-
-    settings = get_settings()
-    if settings.app_env != "production" or settings.service_role != "api" or settings.anthropic_api_key:
-        raise RuntimeError("Collect validation evidence inside the private API service without a provider key.")
-    _, owner, owner_token = await upsert_google_user_and_create_session(
-        email="final-validation-owner@example.test", name="Final validation owner", google_sub=None, avatar_url=None)
-    return owner, {"Authorization": f"Bearer {owner_token}"}
-
-
-async def capture_private_validation(run_id: str) -> dict:
-    from backend.app.auth.service import upsert_google_user_and_create_session
-
-    owner, owner_headers = await validation_owner()
-    _, _, peer_token = await upsert_google_user_and_create_session(
-        email="final-validation-peer@example.test", name="Final validation peer", google_sub=None, avatar_url=None)
-    return await capture_site(run_id, owner_headers,
-                              {"Authorization": f"Bearer {peer_token}"}, owner.id)
-
-
-async def prepare_run_requests() -> dict:
-    """Register only the two private synthetic projects. Emit bodies without admitting or executing jobs."""
-    import httpx
-
-    from backend.app.security.validation_scope import VALIDATION_ENGINES, VALIDATION_ENTRIES
-
-    _, headers = await validation_owner()
-    ready = []
-    async with httpx.AsyncClient(base_url="http://127.0.0.1:8000", timeout=30, trust_env=False, headers=headers) as client:
-        projects = (await client.get("/api/projects")).raise_for_status().json()
-        for entry in sorted(VALIDATION_ENTRIES, reverse=True):
-            slug = "books" if entry == "https://books.toscrape.com/" else "automation-exercise"
-            title = f"Final live validation {slug}"
-            existing = [project for project in projects if project["name"] == title]
-            if existing:
-                if len(existing) != 1 or existing[0]["primary_url"] != entry or len(existing[0]["environments"]) != 1:
-                    raise ValueError("Existing synthetic project scope is ambiguous.")
-                env_id = existing[0]["environments"][0]["id"]
-            else:
-                result = (await client.post("/api/projects", json={"name": title, "primary_url": entry})).raise_for_status().json()
-                env_id = result["default_environment_id"]
-            ready.append({"site": slug, "endpoint": "/api/runs", "idempotency_key": f"crowdlens-final-v2-{slug}",
-                          "body": {"environment_id": env_id, "agent_count": 10, "concurrency": 1,
-                                   "focus_areas": sorted(VALIDATION_ENGINES)}})
-    return {"ready_requests": ready, "runs_admitted": 0, "provider_requests": 0}
-
-
 def main() -> None:
     cli = argparse.ArgumentParser()
     modes = cli.add_subparsers(dest="mode", required=True)
-    costs = modes.add_parser("finances")
-    costs.add_argument("historical_micros", type=int)
     recheck = modes.add_parser("archive")
     for name in ("archive", "adjudication", "output"):
         recheck.add_argument(name, type=Path)
-    proof = modes.add_parser("controls")
-    proof.add_argument("benchmark", type=Path)
-    proof.add_argument("--site", choices=["books", "automation-exercise"])
-    inspect = modes.add_parser("discovery")
-    inspect.add_argument("benchmark", type=Path)
     score = modes.add_parser("score")
     for name in ("benchmark", "capture", "adjudication"):
         score.add_argument(name, type=Path)
     score.add_argument("site")
     score.add_argument("reproduction_dir", type=Path)
-    capture = modes.add_parser("capture")
-    capture.add_argument("run_id")
-    modes.add_parser("prepare-requests")
     args = cli.parse_args()
     if args.mode == "archive":
         result = archive_review(args.archive, args.adjudication, args.output)
-    elif args.mode == "finances":
-        result = finances(args.historical_micros)
-    elif args.mode == "score":
+    else:
         benchmark = json.loads(args.benchmark.read_bytes())
         site = next(site for site in benchmark["sites"] if site["id"] == args.site)
         adjudication = json.loads(args.adjudication.read_bytes())
@@ -405,18 +230,7 @@ def main() -> None:
         result = score_site(site, json.loads(args.capture.read_bytes()), adjudication, benchmark["personas_per_site"],
                             heading_comparison=benchmark.get("heading_comparison", "exact"),
                             require_attested_transition=benchmark.get("require_attested_transition", False))
-    elif args.mode == "capture":
-        result = asyncio.run(capture_private_validation(args.run_id))
-    elif args.mode == "prepare-requests":
-        result = asyncio.run(prepare_run_requests())
-    else:
-        raw = args.benchmark.read_bytes()
-        data = json.loads(raw)
-        result = asyncio.run(verify_sites(data, args.site) if args.mode == "controls" else inspect_discovery(data))
-        result["benchmark_sha256"] = hashlib.sha256(raw).hexdigest()
     print(json.dumps(result, indent=2, sort_keys=True))
-    if result.get("verified") is False:
-        raise SystemExit(1)
 
 
 if __name__ == "__main__":

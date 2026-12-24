@@ -17,7 +17,8 @@ from sqlalchemy import func, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.agent.runtime import interview_persona
-from backend.app.auth.service import AuthContext, get_current_auth, get_tenant_db_for_auth, require_workspace_manager
+from backend.app.auth.capabilities import require_capability
+from backend.app.auth.service import AuthContext, get_current_auth, get_tenant_db_for_auth
 from backend.app.billing.entitlements import dispute_hold, resolve_access
 from backend.app.config import get_settings
 from backend.app.db.models import (
@@ -119,14 +120,14 @@ class CompanionSubmitRequest(BaseModel):
 
 
 @router.post("/api/runs/estimate")
-async def estimate_run_cost(body: EstimateRequest, auth: AuthContext = Depends(require_workspace_manager)) -> dict[str, Any]:
+async def estimate_run_cost(body: EstimateRequest, auth: AuthContext = Depends(require_capability("run.manage"))) -> dict[str, Any]:
     settings = get_settings()
     n = body.agent_count
     cap = _cap_micros(settings.max_run_cost_usd)
     reason = None
     async with get_tenant_session(auth.org.id) as tenant:
         held = await dispute_hold(tenant, auth.org.id)
-    if settings.app_env == "production" and not settings.live_validation_admission:
+    if settings.app_env == "production":
         async with get_tenant_session(auth.org.id) as tenant:
             reason = (await resolve_access(tenant, auth.org.id)).reason(n)
         cap = min(cap, n * settings.inference_micros_per_credit)
@@ -147,14 +148,14 @@ async def estimate_run_cost(body: EstimateRequest, auth: AuthContext = Depends(r
 @router.post("/api/runs")
 async def create_run(
     body: CreateRunRequest,
-    auth: AuthContext = Depends(require_workspace_manager),
+    auth: AuthContext = Depends(require_capability("run.manage")),
     idempotency_key: str | None = Header(default=None, min_length=1, max_length=128, alias="Idempotency-Key"),
 ) -> dict[str, Any]:
     async with get_tenant_session(auth.org.id) as db:
         if auth.grant:
             if (body.environment_id != auth.grant.environment or body.agent_count != auth.grant.seats
                     or body.focus_areas or body.baseline_run_id or body.coordination != "legacy"
-                    or body.concurrency != 2 or get_settings().live_validation_admission):
+                    or body.concurrency != 2):
                 raise HTTPException(403, "Run outside token scope.")
             idempotency_key = auth.grant.request_key
         run = await admit_funded_run(
@@ -326,7 +327,7 @@ async def get_run_detail(
 @router.post("/api/runs/{run_id}/cancel")
 async def cancel_run(
     run_id: uuid.UUID,
-    auth: AuthContext = Depends(require_workspace_manager),
+    auth: AuthContext = Depends(require_capability("run.manage")),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, bool]:
     run = (await db.execute(select(Run).where(Run.id == run_id))).scalar_one_or_none()
@@ -424,7 +425,7 @@ async def interview_run_persona(
     run_id: uuid.UUID,
     session_id: uuid.UUID,
     body: InterviewRequest,
-    auth: AuthContext = Depends(get_current_auth),
+    auth: AuthContext = Depends(require_capability("persona.interview")),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, Any]:
     if get_settings().app_env == "production":
@@ -456,7 +457,7 @@ async def triage_finding(
     run_id: uuid.UUID,
     finding_id: uuid.UUID,
     body: FindingUpdateRequest,
-    auth: AuthContext = Depends(get_current_auth),
+    auth: AuthContext = Depends(require_capability("finding.triage")),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, Any]:
     f = (await db.execute(select(Finding).where(Finding.id == finding_id, Finding.run_id == run_id))).scalar_one_or_none()
@@ -550,7 +551,7 @@ async def export_run_report(
 async def trigger_authorized_load(
     run_id: uuid.UUID,
     body: RunLoadRequest,
-    auth: AuthContext = Depends(require_workspace_manager),
+    auth: AuthContext = Depends(require_capability("load.dispatch")),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, Any]:
     if get_settings().service_role == "api":
@@ -626,7 +627,7 @@ async def trigger_authorized_load(
 @router.post("/api/runs/{run_id}/load/abort")
 async def emergency_abort_load(
     run_id: uuid.UUID,
-    auth: AuthContext = Depends(require_workspace_manager),
+    auth: AuthContext = Depends(require_capability("load.dispatch")),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, bool]:
     owned = await db.scalar(select(Run.id).where(Run.id == run_id, Run.org_id == auth.org.id))
@@ -644,7 +645,7 @@ async def emergency_abort_load(
 async def create_human_companion_task(
     run_id: uuid.UUID,
     body: CompanionCreateRequest,
-    auth: AuthContext = Depends(require_workspace_manager),
+    auth: AuthContext = Depends(require_capability("companion.manage")),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, str]:
     owned = await db.scalar(select(Run.id).where(Run.id == run_id, Run.org_id == auth.org.id))

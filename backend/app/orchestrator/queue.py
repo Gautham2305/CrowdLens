@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from backend.app.db.models import DurableJob, Organization, Run, ScheduledRun
-from backend.app.db.session import get_admin_session
+from backend.app.db.session import get_admin_session, get_tenant_session
 from backend.app.orchestrator.admission import lock_job_run, release_run
 from backend.app.orchestrator.lease_guard import LeaseGuard
 from backend.app.orchestrator.recovery import KEY as UNITS_KEY
@@ -253,14 +253,11 @@ class DurableJobQueue:
                 run.cancel_requested = True
                 await release_run(db, run, status=status)
 
-    async def request_run_cancellation(self, run_id: uuid.UUID, *, org_id: uuid.UUID | None = None) -> str:
-        async with get_admin_session() as db:
-            criteria = [Run.id == run_id]
-            if org_id is not None:
-                criteria.append(Run.org_id == org_id)
-            owner = await db.scalar(select(Run.org_id).where(*criteria))
-            if owner is None:
-                return "missing"
+    async def request_run_cancellation(self, run_id: uuid.UUID, *, org_id: uuid.UUID) -> str:
+        """Cancel inside the owning workspace. The caller has already resolved who owns the run."""
+        owner = org_id
+        async with get_tenant_session(org_id) as db:
+            criteria = [Run.id == run_id, Run.org_id == org_id]
             # Workers lock the execution job before taking the tenant and run
             # locks. Keep that order so cancellation can fence a claimed job.
             jobs = (await db.scalars(select(DurableJob).where(

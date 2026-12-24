@@ -38,6 +38,9 @@ export_env() {
 export APP_ENV=test
 export DATABASE_URL=postgresql+asyncpg://crowdlens_app:app_test@127.0.0.1:$PORT/$DB
 export DATABASE_ADMIN_URL=postgresql+asyncpg://crowdlens_control:control_test@127.0.0.1:$PORT/$DB
+export DATABASE_AUTH_URL=postgresql+asyncpg://crowdlens_auth:auth_test@127.0.0.1:$PORT/$DB
+export DATABASE_BILLING_URL=postgresql+asyncpg://crowdlens_billing:billing_test@127.0.0.1:$PORT/$DB
+export DATABASE_PLATFORM_URL=postgresql+asyncpg://crowdlens_platform:platform_test@127.0.0.1:$PORT/$DB
 export MIGRATION_DATABASE_URL=postgresql+asyncpg://crowdlens_owner:owner_test@127.0.0.1:$PORT/$DB
 export SESSION_SECRET=test-session-secret-key-at-least-32-bytes
 export VAULT_MASTER_KEY=test-master-encryption-key-at-least-32-bytes
@@ -52,19 +55,12 @@ ENV
 
 create_db() {
   psql_owner -d postgres -c "DROP DATABASE IF EXISTS $DB WITH (FORCE)" -c "CREATE DATABASE $DB"
-  # Default privileges are per database, so the role script is replayed idempotently here.
-  psql_owner -d "$DB" <<'SQL'
-DO $$ BEGIN
-  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='crowdlens_app') THEN
-    CREATE ROLE crowdlens_app LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB NOBYPASSRLS PASSWORD 'app_test';
-    CREATE ROLE crowdlens_control LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB BYPASSRLS PASSWORD 'control_test';
-  END IF;
-END $$;
-REVOKE CREATE ON SCHEMA public FROM PUBLIC;
-GRANT USAGE ON SCHEMA public TO crowdlens_app, crowdlens_control;
-ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO crowdlens_control;
-ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO crowdlens_control;
-SQL
+  # The shipped role bootstrap is what the tests exercise.
+  psql_owner -d "$DB" -Atc "SELECT 'DROP ROLE '||rolname||';' FROM pg_roles WHERE rolname LIKE 'crowdlens\_%' AND rolname <> 'crowdlens_owner'" \
+    | psql_owner -d "$DB" >/dev/null
+  POSTGRES_APP_PASSWORD=app_test POSTGRES_CONTROL_PASSWORD=control_test POSTGRES_AUTH_PASSWORD=auth_test \
+    POSTGRES_BILLING_PASSWORD=billing_test POSTGRES_PLATFORM_PASSWORD=platform_test \
+    psql_owner -d "$DB" -f "$ROOT/deploy/postgres-roles.sql"
   (cd "$ROOT" && eval "$(export_env)" && DATABASE_ADMIN_URL="$MIGRATION_DATABASE_URL" "$PY" -m alembic upgrade head)
 }
 

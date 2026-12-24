@@ -97,17 +97,3 @@ async def test_domain_verification_uses_local_pinned_transport_without_following
         allowed, _ = await verify_domain_meta_tag("http://127.0.0.1:8765/valid", "synthetic-token")
         refused, _ = await verify_domain_meta_tag("http://127.0.0.1:8765/redirect", "synthetic-token")
     assert allowed and not refused and received == [b"/valid", b"/redirect"]
-def test_playground_scope_only_admits_pinned_static_payloads(monkeypatch):
-    from types import SimpleNamespace
-
-    from backend.app.security import validation_scope
-    from backend.app.security.apg_diagnostic import APG_PLAYGROUND_ENTRY, APG_PLAYGROUND_FILES
-
-    settings = SimpleNamespace(validation_apg_profile=True, validation_apg_playground_workload=True)
-    monkeypatch.setattr(validation_scope, "get_settings", lambda: settings)
-    for url, (_, kind, _) in APG_PLAYGROUND_FILES.items():
-        assert validation_scope.validation_request_allowed(url, "GET", kind)
-        assert not validation_scope.validation_request_allowed(url, "POST", kind)
-    assert not validation_scope.validation_request_allowed(APG_PLAYGROUND_ENTRY + "?next=/", "GET", "document")
-    assert not validation_scope.validation_request_allowed("https://code.jquery.com/jquery-3.2.1.min.js", "GET", "document")
-    assert not validation_scope.validation_request_allowed("https://code.jquery.com/unlisted.js", "GET", "script")

@@ -15,7 +15,7 @@ from backend.tests.test_run_admission_integration import workspaces  # noqa
 @pytest.mark.asyncio
 async def test_overrun_blocks_only_affected_workspace(scopes, monkeypatch):
     settings, accounts = scopes
-    policy = settings.model_copy(update={"app_env":"production", "live_validation_admission":False})
+    policy = settings.model_copy(update={"app_env": "production"})
     monkeypatch.setattr(spending, "get_settings", lambda: policy)
     first, other = (account[0] for account in accounts)
     async with get_admin_session() as db:

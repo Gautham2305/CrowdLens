@@ -148,57 +148,6 @@ async def test_global_allowance_denies_twenty_competing_gateways_before_dispatch
 
 
 @pytest.mark.asyncio
-async def test_validation_serializes_and_reuses_only_receipted_headroom(scopes, monkeypatch, tmp_path):
-    settings, accounts = scopes
-    org_id, run_id = accounts[0][0]
-    async with get_admin_session() as db:
-        run = await db.get(Run, run_id)
-        run.status = "running"
-        run.agent_count = 10
-    monkeypatch.setattr(settings, "live_validation_admission", True)
-    master = "claude-opus-5-5"
-    request = estimate_request(master, "fixture", "fixture", Reply.model_json_schema(), None, 100)
-    decision = estimate()
-    monkeypatch.setattr(settings, "max_experiment_budget_usd",
-                        dollars(settings.validation_historical_exposure_micros + request.micros + decision.micros))
-    scope = {"org_id": str(org_id), "run_id": str(run_id), "run_budget_override": None}
-
-    async def propose(model=MODEL, bucket="inference", cost=decision):
-        return await reserve_attempt(**scope, model=model, bucket=bucket, estimate=cost)
-
-    marker = tmp_path / "stop"
-    monkeypatch.setattr(settings, "live_validation_stop_file", str(marker))
-    marker.touch()
-    with pytest.raises(BudgetExceededError, match="resource gate is closed"):
-        await propose(master, "discovery", request)
-    marker.unlink()
-    with pytest.raises(BudgetExceededError, match="one master"):
-        await propose()
-    op = await propose(master, "discovery", request)
-    with pytest.raises(BudgetExceededError, match="requires settlement"):
-        await propose()
-    reply = fixture_reply()
-    reply.model = master
-    used, _ = await settle_attempt(op, reply)
-    serial_cap = settings.validation_historical_exposure_micros + used + decision.micros
-    assert serial_cap < settings.validation_historical_exposure_micros + request.micros + decision.micros
-    monkeypatch.setattr(settings, "max_experiment_budget_usd", dollars(serial_cap - 1))
-    with pytest.raises(BudgetExceededError, match="global"):
-        await propose()
-    monkeypatch.setattr(settings, "max_experiment_budget_usd", dollars(serial_cap))
-    persona = await propose()
-    from backend.app.llm.spending import mark_ambiguous
-    await mark_ambiguous(persona, "req_synthetic_unresolved")
-    with pytest.raises(BudgetExceededError, match="reconciliation"):
-        await propose()
-    with pytest.raises(BudgetExceededError, match="purpose or token"):
-        await propose(MODEL, "orchestration", decision)
-    await settle_attempt(persona, fixture_reply(), reference="verified synthetic usage receipt")
-    with pytest.raises(BudgetExceededError, match="master request count"):
-        await propose(master, "discovery", request)
-
-
-@pytest.mark.asyncio
 async def test_workspace_run_and_instant_caps_apply_to_discovery_interview_and_judge(scopes, monkeypatch):
     settings, accounts = scopes
     cap = estimate().micros

@@ -14,7 +14,8 @@ from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.app.auth.service import AuthContext, get_tenant_db_for_auth, require_workspace_manager
+from backend.app.auth.capabilities import require_capability
+from backend.app.auth.service import AuthContext, get_tenant_db_for_auth
 from backend.app.billing.entitlements import dispute_hold, resolve_access
 from backend.app.billing.ledger import (
     process_whop_webhook_idempotently,
@@ -31,7 +32,7 @@ from backend.app.db.models import (
     Subscription,
     WhopAccountLink,
 )
-from backend.app.db.session import get_admin_session, get_tenant_session
+from backend.app.db.session import get_service_session, get_tenant_session
 
 router = APIRouter(tags=["billing"])
 
@@ -54,7 +55,7 @@ async def get_billing_plans() -> dict[str, Any]:
 
 @router.get("/api/billing/summary")
 async def get_billing_summary(
-    auth: AuthContext = Depends(require_workspace_manager),
+    auth: AuthContext = Depends(require_capability("billing.view")),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, Any]:
     access = await resolve_access(db, auth.org.id)
@@ -110,7 +111,7 @@ async def get_billing_summary(
 @router.post("/api/billing/checkout")
 async def create_whop_checkout(
     body: CheckoutRequest,
-    auth: AuthContext = Depends(require_workspace_manager),
+    auth: AuthContext = Depends(require_capability("billing.manage")),
 ) -> dict[str, Any]:
     s = get_settings()
     provider = WhopBillingProvider()
@@ -155,7 +156,7 @@ async def create_whop_checkout(
 @router.post("/api/billing/cancel/{subscription_id}")
 async def cancel_whop_subscription(
     subscription_id: uuid.UUID,
-    auth: AuthContext = Depends(require_workspace_manager),
+    auth: AuthContext = Depends(require_capability("billing.manage")),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, Any]:
     sub = (
@@ -191,7 +192,7 @@ async def whop_webhook_receiver(request: Request) -> dict[str, Any]:
         except (HTTPException, ValueError, httpx.HTTPError):
             # The authenticated notification is retained for operator reconciliation.
             pass
-    async with get_admin_session() as db:
+    async with get_service_session("billing") as db:
         result = await process_whop_webhook_idempotently(db, event=verified, raw_body=raw_body)
         if receipt is not None and not result.get("conflicting_payload"):
             delivery = await db.get(BillingWebhookEvent, verified.webhook_id)

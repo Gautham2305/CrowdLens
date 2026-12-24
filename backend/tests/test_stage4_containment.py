@@ -11,7 +11,7 @@ import httpx
 import jwt
 import pytest
 from backend.app.api.runs_routes import CompanionSubmitRequest
-from backend.app.auth.service import require_workspace_manager
+from backend.app.auth.capabilities import require_capability
 from backend.app.billing.ledger import apply_credit_delta
 from backend.app.billing.whop import WhopBillingProvider
 from backend.app.main import create_app
@@ -38,7 +38,7 @@ async def test_anonymous_surfaces_and_membership():
             assert response.status_code == status
             assert "frame-ancestors 'none'" in response.headers["content-security-policy"]
     with pytest.raises(HTTPException):
-        await require_workspace_manager(SimpleNamespace(role="member"))
+        await require_capability("run.manage")(SimpleNamespace(role="member"))
     with pytest.raises(ValueError):
         CompanionSubmitRequest(participant_label="A", completed=True, duration_seconds=3, stuck_step_url="x" * 2049)
 

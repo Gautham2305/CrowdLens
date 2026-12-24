@@ -28,14 +28,6 @@ from backend.app.evidence.store import EvidenceStore, sign_run_manifest
 from backend.app.llm.allocation import Allocation
 from backend.app.llm.spending import SPEND_LOCK_ID, _cap_micros
 from backend.app.orchestrator.coordination import CoordinationMode
-from backend.app.security.apg_diagnostic import (
-    APG_PLAYGROUND_ADMISSION_KEY,
-    APG_WIKI_ADMISSION_KEY,
-    APG_WIKI_ENTRY,
-    APG_WIKI_FAILED_RUN,
-    configured_apg_stages,
-)
-from backend.app.security.validation_scope import VALIDATION_ENGINES
 from backend.app.verification.service import has_current_authority
 
 
@@ -55,7 +47,7 @@ async def get_run_environment(
     if env.allowed_third_party_origins:
         raise HTTPException(status_code=403, detail="Third-party scope requires separate authorization.")
     settings = get_settings()
-    require_proof = env.mode != "observe" or (settings.app_env == "production" and not settings.live_validation_admission)
+    require_proof = env.mode != "observe" or (settings.app_env == "production")
     if require_proof and not await has_current_authority(db, env):
         raise HTTPException(status_code=403, detail="Current domain ownership verification required.")
     if env.mode in {"sandbox", "load"} and not env.is_sandbox_attested:
@@ -133,32 +125,6 @@ async def admit_funded_run(
     if len(active) >= settings.max_workspace_open_runs:
         raise HTTPException(status_code=429, detail="Workspace execution queue is full. No credits reserved.",
                             headers={"Retry-After": "30"})
-    if settings.validation_apg_profile and (
-        not settings.live_validation_admission or settings.validation_heldout_profile or env.mode != "observe"
-        or (env.base_url, agent_count) not in configured_apg_stages(settings)
-        or (settings.validation_apg_playground_workload and request_key != APG_PLAYGROUND_ADMISSION_KEY)
-        or concurrency != 1 or schedule_id is not None
-        or set(focus_areas or ()) != VALIDATION_ENGINES or env.allowed_third_party_origins
-        or baseline_run_id is not None
-    ):
-        raise HTTPException(status_code=422, detail="The run is outside the private APG diagnostic schedule.")
-    if settings.validation_apg_profile:
-        previous_runs = (await db.execute(select(Run.id, Run.status).join(
-            Environment, Run.environment_id == Environment.id
-        ).where(Run.org_id == org_id, Run.project_id == env.project_id, Run.agent_count == agent_count,
-                Environment.base_url == env.base_url).limit(2))).all()
-        if previous_runs:
-            # One newly authorized identity can follow the exact discovery-only failure.
-            authorized_stage = (
-                settings.validation_apg_wiki_workload and env.base_url == APG_WIKI_ENTRY
-                and request_key == APG_WIKI_ADMISSION_KEY
-                and previous_runs == [(uuid.UUID(APG_WIKI_FAILED_RUN), "failed")]
-                and not await db.scalar(select(AgentSession.id).where(
-                    AgentSession.run_id == uuid.UUID(APG_WIKI_FAILED_RUN), AgentSession.org_id == org_id,
-                ).limit(1))
-            )
-            if not authorized_stage:
-                raise HTTPException(status_code=409, detail="This sealed APG stage has already been admitted.")
     if coordination == "sonnet" and (settings.unified_intelligence or not settings.enable_orchestration_adviser):
         raise HTTPException(status_code=403, detail="The orchestration adviser is disabled.")
     if settings.unified_intelligence and env.mode == "observe":
@@ -171,7 +137,7 @@ async def admit_funded_run(
             raise HTTPException(status_code=404, detail="Baseline run not found")
 
     ceiling = 0
-    if settings.app_env == "production" and settings.unified_intelligence and not settings.live_validation_admission:
+    if settings.app_env == "production" and settings.unified_intelligence:
         ceiling = min(agent_count * settings.inference_micros_per_credit, _cap_micros(settings.max_run_cost_usd))
         try:
             Allocation(agent_count, ceiling)

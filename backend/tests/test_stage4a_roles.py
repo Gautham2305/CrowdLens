@@ -2,6 +2,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
+from backend.app.auth.capabilities import CAPABILITIES, allowed
 from backend.app.auth.service import hash_session_token
 from backend.app.db.models import Membership, Project, UserSession
 from backend.app.db.session import get_admin_session, get_tenant_session
@@ -32,7 +33,7 @@ async def test_role_matrix(workspaces):
                 continue
             method, path = key.split()
             path = path.replace("{project_id}", str(project)).replace("{env_id}", str(env))
-            if role == "expired" or gate == "require_admin" or role == "member" and gate == "require_workspace_manager":
+            if role == "expired" or gate == "require_admin" or gate in CAPABILITIES and not allowed(role, gate):
                 result = await client.request(method, path, headers=headers, json={})
                 assert result.status_code == (401 if role == "expired" else 403), (role, key, result.status_code)
         if role != "expired":
@@ -118,7 +119,7 @@ async def test_admit_credit_partitions_and_reject_before_queue(workspaces, monke
 
     _, accounts = workspaces
     price = MASTER + VERIFICATION + MIN_DECISIONS * COMPLEX
-    policy = admission.get_settings().model_copy(update=dict(app_env="production", live_validation_admission=False,
+    policy = admission.get_settings().model_copy(update=dict(app_env="production",
         max_experiment_budget_usd=1000, max_workspace_cost_usd=1000, max_run_cost_usd=1000))
     monkeypatch.setattr(admission, "get_settings", lambda: policy)
     for (org, _, env, _), count in zip(accounts, (1, 20), strict=True):

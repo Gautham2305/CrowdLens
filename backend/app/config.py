@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import secrets
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import make_url
 
 DEFAULT_WHOP_PLAN_MAP: dict[str, dict[str, Any]] = {
     "instant_audit": {
@@ -79,29 +83,36 @@ class Settings(BaseSettings):
     app_base_url: str = "http://localhost:3000"
     api_base_url: str = "http://localhost:8000"
 
-    database_admin_url: str = (
-        "postgresql+asyncpg://crowdlens_admin:crowdlens_dev_admin@127.0.0.1:5433/crowdlens"
+    database_admin_url: str = Field(
+        default="postgresql+asyncpg://crowdlens_admin:crowdlens_dev_admin@127.0.0.1:5433/crowdlens", repr=False,
     )
-    database_url: str = (
-        "postgresql+asyncpg://crowdlens_app:crowdlens_dev_app@127.0.0.1:5433/crowdlens"
+    database_url: str = Field(
+        default="postgresql+asyncpg://crowdlens_app:crowdlens_dev_app@127.0.0.1:5433/crowdlens", repr=False,
     )
+    # Request-path service roles without row-security bypass. Required for the production API.
+    database_auth_url: str = Field(default="", repr=False)
+    database_billing_url: str = Field(default="", repr=False)
+    database_platform_url: str = Field(default="", repr=False)
 
     session_secret: str = Field(
+        repr=False,
         default_factory=lambda: secrets.token_hex(32),
         description="HMAC key for session tokens. Must be explicitly set in production.",
     )
     rotation_keys_json: str = Field(default="", repr=False, exclude=True)
     vault_master_key: str = Field(
+        repr=False,
         default_factory=lambda: secrets.token_hex(32),
         description="Master key for HKDF/AES-256-GCM credential encryption.",
     )
     manifest_signing_key: str = Field(
+        repr=False,
         default_factory=lambda: secrets.token_hex(32),
         description="HMAC-SHA256 key for evidence run manifests.",
     )
 
     # LLM providers & models (verified 2026 Anthropic API identifiers)
-    anthropic_api_key: str = ""
+    anthropic_api_key: str = Field(default="", repr=False)
     anthropic_model_fast: str = "claude-haiku-5-5"
     anthropic_model_smart: str = "claude-sonnet-5-5"
     enable_orchestration_adviser: bool = False
@@ -110,8 +121,8 @@ class Settings(BaseSettings):
     adaptive_persona_routing: bool = False
     quality_first_personas: bool = False
     inference_layout_maps: bool = True
-    openai_api_key: str = ""
-    gemini_api_key: str = ""
+    openai_api_key: str = Field(default="", repr=False)
+    gemini_api_key: str = Field(default="", repr=False)
 
     # Strict spending limits
     max_experiment_budget_usd: float = 20.0
@@ -119,36 +130,24 @@ class Settings(BaseSettings):
     max_run_cost_usd: float = 4.50
     # Explicit commercial cost policy. No purchased-credit valuation is implied by a plan's sticker price.
     inference_micros_per_credit: int = 0
+    # Private staging only: lets a production-shaped deployment talk to the Whop sandbox.
+    allow_sandbox_billing: bool = False
     max_instant_audit_cost_usd: float = 0.12
-    # Opt-in on a fresh, private validation database only. The global cap then includes historical exposure.
-    live_validation_admission: bool = False
-    live_validation_stop_file: str = ""
-    validation_apg_resource_monitor: bool = False
-    validation_apg_continuation: bool = False
-    validation_apg_heldout_documents: bool = False
-    validation_apg_switch_holdout: bool = False
-    validation_apg_layout_holdout: bool = False
-    validation_apg_wiki_workload: bool = False
-    validation_apg_playground_workload: bool = False
-    validation_heldout_profile: bool = False
-    validation_apg_profile: bool = False
-    validation_historical_exposure_micros: int = Field(default=175713, ge=175713)
-
     # Google OAuth 2.0
     google_client_id: str = ""
-    google_client_secret: str = ""
+    google_client_secret: str = Field(default="", repr=False)
     google_redirect_uri: str = "http://localhost:3000/api/auth/google/callback"
 
     # Whop Commercial Billing (primary & sole initial MoR)
     whop_env: Literal["sandbox", "production"] = "sandbox"
-    whop_api_key: str = ""
-    whop_webhook_secret: str = ""
+    whop_api_key: str = Field(default="", repr=False)
+    whop_webhook_secret: str = Field(default="", repr=False)
     whop_company_id: str = ""
     whop_app_id: str = ""
     whop_token_public_key: str = ""
     whop_token_issuer: str = ""
     whop_client_id: str = ""
-    whop_client_secret: str = ""
+    whop_client_secret: str = Field(default="", repr=False)
     whop_api_version_date: str = "2026-07-01"
     whop_plan_map_json: str = ""
 
@@ -163,10 +162,10 @@ class Settings(BaseSettings):
     storage_backend: Literal["local", "s3"] = "local"
     s3_endpoint_url: str = ""
     s3_bucket: str = ""
-    s3_access_key_id: str = ""
-    s3_secret_access_key: str = ""
+    s3_access_key_id: str = Field(default="", repr=False)
+    s3_secret_access_key: str = Field(default="", repr=False)
 
-    google_crux_api_key: str = ""
+    google_crux_api_key: str = Field(default="", repr=False)
     inbound_smtp_host: str = "127.0.0.1"
     inbound_smtp_port: int = 2525
     inbound_email_domain: str = "inbox.crowdlens.local"
@@ -223,6 +222,63 @@ class Settings(BaseSettings):
     def unified_intelligence(self) -> bool:
         return self.app_env == "production"
 
+    def service_database_url(self, service: str) -> str:
+        url = {"auth": self.database_auth_url, "billing": self.database_billing_url,
+               "platform": self.database_platform_url}[service]
+        if not url and self.app_env == "production":
+            raise RuntimeError(f"Production requires DATABASE_{service.upper()}_URL.")
+        return url
+
+    def _production_problems(self) -> list[str]:
+        """Settings that start cleanly but would misbill, leak or spend without a limit."""
+        # Retired evaluation switches must not look accepted by a commercial deployment.
+        problems = [f"{name} is not supported in production" for name in sorted(os.environ)
+                    if name.startswith(("VALIDATION_", "LIVE_VALIDATION_"))]
+        problems += [f"{name.upper()} must be an https origin" for name in ("app_base_url", "api_base_url")
+                     if not self._https_origin(getattr(self, name))]
+        urls = {"database_url": self.database_url}
+        if self.service_role == "api":
+            urls |= {f"database_{name}_url": getattr(self, f"database_{name}_url")
+                     for name in ("auth", "billing", "platform")}
+            if "database_admin_url" in self.model_fields_set:
+                problems.append("DATABASE_ADMIN_URL must not be given to the API")
+            if self.whop_env != "production" and not self.allow_sandbox_billing:
+                problems.append("WHOP_ENV must be production, or ALLOW_SANDBOX_BILLING explicitly enabled for staging")
+            if not self.whop_company_id:
+                problems.append("WHOP_COMPANY_ID is required")
+            for slug, plan in self.billing_plans.items():
+                if plan.get("price_usd") and not (plan.get("whop_plan_id") or plan.get("plan_id")):
+                    problems.append(f"WHOP_PLAN_MAP_JSON has no provider plan for {slug}")
+        else:
+            urls["database_admin_url"] = self.database_admin_url
+        for name, url in urls.items():
+            if not url or name not in self.model_fields_set or "crowdlens_dev" in url or "127.0.0.1:5433" in url:
+                problems.append(f"{name.upper()} must be set explicitly")
+        users = [make_url(url).username for url in urls.values() if url]
+        if len(set(users)) != len(users):
+            problems.append("each database URL must use its own role")
+        if self.inference_micros_per_credit <= 0:
+            problems.append("INFERENCE_MICROS_PER_CREDIT must be positive")
+        for name in ("max_run_cost_usd", "max_workspace_cost_usd", "max_experiment_budget_usd"):
+            if getattr(self, name) <= 0:
+                problems.append(f"{name.upper()} must be positive")
+        if not self.max_run_cost_usd <= self.max_workspace_cost_usd <= self.max_experiment_budget_usd:
+            problems.append("inference caps must satisfy run <= workspace <= platform")
+        return problems
+
+    @staticmethod
+    def _https_origin(value: str) -> bool:
+        parsed = urlsplit(value)
+        return (parsed.scheme == "https" and bool(parsed.hostname) and parsed.path in {"", "/"}
+                and not parsed.query and not parsed.fragment and not parsed.username)
+
+    def fingerprint(self) -> str:
+        """Digest of the non-secret configuration, for comparing deployments without revealing values."""
+        public = {name: value for name, value in self
+                  if type(self).model_fields[name].repr and not any(
+                      word in name for word in ("key", "secret", "password", "token", "email", "database"))}
+        return hashlib.sha256(json.dumps(public, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
     def validate_production_readiness(self) -> list[str]:
         """Return missing or unsafe settings; raises in production if critical secrets missing."""
         if self.rotation_keys_json:
@@ -255,6 +311,9 @@ class Settings(BaseSettings):
                         missing.append(field.upper())
             if missing:
                 raise RuntimeError(f"Production requires configured secrets: {', '.join(missing)}")
+            problems = self._production_problems()
+            if problems:
+                raise RuntimeError("Unsafe production configuration: " + "; ".join(problems))
         else:
             if not self.anthropic_api_key:
                 warnings.append("ANTHROPIC_API_KEY not set: live LLM calls blocked until configured.")

@@ -15,7 +15,6 @@ from pydantic import BaseModel, Field
 from backend.app.agent.completion import normalize_visible_text
 from backend.app.appintel.intelligence import IntelligenceMode, build_intelligence
 from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
-from backend.app.config import get_settings
 from backend.app.detectors.semantic_states import DISCLOSURES_JS, open_native_disclosure
 from backend.app.llm.gateway import LLMGateway
 from backend.app.perception.serializer import (
@@ -26,7 +25,6 @@ from backend.app.perception.serializer import (
 )
 from backend.app.security.policy_gate import EnvironmentMode, PolicyContext, ProposedAction, evaluate_action
 from backend.app.security.redactor import redact_evidence_url, redact_text
-from backend.app.security.validation_scope import validation_request_allowed
 
 
 async def _observe_panel_witness(page, spec: BrowserSessionSpec) -> str | None:
@@ -343,9 +341,6 @@ async def discover_application(
                 url, from_sig, via_label = queue.popleft()
             norm_url = url if bounded else url.split("#", 1)[0]
             if norm_url in visited_urls:
-                continue
-            if get_settings().live_validation_admission and not validation_request_allowed(norm_url, "GET", "document"):
-                blocked_routes.append({"url": redact_evidence_url(norm_url, extra_secrets), "reason": "Outside validation route scope"})
                 continue
             discovered_label = f"{via_label} {urlsplit(norm_url).path}" if bounded and from_sig else ""
             decision = evaluate_action(ProposedAction(action_type="navigate", target_url=norm_url,

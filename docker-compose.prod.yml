@@ -1,6 +1,6 @@
 # CrowdLens production packaging. Supply an explicit environment file when staging.
 x-runtime-environment: &runtime-environment
-  INFERENCE_MICROS_PER_CREDIT: ${INFERENCE_MICROS_PER_CREDIT:-0}
+  INFERENCE_MICROS_PER_CREDIT: ${INFERENCE_MICROS_PER_CREDIT:?Set the inference allowance per credit}
   MAX_RUN_COST_USD: ${MAX_RUN_COST_USD:-4.50}
   MAX_EXPERIMENT_BUDGET_USD: ${MAX_EXPERIMENT_BUDGET_USD:-20.0}
   MAX_WORKSPACE_COST_USD: ${MAX_WORKSPACE_COST_USD:-20.0}
@@ -8,7 +8,6 @@ x-runtime-environment: &runtime-environment
   APP_BASE_URL: ${APP_BASE_URL:?Set APP_BASE_URL}
   API_BASE_URL: ${API_BASE_URL:?Set API_BASE_URL}
   DATABASE_URL: ${DATABASE_URL:?Set the tenant role DSN}
-  DATABASE_ADMIN_URL: ${DATABASE_ADMIN_URL:?Set the control role DSN}
   VAULT_MASTER_KEY: ${VAULT_MASTER_KEY:?Set the vault key}
   MANIFEST_SIGNING_KEY: ${MANIFEST_SIGNING_KEY:?Set the manifest key}
   ARTIFACTS_DIR: /app/artifacts
@@ -40,6 +39,9 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-crowdlens}
       POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:?Set the tenant database password}
       POSTGRES_CONTROL_PASSWORD: ${POSTGRES_CONTROL_PASSWORD:?Set the control database password}
+      POSTGRES_AUTH_PASSWORD: ${POSTGRES_AUTH_PASSWORD:?Set the sign-in service database password}
+      POSTGRES_BILLING_PASSWORD: ${POSTGRES_BILLING_PASSWORD:?Set the billing service database password}
+      POSTGRES_PLATFORM_PASSWORD: ${POSTGRES_PLATFORM_PASSWORD:?Set the console service database password}
     volumes:
       - pgdata_prod:/var/lib/postgresql/data
       - ./deploy/postgres-roles.sql:/docker-entrypoint-initdb.d/10-crowdlens-roles.sql:ro
@@ -71,6 +73,10 @@ services:
     environment:
       <<: *runtime-environment
       SERVICE_ROLE: api
+      DATABASE_AUTH_URL: ${DATABASE_AUTH_URL:?Set the sign-in role DSN}
+      DATABASE_BILLING_URL: ${DATABASE_BILLING_URL:?Set the billing role DSN}
+      DATABASE_PLATFORM_URL: ${DATABASE_PLATFORM_URL:?Set the console role DSN}
+      ALLOW_SANDBOX_BILLING: ${ALLOW_SANDBOX_BILLING:-false}
       SESSION_SECRET: ${SESSION_SECRET:?Set the session key}
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:?Set the Google client ID}
       GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:?Set the Google client secret}
@@ -117,11 +123,8 @@ services:
     environment:
       <<: *runtime-environment
       SERVICE_ROLE: worker
+      DATABASE_ADMIN_URL: ${DATABASE_ADMIN_URL:?Set the control role DSN}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
-      LIVE_VALIDATION_ADMISSION: ${LIVE_VALIDATION_ADMISSION:-false}
-      VALIDATION_HISTORICAL_EXPOSURE_MICROS: ${VALIDATION_HISTORICAL_EXPOSURE_MICROS:-175713}
-      MAX_EXPERIMENT_BUDGET_USD: ${MAX_EXPERIMENT_BUDGET_USD:-20.0}
-      MAX_WORKSPACE_COST_USD: ${MAX_WORKSPACE_COST_USD:-20.0}
       MAX_CONCURRENT_BROWSERS: ${MAX_CONCURRENT_BROWSERS:-1}
       INFERENCE_LAYOUT_MAPS: ${INFERENCE_LAYOUT_MAPS:-false}
       K6_BINARY_PATH: /usr/bin/k6

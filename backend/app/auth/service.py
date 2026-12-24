@@ -24,7 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.auth import run_grant
 from backend.app.config import get_settings
 from backend.app.db.models import AuditLog, Membership, Organization, User, UserSession, WhopAccountLink
-from backend.app.db.session import bind_session_tenant, get_admin_session
+from backend.app.db.session import bind_session_tenant, get_service_session
 
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"  # noqa: S105
@@ -140,7 +140,7 @@ async def upsert_google_user_and_create_session(
         google_sub is not None and (not google_sub or google_sub != google_sub.strip() or not google_sub.isprintable())
     ):
         raise HTTPException(status_code=403, detail="A stable provider identity is required.")
-    async with get_admin_session() as db:
+    async with get_service_session("auth") as db:
         user: User | None = None
         if google_sub:
             res = await db.execute(select(User).where(User.google_sub == google_sub))
@@ -224,7 +224,7 @@ def _record_login(
 async def start_linked_whop_session(
     whop_user_id: str, *, user_agent: str | None, ip_address: str | None,
 ) -> tuple[User, Organization, str]:
-    async with get_admin_session() as db:
+    async with get_service_session("auth") as db:
         matches = (await db.execute(select(User, Organization)
             .select_from(WhopAccountLink)
             .join(User, User.id == WhopAccountLink.user_id)
@@ -300,17 +300,13 @@ async def get_current_auth(
         return AuthContext(user=user, org=org, role=row["member_role"], session_id=row["session_id"], grant=grant)
 
 
-async def require_workspace_manager(auth: AuthContext = Depends(get_current_auth)) -> AuthContext:
-    if auth.role not in {"admin", "owner"}:
-        raise HTTPException(status_code=403, detail="Workspace administrator permission required.")
-    return auth
-
-
 async def require_admin(request: Request, auth: AuthContext = Depends(get_current_auth)) -> AuthContext:
     if auth.user.role != "admin" or auth.user.email.lower() not in get_settings().admin_email_set:
         raise HTTPException(status_code=403, detail="Founder admin privilege required")
-    async with get_admin_session() as db:
-        session = await db.get(UserSession, auth.session_id)
+    async with get_service_session("platform") as db:
+        session = (await db.execute(select(
+            UserSession.revoked_at, UserSession.expires_at, UserSession.created_at,
+        ).where(UserSession.id == auth.session_id))).one_or_none()
         now = datetime.now(UTC)
         if (not session or session.revoked_at or session.expires_at <= now
                 or session.created_at <= now - timedelta(minutes=15)):

@@ -58,14 +58,8 @@ from backend.app.evidence.pipeline import verify_and_assemble_findings
 from backend.app.evidence.store import EvidenceStore, StoredArtifact, index_artifact, sign_run_manifest
 from backend.app.llm.allocation import persona_wallet
 from backend.app.llm.gateway import LLMGateway
-from backend.app.llm.spending import VALIDATION_PERSONAS_PER_RUN, BudgetExceededError
+from backend.app.llm.spending import BudgetExceededError
 from backend.app.orchestrator import progress
-from backend.app.orchestrator.apg_diagnostic import (
-    apg_objectives,
-    continuation_execution,
-    read_apg_stage,
-    require_apg_followup,
-)
 from backend.app.orchestrator.coordination import (
     Check,
     CoordinationMode,
@@ -79,20 +73,16 @@ from backend.app.orchestrator.coordination import (
 from backend.app.orchestrator.queue import get_job_queue
 from backend.app.orchestrator.recovery import KEY as UNITS_KEY
 from backend.app.orchestrator.recovery import EngineResult, ObserveUnits, current_claim
-from backend.app.orchestrator.resource_pause import RESOURCE_LEASE_DIRECTORY, SpecialistResourcePause
-from backend.app.personas.generator import GeneratedPersona, build_coverage_map, generate_persona_population
+from backend.app.personas.generator import build_coverage_map, generate_persona_population
 from backend.app.reporting.exporters import diff_findings_against_baseline
-from backend.app.security.apg_diagnostic import configured_apg_stages
 from backend.app.security.http_client import http_origin, pinned_http_client
 from backend.app.security.policy_gate import EnvironmentMode
 from backend.app.security.redactor import redact_evidence, redact_evidence_url, redact_session_memory
-from backend.app.security.validation_scope import VALIDATION_ENGINES, validation_entries, validation_request_allowed
 from backend.app.security.vault import decrypt_secret
 from backend.app.verification.service import has_current_authority, normalize_target_host, validate_load_dispatch
 
 
-def specialist_states(entry_url: str, discovered: list[dict[str, Any]], outcomes: list[AgentSessionOutcome],
-                      *, sealed_scope: bool) -> list[dict[str, Any]]:
+def specialist_states(entry_url: str, discovered: list[dict[str, Any]], outcomes: list[AgentSessionOutcome]) -> list[dict[str, Any]]:
     """Add a bounded set of successful browser-observed documents after the independent journeys finish."""
     known = {row["url"] for row in discovered}
     added_families: set[tuple[str, ...]] = set()
@@ -102,8 +92,7 @@ def specialist_states(entry_url: str, discovered: list[dict[str, Any]], outcomes
             try:
                 parts = urlsplit(url)
                 permitted = (url not in known and not (parts.query or parts.fragment)
-                             and http_origin(url) == http_origin(entry_url)
-                             and (not sealed_scope or validation_request_allowed(url, "GET", "document")))
+                             and http_origin(url) == http_origin(entry_url))
             except ValueError:
                 continue
             if not permitted or (family := route_family(url)) in added_families:
@@ -167,15 +156,11 @@ async def execute_full_run(
         settings.app_env != "test" or not settings.isolate_target_processes
     ):
         raise RuntimeError("Diagnostic objectives and gateway overrides require the isolated test environment.")
-    if specified_objectives is not None and settings.live_validation_admission:
-        raise RuntimeError("The existing sealed live cohort requires autonomous master assignment.")
     bus = get_run_event_bus()
     queue = get_job_queue()
     store = EvidenceStore()
     run_id_str = str(run_id)
     lease = current_claim(org_id, run_id)
-    diagnostic_stage = None
-    apg_master = None
 
     async with get_tenant_session(org_id) as db:
         run_row = (await db.execute(select(Run).where(Run.id == run_id))).scalar_one()
@@ -210,39 +195,17 @@ async def execute_full_run(
         baseline_run_id = run_row.baseline_run_id
         focus_areas = list(run_row.focus_areas or [])
         allowed_third_party = set(env_row.allowed_third_party_origins or [])
-        if settings.validation_apg_profile:
-            diagnostic_stage = configured_apg_stages(settings).get((entry_url, agent_count))
-            if (not diagnostic_stage or not settings.live_validation_admission or settings.validation_heldout_profile
-                    or not settings.isolate_target_processes or settings.max_concurrent_browsers != 1
-                    or not unified or mode != "observe" or run_row.concurrency != 1
-                    or cred_rows or allowed_third_party or set(focus_areas) != VALIDATION_ENGINES):
-                raise RuntimeError("The run is outside the sealed private APG diagnostic scope.")
-            if diagnostic_stage in {"B", "C"}:
-                apg_master, master_digest = await read_apg_stage(db, run_row, "A", store)
-            if diagnostic_stage == "B":
-                specified_objectives = apg_objectives()
-            if diagnostic_stage == "C":
-                if settings.validation_apg_continuation:
-                    apg_execution, execution_digest = continuation_execution(run_row, store)
-                else:
-                    apg_execution, execution_digest = await read_apg_stage(db, run_row, "B", store)
-                require_apg_followup(master_digest, execution_digest, apg_execution)
-        elif settings.live_validation_admission and (
-            not unified or mode != "observe" or entry_url not in validation_entries() or allowed_third_party or cred_rows
-            or set(focus_areas) != VALIDATION_ENGINES or agent_count != VALIDATION_PERSONAS_PER_RUN
-        ):
-            raise RuntimeError("The validation run is outside the sealed public read-only scope.")
         credits_reserved = run_row.credits_reserved
         is_verified = await has_current_authority(db, env_row)
-        if settings.app_env == "production" and not settings.live_validation_admission and (
+        if settings.app_env == "production" and (
             not is_verified or mode != env_row.mode or allowed_third_party
         ):
             raise RuntimeError("Environment authority changed before execution.")
 
         eligible = (lease is not None and unified and coordination_mode == "deterministic" and mode == "observe"
-                    and not cred_rows and not allowed_third_party and not settings.live_validation_admission
+                    and not cred_rows and not allowed_third_party
                     and specified_objectives is None and isolated_agent_gateway is None and isolated_adviser_gateway is None
-                    and not bind_observe_actions and not settings.validation_apg_resource_monitor)
+                    and not bind_observe_actions)
         if lease and lease.packet and not eligible:
             raise RuntimeError("The execution scope no longer permits recovery.")
         scope = {"project": str(project_id), "environment": str(env_id), "entry": entry_url, "count": agent_count,
@@ -300,8 +263,7 @@ async def execute_full_run(
     })
 
     # 1. Shared Application Discovery & Intelligence
-    discovery: DiscoveryResult = (units.discovery if units else DiscoveryResult.model_validate(apg_master["discovery"])
-                                  if diagnostic_stage == "C" else await discover_application(
+    discovery: DiscoveryResult = (units.discovery if units else await discover_application(
         entry_url=entry_url,
         run_id=run_id_str,
         org_id=str(org_id),
@@ -319,28 +281,6 @@ async def execute_full_run(
         allow_layout=settings.inference_layout_maps,
         unified_intelligence=unified, is_instant_audit=is_instant,
     ))
-    intelligence = discovery.app_model.get("intelligence", {})
-    assignment_recovery = diagnostic_stage in {"L", "M"} and intelligence.get("assignment_issues") is not None
-    if settings.live_validation_admission and diagnostic_stage != "B" and (
-        not unified or (intelligence.get("advisory_status") != "accepted" and not assignment_recovery)
-    ):
-        diagnostic = {"status": intelligence.get("advisory_status", "unavailable"),
-                      "failure": intelligence.get("advisory_failure") or {"code": "master_unavailable"},
-                      "observed_states": len(discovery.app_model.get("states", [])),
-                      "offered_objectives": len(intelligence.get("objectives", [])), "scheduled_personas": agent_count}
-        async with get_tenant_session(org_id) as db:
-            failed_run = await db.get(Run, run_id, with_for_update=True)
-            if failed_run is not None and failed_run.status == "running":
-                failed_run.summary_json = {**(failed_run.summary_json or {}), "discovery_admission": diagnostic}
-                try:
-                    artifact = store.put_bytes(org_id=str(org_id), run_id=str(run_id), kind="discovery_failure_json",
-                                               data=json.dumps(diagnostic, sort_keys=True).encode(), content_type="application/json")
-                except OSError:
-                    artifact = None
-                if artifact is not None:
-                    await index_artifact(db, org_id=org_id, run_id=run_id, artifact=artifact)
-        raise RuntimeError("The validation requires accepted Opus assignments; no persona fallback was executed.")
-
     if not resumed:
         # Persist isolated state understanding cache entries & AppModel
         async with get_tenant_session(org_id) as db:
@@ -410,16 +350,11 @@ async def execute_full_run(
     requested_engines = focus_areas if focus_areas else None
     grounded_intelligence = "intelligence" in discovery.app_model
     coverage_items = build_coverage_map(discovery, mode=mode, has_load_auth=has_load_auth, requested_engines=requested_engines)
-    if diagnostic_stage == "A":
-        coverage_items = [item.model_copy(update={"status": "inapplicable", "reason": "Discovery-only APG stage"})
-                          for item in coverage_items]
     from backend.app.security.policy_gate import PolicyContext
 
     objective_policy = PolicyContext(mode=mode, allowed_origins=allowed_primary_hosts,
                                      test_inbox_domains=set(), payment_sandbox_verified=False, live_payment_detected=False)
-    personas = (units.personas if units else [GeneratedPersona.model_validate(p).model_copy(update={"id": str(uuid.uuid4())})
-                 for p in apg_master["personas"][:2]] if diagnostic_stage == "C" else
-                await generate_persona_population(
+    personas = (units.personas if units else await generate_persona_population(
         discovery=discovery,
         agent_count=agent_count,
         is_instant_audit=is_instant,
@@ -428,18 +363,13 @@ async def execute_full_run(
         org_id=str(org_id),
         use_master_assignments=unified and specified_objectives is None,
         specified_objectives=specified_objectives,
-        assign_independent_modalities=diagnostic_stage == "B",
         assignment_policy=objective_policy,
-        sealed_assignments=settings.live_validation_admission,
     ))
-    if (diagnostic_stage == "A" and len(personas) != 6) or (diagnostic_stage == "C" and len(personas) != 2):
-        raise RuntimeError("The APG cohort did not preserve its sealed persona allocation.")
-
     for persona in personas:
         objective = persona.mission.objective_contract
         if objective is not None:
             objective.admit(objective_policy, persona.behavioral_profile.input_modality,
-                            sealed=settings.live_validation_admission, require_journey=specified_objectives is not None)
+                            require_journey=specified_objectives is not None)
 
     if eligible and (not grounded_intelligence or any(
         item.status == "scheduled" and item.engine in {"load", "payments"} for item in coverage_items
@@ -728,30 +658,15 @@ async def execute_full_run(
             return outcome
 
     async with asyncio.TaskGroup() as tasks:
-        agent_tasks = [tasks.create_task(run_in_slot(idx, persona)) for idx, persona in enumerate(personas)
-                       if diagnostic_stage != "A"]
+        agent_tasks = [tasks.create_task(run_in_slot(idx, persona)) for idx, persona in enumerate(personas)]
     agent_outcomes = [task.result() for task in agent_tasks]
 
     # 4. Run All Applicable Deterministic Quality Engines
     await progress.publish(org_id, run_id, {"type": "phase", "phase": "engines"})
     await bus.publish(run_id_str, {"type": "phase", "phase": "engines", "message": "Running deterministic testing engines"})
-    pause = None
-    if settings.validation_apg_resource_monitor:
-        if not diagnostic_stage or not RESOURCE_LEASE_DIRECTORY.is_dir() or not settings.live_validation_stop_file:
-            raise RuntimeError("Specialist recovery requires the private APG telemetry mount.")
-        pause = SpecialistResourcePause(RESOURCE_LEASE_DIRECTORY, Path(settings.live_validation_stop_file))
-        async with get_tenant_session(org_id) as db:
-            row = await db.scalar(select(Run).where(Run.id == run_id, Run.org_id == org_id).with_for_update())
-            if row is None or row.status != "running" or row.cancel_requested:
-                raise RuntimeError("Specialist recovery requires an active run.")
-            row.summary_json = {**(row.summary_json or {}), "read_only_specialists": True}
-
-    async def specialist(operation):
-        return await (pause.run(operation) if pause else operation())
-
     async def measured_unit(engine: str, operation):
         if not units:
-            return await specialist(operation)
+            return await operation()
         if engine in units.specialists:
             saved = units.specialists[engine]
             return saved.findings, saved.metadata
@@ -760,7 +675,7 @@ async def execute_full_run(
             await lease.lock(db)
         if await queue.is_run_cancelled(run_id):
             raise RuntimeError("Cancelled before specialist execution.")
-        findings, metadata = await specialist(operation)
+        findings, metadata = await operation()
         units.specialists[engine] = EngineResult(
             findings=[replace(f, screenshot_png=None) for f in findings], metadata=metadata)
         await lease.persist(units)
@@ -769,8 +684,7 @@ async def execute_full_run(
     cov_by_engine = {c.engine: c for c in coverage_items}
     all_candidates: list[CandidateFinding] = []
     discovery_states = discovery.app_model["states"]
-    states_list = specialist_states(entry_url, discovery_states, agent_outcomes,
-                                    sealed_scope=settings.live_validation_admission) if mode == "observe" else discovery_states
+    states_list = specialist_states(entry_url, discovery_states, agent_outcomes) if mode == "observe" else discovery_states
 
     functional_meta: dict[str, Any] = {}
     if cov_by_engine["functional"].status == "scheduled":
@@ -831,7 +745,7 @@ async def execute_full_run(
     if cov_by_engine["performance"].status == "scheduled":
         perf_findings, perf_meta = await measured_unit("performance", lambda: run_performance_engine(
             run_id=run_id_str, entry_url=entry_url, discovered_states=states_list,
-            include_external_checks=do_lighthouse and not settings.live_validation_admission,
+            include_external_checks=do_lighthouse,
         ))
         all_candidates.extend(perf_findings)
 
@@ -962,13 +876,13 @@ async def execute_full_run(
 
     async def inspect_objective(task: Objective, state: State) -> Inspection:
         if task.check == "links":
-            evidence, findings = await specialist(lambda: inspect_section_links(run_id=run_id_str, url=state.url, task_id=task.task_id))
+            evidence, findings = await inspect_section_links(run_id=run_id_str, url=state.url, task_id=task.task_id)
             return Inspection(evidence, findings)
         scoped = [{"url": state.url, "disclosure": state.disclosure}]
         if task.check == "accessibility":
-            findings, meta = await specialist(lambda: run_accessibility_engine(
+            findings, meta = await run_accessibility_engine(
                 run_id=run_id_str, entry_url=entry_url, discovered_states=scoped, agent_outcomes=[],
-            ))
+            )
             checked = state.url in meta.get("observed_urls", [])
             return Inspection(({"check": task.check, "rules_flagged": meta["axe_violations_total"]},) if checked else (), tuple(findings))
         if task.check == "responsive":
@@ -981,14 +895,14 @@ async def execute_full_run(
                 )
                 return findings, completed, limits
 
-            findings, completed, limits = await specialist(scoped_responsive)
+            findings, completed, limits = await scoped_responsive()
             responsive_limits.extend(limits)
             verified_state = state.id if state.disclosure else state.url
             return Inspection(({"check": task.check, "findings": len(findings)},) if verified_state in completed else (), tuple(findings))
         if task.check == "performance":
-            findings, meta = await specialist(lambda: run_performance_engine(
+            findings, meta = await run_performance_engine(
                 run_id=run_id_str, entry_url=entry_url, discovered_states=scoped, include_external_checks=False,
-            ))
+            )
             return Inspection(tuple(sample for sample in meta["lab_vitals"] if sample["url"] == state.url), tuple(findings))
         raise ValueError("The specialist is not enabled.")
 
@@ -1019,7 +933,7 @@ async def execute_full_run(
             total_personas=len(personas),
             allowed_primary_hosts=allowed_primary_hosts,
             store=store,
-            llm_gateway=None if grounded_intelligence or pause else gw,
+            llm_gateway=None if grounded_intelligence else gw,
             do_live_replay=do_live_replay,
             allow_media=allow_media,
             verify_browser_controls=unified and mode == "observe" and do_live_replay,
@@ -1028,7 +942,7 @@ async def execute_full_run(
         )
         return findings, artifacts, stats
 
-    verified_findings, finding_artifacts, verification_stats = await specialist(verify_candidates)
+    verified_findings, finding_artifacts, verification_stats = await verify_candidates()
 
     coordination_report = redact_evidence(coordination.report(), extra_secrets)
     if coordination_mode != "legacy":
@@ -1055,24 +969,6 @@ async def execute_full_run(
         objective_coverage["artifact_sha256"] = art.sha256
 
     # Signed Run Manifest covering all stored SHA-256 artifacts
-    if diagnostic_stage:
-        apg_packet = {"stage": diagnostic_stage, "run_id": run_id_str}
-        if diagnostic_stage == "A":
-            apg_packet.update(discovery=discovery.model_dump(mode="json"),
-                              personas=[persona.model_dump(mode="json") for persona in personas])
-        elif diagnostic_stage == "B":
-            assigned = {persona.id: persona.mission.objective_id for persona in personas}
-            apg_packet.update(assigned=sorted(assigned.values()), verified=sorted(
-                assigned[outcome.persona_id] for outcome in agent_outcomes if outcome.outcome_verified))
-        elif diagnostic_stage == "C":
-            apg_packet.update(master_sha256=master_digest, execution_sha256=execution_digest,
-                              verified=sum(outcome.outcome_verified for outcome in agent_outcomes), denominator=2)
-        else:
-            apg_packet.update(verified=sum(outcome.outcome_verified for outcome in agent_outcomes), denominator=agent_count)
-        finding_artifacts.append(store.put_bytes(
-            org_id=str(org_id), run_id=run_id_str, kind="apg_stage_json", content_type="application/json",
-            data=json.dumps(apg_packet, sort_keys=True).encode(),
-        ))
     all_stored = extra_artifacts + finding_artifacts
     manifest_payload = {
         "run_id": run_id_str,
@@ -1191,7 +1087,6 @@ async def execute_full_run(
             "journey_analytics": journey_analytics,
             "engine_execution": engine_execution,
             "recovered_observe_units": resumed,
-            "specialist_resource_pauses": pause.pauses if pause else 0,
             "specialist_persona_routes": [state["url"] for state in states_list if state.get("source") == "persona_browser_document"],
             "a11y_meta": a11y_meta,
             "responsive_coverage_limits": responsive_limits,
@@ -1205,7 +1100,6 @@ async def execute_full_run(
             "coordination": coordination_report,
             "finding_verification": verification_stats,
             "objective_coverage": objective_coverage,
-            **({"apg_stage": diagnostic_stage} if diagnostic_stage else {}),
             "model_routing": [
                 {"session_id": session.session_id, "persona_id": session.persona_id,
                  "decisions": session.memory["model_routing"]}
@@ -1225,7 +1119,7 @@ async def execute_full_run(
             OutboundWebhook.org_id == org_id, OutboundWebhook.project_id == project_id,
             OutboundWebhook.enabled.is_(True), OutboundWebhook.url.startswith("https://"),
         ))).scalars().all()
-        for hook in hooks if not diagnostic_stage else ():
+        for hook in hooks:
             if not was_cancelled and "run.completed" in hook.events:
                 payload_bytes = json.dumps({"event": "run.completed", "run_id": run_id_str, "findings": len(verified_findings)}).encode("utf-8")
                 with contextlib.suppress(Exception):

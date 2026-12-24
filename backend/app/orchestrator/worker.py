@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import signal
 import uuid
 from pathlib import Path
@@ -14,6 +15,8 @@ from backend.app.inbox.service import get_inbox_service
 from backend.app.main import _handle_execute_run, _handle_scheduled_trigger
 from backend.app.orchestrator.queue import get_job_queue
 from backend.app.security.egress_proxy import EgressScopePolicy, isolated_egress_proxy
+
+logger = logging.getLogger("crowdlens")
 
 
 async def verify_worker_isolation() -> None:
@@ -33,6 +36,7 @@ async def main() -> None:
     if settings.service_role != "worker":
         raise RuntimeError("Set SERVICE_ROLE=worker for the dedicated worker.")
     settings.validate_production_readiness()
+    logger.info("CrowdLens worker configuration %s", settings.fingerprint())
     await verify_worker_isolation()
     queue = get_job_queue()
     queue.register_handler("execute_run", _handle_execute_run)

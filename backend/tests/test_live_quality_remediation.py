@@ -8,9 +8,9 @@ from backend.app.agent.journey import Action, Journey, page_context
 from backend.app.agent.runtime import verify_journey_completion
 from backend.app.appintel.explorer import route_family
 from backend.app.appintel.intelligence import destination_heading
+from backend.app.browser import pool
 from backend.app.browser.network import ResourceJournal, browser_failure, origin_response
 from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
-from backend.app.config import get_settings
 from backend.app.detectors.functional import run_functional_engine
 from backend.app.detectors.rating import unnamed_visual_ratings
 from backend.app.llm.routing import FAST_MODEL, REASONING_MODEL, route_production_persona
@@ -58,15 +58,15 @@ def test_discovery_prioritizes_distinctive_heading_and_groups_route_families():
     assert route_family("https://example.test/shop/items/2") != route_family("https://example.test/help")
 
 
-def test_specialists_admit_only_new_attested_routes_inside_the_sealed_scope():
-    entry = "https://automationexercise.com/products"
+def test_specialists_admit_only_new_attested_same_origin_route_families():
+    entry = "https://shop.test/products"
     known = {"url": entry}
     routes = [entry, "https://other.example/product_details/1", f"{entry}?query=secret",
-              "https://automationexercise.com/login", "https://automationexercise.com/product_details/1",
-              "https://automationexercise.com/product_details/2"]
+              "https://shop.test/login", "https://shop.test/product_details/1",
+              "https://shop.test/product_details/2"]
     outcome = SimpleNamespace(memory={"inspected_documents": dict.fromkeys(routes, 1)})
-    planned = specialist_states(entry, [known], [outcome], sealed_scope=True)
-    assert planned == [known, {"url": routes[4], "source": "persona_browser_document"}]
+    planned = specialist_states(entry, [known], [outcome])
+    assert planned == [known, *({"url": url, "source": "persona_browser_document"} for url in (routes[3], routes[4]))]
 
 
 def test_versioned_independent_scorer_requires_matching_attested_navigation():
@@ -136,8 +136,8 @@ async def test_real_browser_keeps_denial_and_invalid_bytes_out_of_site_findings(
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     entry = "http://127.0.0.1:8765/"
-    monkeypatch.setattr(get_settings(), "live_validation_admission", True)
-    monkeypatch.setattr("backend.app.browser.pool.validation_request_allowed", lambda url, *_: not url.endswith("/denied"))
+    in_scope = pool.destination_in_scope
+    monkeypatch.setattr(pool, "destination_in_scope", lambda url, *scope: not url.endswith("/denied") and in_scope(url, *scope))
     run = str(uuid4())
     try:
         stats = {}

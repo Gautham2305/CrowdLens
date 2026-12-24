@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
@@ -26,7 +27,7 @@ from backend.app.billing.entitlements import require_access
 from backend.app.browser.pool import get_browser_pool
 from backend.app.config import get_settings
 from backend.app.db.models import DurableJob, ScheduledRun
-from backend.app.db.session import UnsafeDatabaseRole, get_app_engine, get_tenant_session
+from backend.app.db.session import UnsafeDatabaseRole, get_app_engine, get_service_session, get_tenant_session
 from backend.app.inbox.service import get_inbox_service
 from backend.app.orchestrator.admission import (
     admit_funded_run,
@@ -40,6 +41,13 @@ from backend.app.orchestrator.recovery import KEY as UNITS_KEY
 from backend.app.orchestrator.recovery import active_claim
 from backend.app.orchestrator.runner import execute_full_run
 from backend.app.security.egress_proxy import get_global_egress_proxy
+
+logger = logging.getLogger("crowdlens")
+
+
+async def _service_ready(name: Any) -> None:
+    async with get_service_session(name) as db:
+        await db.execute(text("SELECT 1"))
 
 
 async def _handle_execute_run(job: DurableJob) -> None:
@@ -92,8 +100,7 @@ async def _handle_execute_run(job: DurableJob) -> None:
         run_id = run.id
     from backend.app.browser.capabilities import approved_reads, authorized_reads
     grants = (approved_reads(env.base_url, env.observe_read_paths)
-              if run.mode == "observe" and settings.app_env == "production"
-              and not settings.live_validation_admission else None)
+              if run.mode == "observe" and settings.app_env == "production" else None)
     with active_claim(current), authorized_reads(grants):
         if coordination == "legacy":
             await execute_full_run(run_id, org_id=job.org_id)
@@ -136,6 +143,7 @@ async def _handle_scheduled_trigger(job: DurableJob) -> None:
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
     settings.validate_production_readiness()
+    logger.info("CrowdLens API configuration %s", settings.fingerprint())
     if settings.service_role == "worker":
         raise RuntimeError("The worker uses its dedicated entry point.")
     await get_global_egress_proxy()
@@ -224,6 +232,8 @@ def create_app() -> FastAPI:
                         "SELECT has_function_privilege(current_user,'public.cl_logout(text,boolean)','EXECUTE')"
                     )):
                         return Response(status_code=503)
+                if settings.app_env == "production":
+                    await asyncio.gather(*(_service_ready(name) for name in ("auth", "billing", "platform")))
         except (SQLAlchemyError, OSError, TimeoutError, UnsafeDatabaseRole):
             return Response(status_code=503)
         return Response(status_code=204)

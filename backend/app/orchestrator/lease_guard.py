@@ -69,7 +69,7 @@ class LeaseGuard:
             try:
                 if asyncio.run(self._renew()):
                     continue
-            except Exception:
+            except Exception:  # noqa: S110
                 # Fail closed. Never propagate connection diagnostics or URLs.
                 pass
             self.lost.set()

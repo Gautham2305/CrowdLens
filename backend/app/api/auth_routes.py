@@ -10,8 +10,8 @@ from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
-from backend.app.auth.challenges import CHALLENGE_AGE_SECONDS, consume_oauth_challenge, issue_oauth_challenge
 from backend.app.auth import run_grant
+from backend.app.auth.challenges import CHALLENGE_AGE_SECONDS, consume_oauth_challenge, issue_oauth_challenge
 from backend.app.auth.service import (
     OAUTH_STATE_COOKIE,
     SESSION_COOKIE_NAME,
@@ -27,8 +27,8 @@ from backend.app.auth.service import (
     start_linked_whop_session,
     upsert_google_user_and_create_session,
 )
-from backend.app.billing.whop import WhopBillingProvider
 from backend.app.billing.entitlements import dispute_hold, resolve_access
+from backend.app.billing.whop import WhopBillingProvider
 from backend.app.config import get_settings
 from backend.app.db.models import Environment, WhopAccountLink
 from backend.app.db.session import get_admin_session, get_tenant_session

@@ -11,11 +11,16 @@ from playwright.async_api import Error as BrowserError
 
 from backend.app.agent.journey import defect_identity, element_identity, fingerprint, page_context
 from backend.app.agent.runtime import AgentSessionOutcome, CandidateFinding
-from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
 from backend.app.browser.network import usable_document
+from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
 from backend.app.config import get_settings
 from backend.app.detectors.rating import unnamed_visual_ratings
-from backend.app.detectors.semantic_states import DISCLOSURES_JS, FOCUS_PROBE_JS, VISUAL_HEADING_JS, open_native_disclosure
+from backend.app.detectors.semantic_states import (
+    DISCLOSURES_JS,
+    FOCUS_PROBE_JS,
+    VISUAL_HEADING_JS,
+    open_native_disclosure,
+)
 from backend.app.perception.serializer import EXTRACT_ELEMENTS_JS
 
 COVERAGE_DISCLOSURE = (

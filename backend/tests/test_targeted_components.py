@@ -5,7 +5,6 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-
 from backend.app.agent.journey import Action, Journey, page_context
 from backend.app.agent.objectives import ObjectiveCondition, ObjectiveContract
 from backend.app.agent.runtime import verify_journey_completion
@@ -125,7 +124,12 @@ async def test_target_size_confirmation_requires_same_target_after_font_fallback
 def test_switch_holdout_scope_and_budget_are_bounded(monkeypatch):
     from backend.app.security import validation_scope
     from backend.app.security.apg_diagnostic import (
-        APG_CONTINUATION_COUNTS, APG_CONTINUATION_LIMITS, APG_ORIGIN, APG_SWITCH_ENTRY, APG_SWITCH_MAX_NEW, apg_stages,
+        APG_CONTINUATION_COUNTS,
+        APG_CONTINUATION_LIMITS,
+        APG_ORIGIN,
+        APG_SWITCH_ENTRY,
+        APG_SWITCH_MAX_NEW,
+        apg_stages,
     )
 
     settings = SimpleNamespace(validation_apg_profile=True, validation_apg_continuation=True,
@@ -138,7 +142,7 @@ def test_switch_holdout_scope_and_budget_are_bounded(monkeypatch):
     assert not allowed(APG_SWITCH_ENTRY, "POST", "document")
     assert not allowed(APG_ORIGIN + "/patterns/library/benchmark.json", "GET", "document")
     assert not allowed(APG_ORIGIN + "/patterns/slider/slider-pattern.html", "GET", "document")
-    assert sum(count * limit[2] for count, limit in zip(APG_CONTINUATION_COUNTS["J"], APG_CONTINUATION_LIMITS.values())) == APG_SWITCH_MAX_NEW
+    assert sum(count * limit[2] for count, limit in zip(APG_CONTINUATION_COUNTS["J"], APG_CONTINUATION_LIMITS.values())) == APG_SWITCH_MAX_NEW  # noqa: B905
 
 
 @pytest.mark.asyncio

@@ -1,10 +1,11 @@
 import os
 from uuid import uuid4
+
 import pytest
-from playwright.async_api import async_playwright
-from backend.app.browser.pool import get_browser_pool, BrowserSessionSpec
+from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
 from backend.app.security.egress_proxy import EgressProxyServer
 from backend.tests.test_engines_and_pipeline import proving_ground_server  # noqa: F401
+from playwright.async_api import async_playwright
 
 
 @pytest.mark.asyncio

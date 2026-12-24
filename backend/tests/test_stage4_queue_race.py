@@ -4,12 +4,11 @@ from collections import Counter
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
-
 from backend.app.db.models import DurableJob
 from backend.app.db.session import get_admin_session
 from backend.app.orchestrator.queue import DurableJobQueue
 from backend.tests.test_run_admission_integration import workspaces  # noqa: F401
+from sqlalchemy import select
 
 
 @pytest.mark.asyncio

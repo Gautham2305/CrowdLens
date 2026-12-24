@@ -1,12 +1,10 @@
 """Normalized synthetic membership observations. No external provider access."""
+import json
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-import json
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
-
 from backend.app.billing.entitlements import resolve_access
 from backend.app.billing.ledger import process_whop_webhook_idempotently, reconcile_whop_payment_receipt
 from backend.app.billing.provider import VerifiedWebhookEvent
@@ -14,6 +12,7 @@ from backend.app.config import get_settings
 from backend.app.db.models import BillingCheckoutIntent, BillingWebhookEvent, Organization, Subscription
 from backend.app.db.session import get_admin_session, get_tenant_session
 from backend.tests.test_run_admission_integration import workspaces  # noqa: F401
+from sqlalchemy import select
 
 
 @pytest.mark.asyncio

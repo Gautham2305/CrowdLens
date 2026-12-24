@@ -1,17 +1,16 @@
 """One real event-loop pause and real SQL leases. No provider or browser is involved."""
 import asyncio
-from datetime import datetime, timedelta
 import time
+from datetime import datetime, timedelta
 from uuid import UUID
 
 import pytest
-from sqlalchemy import func, select
-
 from backend.app.db.models import DurableJob
 from backend.app.db.session import get_admin_session
 from backend.app.orchestrator import queue
 from backend.app.orchestrator.lease_guard import LeaseGuard
 from backend.tests.test_run_admission_integration import workspaces  # noqa: F401
+from sqlalchemy import func, select
 
 
 @pytest.mark.asyncio
@@ -35,7 +34,7 @@ async def test_worker_block_clock_skew_and_lease_loss(workspaces, monkeypatch):
     guard.thread.start()
     try:
         assert await second.claim_next_job() is None
-        time.sleep(40)  # Intentional hard block longer than the 25-second claim.
+        time.sleep(40)  # Intentional hard block longer than the 25-second claim.  # noqa: ASYNC251
         guard.tick()
         assert await second.claim_next_job() is None
         async with get_admin_session() as db:

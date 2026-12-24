@@ -14,9 +14,9 @@ from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.app.billing.entitlements import dispute_hold
 from backend.app.billing.membership import apply_transition, drain_pending, identity, period, stamp, transition
 from backend.app.billing.provider import VerifiedDisputeResolution, VerifiedWebhookEvent
-from backend.app.billing.entitlements import dispute_hold
 from backend.app.config import get_settings
 from backend.app.db.models import (
     BillingCheckoutIntent,

@@ -1,12 +1,13 @@
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
+
 import pytest
-from sqlalchemy import select, text
-from backend.app.db.models import Membership, UserSession, Project
 from backend.app.auth.service import hash_session_token
+from backend.app.db.models import Membership, Project, UserSession
 from backend.app.db.session import get_admin_session, get_tenant_session
 from backend.tests.test_run_admission_integration import workspaces  # noqa
 from backend.tests.test_stage4_routes import ROUTES
+from sqlalchemy import select, text
 
 
 @pytest.mark.asyncio
@@ -65,6 +66,7 @@ async def test_restricted_admission(workspaces):
 async def test_health_during_resolution_and_revocation(workspaces, monkeypatch):
     import asyncio
     import time
+
     from backend.app.security import egress_proxy as proxy
     client, _ = workspaces
     server = proxy.EgressProxyServer()
@@ -90,9 +92,9 @@ async def test_health_during_resolution_and_revocation(workspaces, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_mailbox_alone_never_links_provider(workspaces):
-    from fastapi import HTTPException
     from backend.app.auth.service import upsert_google_user_and_create_session
     from backend.app.db.models import User
+    from fastapi import HTTPException
     _, [(org, *_), _] = workspaces
     async with get_admin_session() as db:
         user = await db.scalar(select(User).join(Membership, Membership.user_id == User.id)
@@ -109,10 +111,10 @@ async def test_mailbox_alone_never_links_provider(workspaces):
 
 @pytest.mark.asyncio
 async def test_admit_credit_partitions_and_reject_before_queue(workspaces, monkeypatch):
-    from fastapi import HTTPException
-    from backend.app.db.models import DurableJob, Organization, Run, DomainVerification, Environment
-    from backend.app.llm.allocation import Allocation, MASTER, VERIFICATION, MIN_DECISIONS, COMPLEX, check_wallet
+    from backend.app.db.models import DomainVerification, DurableJob, Environment, Organization, Run
+    from backend.app.llm.allocation import COMPLEX, MASTER, MIN_DECISIONS, VERIFICATION, Allocation, check_wallet
     from backend.app.orchestrator import admission
+    from fastapi import HTTPException
 
     _, accounts = workspaces
     price = MASTER + VERIFICATION + MIN_DECISIONS * COMPLEX

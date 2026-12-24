@@ -15,12 +15,17 @@ from pydantic import BaseModel, Field
 from backend.app.agent.completion import normalize_visible_text
 from backend.app.appintel.intelligence import IntelligenceMode, build_intelligence
 from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
+from backend.app.config import get_settings
 from backend.app.detectors.semantic_states import DISCLOSURES_JS, open_native_disclosure
 from backend.app.llm.gateway import LLMGateway
-from backend.app.perception.serializer import PageObservation, capture_observation, render_inference_layout, wrap_untrusted_content
+from backend.app.perception.serializer import (
+    PageObservation,
+    capture_observation,
+    render_inference_layout,
+    wrap_untrusted_content,
+)
 from backend.app.security.policy_gate import EnvironmentMode, PolicyContext, ProposedAction, evaluate_action
 from backend.app.security.redactor import redact_evidence_url, redact_text
-from backend.app.config import get_settings
 from backend.app.security.validation_scope import validation_request_allowed
 
 

@@ -8,7 +8,7 @@ from backend.app.agent.runtime import bound_observe_actions
 from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
 from backend.app.perception.serializer import capture_observation
 from backend.app.security.policy_gate import PolicyContext
-from backend.evals.intelligence_validation import SECTION_GOAL, check_control_panel, panel_visible
+from backend.evals.intelligence_validation import SECTION_GOAL, panel_visible
 
 CASES = ("tiddlywiki", "todomvc")
 GOALS = {"tiddlywiki": SECTION_GOAL, "todomvc": "Find the finished rehearsal item in a view showing only completed tasks."}

@@ -89,7 +89,7 @@ def redact_session_memory(memory: dict[str, Any], extra_secrets: tuple[str, ...]
     # The runtime supplies this list from its trusted provider receipts. The
     # text scrubber can mistake the last 4+12 digits of a UUID for card data.
     # Free text and all other values still use the normal redaction policy.
-    for raw, redacted in zip(memory.get("model_routing", []), cleaned.get("model_routing", [])):
+    for raw, redacted in zip(memory.get("model_routing", []), cleaned.get("model_routing", []), strict=False):
         attempt_id = raw.get("attempt_id")
         if (isinstance(attempt_id, str) and _ATTEMPT_UUID.fullmatch(attempt_id)
                 and not any(secret and len(secret) >= 4 and secret in attempt_id for secret in extra_secrets)):

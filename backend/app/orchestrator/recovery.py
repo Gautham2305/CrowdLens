@@ -23,11 +23,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.agent.runtime import AgentSessionOutcome, CandidateFinding
 from backend.app.appintel.explorer import DiscoveryResult
 from backend.app.config import get_settings
-from backend.app.security.keyring import envelope, select_key, unpack
 from backend.app.db.models import DurableJob, Run
 from backend.app.db.session import get_tenant_session
 from backend.app.evidence.store import EvidenceStore, StoredArtifact
 from backend.app.personas.generator import GeneratedPersona
+from backend.app.security.keyring import envelope, select_key, unpack
 
 KEY = "observe_units_v1"
 MAX_BYTES = 4 * 1024 * 1024

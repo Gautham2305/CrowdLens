@@ -6,8 +6,6 @@ from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
 import pytest
-from playwright.async_api import Error as PlaywrightError
-
 from backend.app.agent.journey import element_identity, page_context
 from backend.app.agent.observations import ObservedControl, unnamed_controls
 from backend.app.browser.pool import get_browser_pool
@@ -15,6 +13,7 @@ from backend.app.perception.serializer import capture_observation
 from backend.app.security.policy_gate import PolicyContext, ProposedAction, evaluate_action
 from backend.evals.launch_apps import APPLICATIONS, serve_application
 from backend.evals.quality_cases import CASES, HOST, seed_todos, spec
+from playwright.async_api import Error as PlaywrightError
 
 
 async def observe_controls(page, base_url, candidates, judgments):

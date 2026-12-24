@@ -1,4 +1,5 @@
 from uuid import uuid4
+
 import pytest
 from backend.app.evidence import store
 
@@ -28,6 +29,7 @@ async def test_storage_failure_never_indexes_foreign_or_partial_bytes(tmp_path, 
 
 def test_interrupted_active_seat_is_never_admitted_twice(tmp_path):
     from types import SimpleNamespace
+
     from backend.app.orchestrator.recovery import ObserveUnits
     first, second = str(uuid4()), str(uuid4())
     scope = {"count": 2}

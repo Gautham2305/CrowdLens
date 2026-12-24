@@ -6,12 +6,15 @@ from types import SimpleNamespace
 
 import httpx2
 import pytest
-
 from backend.app.agent.journey import Action, Journey, element_identity, page_context
 from backend.app.agent.runtime import verify_journey_completion
 from backend.app.appintel.explorer import DiscoveryResult, _deterministic_fallback_brief, discover_application
 from backend.app.appintel.intelligence import (
-    ApplicationInterpretation, ProductionInterpretation, ProductionMasterResponse, build_intelligence, observed_objectives,
+    ApplicationInterpretation,
+    ProductionInterpretation,
+    ProductionMasterResponse,
+    build_intelligence,
+    observed_objectives,
     production_master_schema,
 )
 from backend.app.llm.gateway import AnthropicAdapter

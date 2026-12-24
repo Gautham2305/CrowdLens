@@ -6,8 +6,6 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
-from sqlalchemy import delete, select
-
 from backend.app import main
 from backend.app.agent.objectives import ObjectiveCondition, ObjectiveContract
 from backend.app.appintel.intelligence import PRODUCTION_MASTER_PROMPT, ProductionInterpretation
@@ -24,11 +22,20 @@ from backend.app.orchestrator import runner
 from backend.app.orchestrator.queue import DurableJobQueue
 from backend.app.security import validation_fixture
 from backend.app.security.apg_diagnostic import (
-    APG_COMBINED_CAP_MICROS, APG_DISCOVERY, APG_EXECUTION, APG_HISTORICAL_MICROS, APG_HOST,
-    APG_MODEL_LIMITS, APG_NEW_CAP_MICROS, APG_PROPOSED_SEAL_SHA256, APG_STAGES, APG_SWITCH_ENTRY,
+    APG_COMBINED_CAP_MICROS,
+    APG_DISCOVERY,
+    APG_EXECUTION,
+    APG_HISTORICAL_MICROS,
+    APG_HOST,
+    APG_MODEL_LIMITS,
+    APG_NEW_CAP_MICROS,
+    APG_PROPOSED_SEAL_SHA256,
+    APG_STAGES,
+    APG_SWITCH_ENTRY,
 )
 from backend.app.security.validation_scope import VALIDATION_ENGINES, validation_request_allowed
 from backend.evals.intelligence_pilot import _unwrap
+from sqlalchemy import delete, select
 
 
 def test_apg_resource_scope_admits_pinned_image_namespace_only(monkeypatch):

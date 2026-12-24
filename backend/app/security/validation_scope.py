@@ -5,8 +5,15 @@ from urllib.parse import urlsplit
 
 from backend.app.config import get_settings
 from backend.app.security.apg_diagnostic import (
-    APG_DISCOVERY, APG_LAYOUT_FILES, APG_LAYOUT_PREFIX, APG_SWITCH_FILES, APG_SWITCH_PREFIX, APG_WIKI_ENTRY,
-    APG_PLAYGROUND_FILES, apg_request_allowed, configured_apg_stages,
+    APG_DISCOVERY,
+    APG_LAYOUT_FILES,
+    APG_LAYOUT_PREFIX,
+    APG_PLAYGROUND_FILES,
+    APG_SWITCH_FILES,
+    APG_SWITCH_PREFIX,
+    APG_WIKI_ENTRY,
+    apg_request_allowed,
+    configured_apg_stages,
 )
 
 VALIDATION_ENTRIES = frozenset({"https://books.toscrape.com/", "https://automationexercise.com/products"})

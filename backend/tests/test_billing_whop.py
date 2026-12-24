@@ -11,12 +11,11 @@ from unittest.mock import patch
 
 import httpx
 import pytest
-from fastapi import HTTPException
-
 from backend.app.billing.ledger import whop_full_refund
-from backend.app.billing.whop import WhopBillingProvider, WebhookSignatureError, verify_whop_webhook_signature
+from backend.app.billing.whop import WebhookSignatureError, WhopBillingProvider, verify_whop_webhook_signature
 from backend.app.config import Settings
 from backend.app.llm.gateway import calculate_cost_usd
+from fastapi import HTTPException
 
 
 def _sign_whop_payload(webhook_id: str, ts: int, body: bytes, secret: str) -> dict[str, str]:

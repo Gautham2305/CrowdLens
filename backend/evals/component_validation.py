@@ -1,7 +1,7 @@
 """Versioned diagnostic scoring. Load the evaluator's catalog outside the worker."""
 
-from collections.abc import Iterable, Mapping
 import re
+from collections.abc import Iterable, Mapping
 
 from backend.app.agent.journey import page_context
 from backend.app.agent.objectives import ObjectiveContract

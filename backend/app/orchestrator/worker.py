@@ -43,7 +43,7 @@ async def main() -> None:
         loop.add_signal_handler(sig, shutdown.set)
     queue.start_background()
     try:
-        await queue.supervise(shutdown, Path("/tmp/crowdlens-worker-alive"))
+        await queue.supervise(shutdown, Path("/tmp/crowdlens-worker-alive"))  # noqa: S108 - private container tmpfs
     finally:
         await queue.stop_background(drain_seconds=120 if shutdown.is_set() else 0)
         get_inbox_service().stop_smtp()

@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections import Counter
 import hashlib
 import json
 import re
+from collections import Counter
 from typing import Any, Literal
 from urllib.parse import urldefrag
 

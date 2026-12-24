@@ -30,8 +30,20 @@ from backend.app.security.redactor import redact_text
 from backend.evals.controlled_anthropic import _read_anthropic_key
 from backend.evals.hierarchy_carryover import verify_historical_hold
 from backend.evals.hierarchy_checkpoint import StudyCheckpoint
-from backend.evals.intelligence_pilot import (CAP, HAIKU, HOLD, OPUS, PERSONA_SLOT, SCORERS, SONNET, IntelligenceLedger,
-                                              PilotGateway, PilotStop, _unwrap, fake_reply)
+from backend.evals.intelligence_pilot import (
+    CAP,
+    HAIKU,
+    HOLD,
+    OPUS,
+    PERSONA_SLOT,
+    SCORERS,
+    SONNET,
+    IntelligenceLedger,
+    PilotGateway,
+    PilotStop,
+    _unwrap,
+    fake_reply,
+)
 from backend.evals.launch_apps import verify_sources
 from backend.evals.launch_product import ASSETS, AUDIT, CHEF, PROJECT, exchange
 from backend.evals.quality_cases import CASES, GOALS

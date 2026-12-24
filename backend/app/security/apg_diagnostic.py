@@ -1,8 +1,8 @@
 """Immutable admission values for the private APG diagnostic."""
 
+import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
-import uuid
 
 APG_HOST = "apg.crowdlens.invalid"
 APG_ORIGIN = f"https://{APG_HOST}"

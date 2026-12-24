@@ -3,14 +3,13 @@
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select, text
-
 from backend.app.billing.ledger import grant_credits, reconcile_whop_payment_receipt
 from backend.app.config import get_settings
 from backend.app.db.models import AuditLog, Organization
 from backend.app.db.session import get_admin_session, get_tenant_session
 from backend.app.detectors.usability import _shortest_path_length, compute_journey_analytics
 from backend.tests.test_run_admission_integration import workspaces  # noqa: F401
+from sqlalchemy import select, text
 
 
 @pytest.mark.asyncio

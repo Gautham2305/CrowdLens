@@ -3,12 +3,11 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 import pytest
-from sqlalchemy import select
-
 from backend.app.api import projects_routes
 from backend.app.db.models import DomainVerification, Environment, LoadAuthorization
 from backend.app.db.session import get_admin_session
 from backend.tests.test_run_admission_integration import workspaces  # noqa: F401
+from sqlalchemy import select
 
 
 @pytest.mark.asyncio

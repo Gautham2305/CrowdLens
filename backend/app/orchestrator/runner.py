@@ -5,11 +5,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
-from dataclasses import replace
 import hashlib
 import hmac
 import json
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -26,7 +26,6 @@ from backend.app.billing.ledger import settle_run_credits
 from backend.app.browser.pool import get_browser_pool
 from backend.app.browser.resources import BrowserCapacityError
 from backend.app.config import get_settings
-from backend.app.llm.allocation import persona_wallet
 from backend.app.db.models import (
     AgentSession,
     AgentStep,
@@ -56,13 +55,17 @@ from backend.app.detectors.responsive import run_responsive_engine
 from backend.app.detectors.security_hygiene import run_security_hygiene_engine
 from backend.app.detectors.usability import run_usability_engine
 from backend.app.evidence.pipeline import verify_and_assemble_findings
-from backend.app.llm.spending import BudgetExceededError, VALIDATION_PERSONAS_PER_RUN
-from backend.app.orchestrator.apg_diagnostic import apg_objectives, continuation_execution, read_apg_stage, require_apg_followup
-from backend.app.security.apg_diagnostic import configured_apg_stages
-from backend.app.security.validation_scope import (VALIDATION_ENGINES,
-                                                   validation_entries, validation_request_allowed)
 from backend.app.evidence.store import EvidenceStore, StoredArtifact, index_artifact, sign_run_manifest
+from backend.app.llm.allocation import persona_wallet
 from backend.app.llm.gateway import LLMGateway
+from backend.app.llm.spending import VALIDATION_PERSONAS_PER_RUN, BudgetExceededError
+from backend.app.orchestrator import progress
+from backend.app.orchestrator.apg_diagnostic import (
+    apg_objectives,
+    continuation_execution,
+    read_apg_stage,
+    require_apg_followup,
+)
 from backend.app.orchestrator.coordination import (
     Check,
     CoordinationMode,
@@ -74,14 +77,16 @@ from backend.app.orchestrator.coordination import (
     coordinate,
 )
 from backend.app.orchestrator.queue import get_job_queue
-from backend.app.orchestrator import progress
-from backend.app.orchestrator.recovery import KEY as UNITS_KEY, EngineResult, ObserveUnits, current_claim
+from backend.app.orchestrator.recovery import KEY as UNITS_KEY
+from backend.app.orchestrator.recovery import EngineResult, ObserveUnits, current_claim
 from backend.app.orchestrator.resource_pause import RESOURCE_LEASE_DIRECTORY, SpecialistResourcePause
 from backend.app.personas.generator import GeneratedPersona, build_coverage_map, generate_persona_population
 from backend.app.reporting.exporters import diff_findings_against_baseline
+from backend.app.security.apg_diagnostic import configured_apg_stages
 from backend.app.security.http_client import http_origin, pinned_http_client
 from backend.app.security.policy_gate import EnvironmentMode
 from backend.app.security.redactor import redact_evidence, redact_evidence_url, redact_session_memory
+from backend.app.security.validation_scope import VALIDATION_ENGINES, validation_entries, validation_request_allowed
 from backend.app.security.vault import decrypt_secret
 from backend.app.verification.service import has_current_authority, normalize_target_host, validate_load_dispatch
 

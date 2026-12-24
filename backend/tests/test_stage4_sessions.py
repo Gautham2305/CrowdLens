@@ -4,8 +4,6 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from sqlalchemy import select
-
 from backend.app.auth.service import SESSION_COOKIE_NAME, hash_session_token
 from backend.app.config import get_settings
 from backend.app.db.models import AuditLog, Membership, UserSession
@@ -13,13 +11,14 @@ from backend.app.db.session import get_admin_session
 from backend.app.main import create_app
 from backend.tests.test_run_admission_integration import workspaces  # noqa: F401
 from backend.tests.test_stage4_routes import ROUTES
+from sqlalchemy import select
 
 pytestmark = pytest.mark.asyncio
 
 
 async def test_production_cookie_flags(monkeypatch):
-    from fastapi import Response
     from backend.app.auth.service import set_session_cookie
+    from fastapi import Response
     monkeypatch.setattr(get_settings(), "app_env", "production")
     response = Response()
     set_session_cookie(response, "fake")
@@ -29,9 +28,9 @@ async def test_production_cookie_flags(monkeypatch):
 
 
 async def test_restricted_checkout_and_tenant_retention(workspaces):
+    from backend.app.db.session import _assert_restricted_connection, get_tenant_session
     from sqlalchemy import event, text
     from sqlalchemy.ext.asyncio import create_async_engine
-    from backend.app.db.session import _assert_restricted_connection, get_tenant_session
     client, [(org, _, _, owner), (peer, _, _, _)] = workspaces
     # Only the workspaces fixture's private, guarded database is reachable here.
     privileged = create_async_engine(get_settings().database_admin_url)

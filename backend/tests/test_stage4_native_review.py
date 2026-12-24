@@ -3,7 +3,6 @@ from hashlib import sha256
 from types import SimpleNamespace
 
 import pytest
-
 from backend.app.api.runs_routes import _finding_labels
 from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
 from backend.app.evidence.confirmation import VERIFICATION_KEY

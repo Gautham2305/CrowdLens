@@ -2,7 +2,6 @@ import asyncio
 import time
 
 import pytest
-
 from backend.app.orchestrator.resource_pause import SpecialistResourcePause
 
 

@@ -8,7 +8,6 @@ from pathlib import Path
 
 import httpx
 import pytest
-
 from backend.app import main
 from backend.app.browser.pool import get_browser_pool
 from backend.app.config import get_settings
@@ -106,7 +105,7 @@ async def test_quality_pilot(monkeypatch):
                     opener = pool.open_session
                     if seed:
                         assert seed == [DONE, OPEN]
-                        flags.setattr(pool, "open_session", lambda spec: seeded_session(opener, spec, entry))
+                        flags.setattr(pool, "open_session", lambda spec: seeded_session(opener, spec, entry))  # noqa: B023
                     app = replace(APPLICATIONS[case], goal=GOALS[case], proof_text="")
                     result = await run_job(client, *tenants, app, entry, queue, False, 2, request_key=f"quality-{case}")
                 report = result["customer_report"]

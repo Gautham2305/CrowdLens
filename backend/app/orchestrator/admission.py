@@ -11,19 +11,32 @@ from fastapi import HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.app.billing.ledger import reserve_credits_for_run, settle_run_credits
 from backend.app.billing.entitlements import require_access
+from backend.app.billing.ledger import reserve_credits_for_run, settle_run_credits
 from backend.app.config import get_settings
+from backend.app.db.models import (
+    AgentSession,
+    Artifact,
+    CreditLedgerEntry,
+    DurableJob,
+    Environment,
+    Organization,
+    Project,
+    Run,
+)
+from backend.app.evidence.store import EvidenceStore, sign_run_manifest
 from backend.app.llm.allocation import Allocation
 from backend.app.llm.spending import SPEND_LOCK_ID, _cap_micros
-from backend.app.verification.service import has_current_authority
-from backend.app.db.models import AgentSession, Artifact, CreditLedgerEntry, DurableJob, Environment, Organization, Project, Run
-from backend.app.evidence.store import EvidenceStore, sign_run_manifest
 from backend.app.orchestrator.coordination import CoordinationMode
 from backend.app.security.apg_diagnostic import (
-    APG_PLAYGROUND_ADMISSION_KEY, APG_WIKI_ADMISSION_KEY, APG_WIKI_ENTRY, APG_WIKI_FAILED_RUN, configured_apg_stages,
+    APG_PLAYGROUND_ADMISSION_KEY,
+    APG_WIKI_ADMISSION_KEY,
+    APG_WIKI_ENTRY,
+    APG_WIKI_FAILED_RUN,
+    configured_apg_stages,
 )
 from backend.app.security.validation_scope import VALIDATION_ENGINES
+from backend.app.verification.service import has_current_authority
 
 
 async def get_run_environment(

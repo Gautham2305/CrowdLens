@@ -1,5 +1,4 @@
 import pytest
-
 from backend.app.config import Settings
 from backend.app.llm.gateway import LLMCallResult
 from backend.app.llm.pricing import RequestEstimate

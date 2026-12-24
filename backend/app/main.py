@@ -22,8 +22,8 @@ from backend.app.api.billing_routes import router as billing_router
 from backend.app.api.projects_routes import router as projects_router
 from backend.app.api.runs_routes import router as runs_router
 from backend.app.auth.service import SESSION_COOKIE_NAME
-from backend.app.browser.pool import get_browser_pool
 from backend.app.billing.entitlements import require_access
+from backend.app.browser.pool import get_browser_pool
 from backend.app.config import get_settings
 from backend.app.db.models import DurableJob, ScheduledRun
 from backend.app.db.session import UnsafeDatabaseRole, get_app_engine, get_tenant_session
@@ -36,8 +36,9 @@ from backend.app.orchestrator.admission import (
     release_run,
 )
 from backend.app.orchestrator.queue import get_job_queue
+from backend.app.orchestrator.recovery import KEY as UNITS_KEY
+from backend.app.orchestrator.recovery import active_claim
 from backend.app.orchestrator.runner import execute_full_run
-from backend.app.orchestrator.recovery import KEY as UNITS_KEY, active_claim
 from backend.app.security.egress_proxy import get_global_egress_proxy
 
 

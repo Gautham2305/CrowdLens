@@ -4,11 +4,10 @@ import secrets
 from uuid import uuid4
 
 import pytest
-from cryptography.exceptions import InvalidTag
-
 from backend.app.config import get_settings
 from backend.app.evidence.store import sign_run_manifest, verify_run_manifest
 from backend.app.security.vault import decrypt_secret, encrypt_secret
+from cryptography.exceptions import InvalidTag
 
 
 def keys():

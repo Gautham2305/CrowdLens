@@ -2,7 +2,6 @@
 from datetime import UTC, datetime, timedelta
 
 import pytest
-
 from backend.app.config import get_settings
 from backend.app.db.models import DurableJob
 from backend.app.db.session import get_admin_session

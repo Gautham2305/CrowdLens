@@ -6,7 +6,6 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-
 from backend.app.api.runs_routes import _finding_labels, _signed_evidence_digests
 from backend.app.browser.pool import get_browser_pool
 from backend.app.detectors.accessibility import run_accessibility_engine

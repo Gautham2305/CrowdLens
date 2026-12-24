@@ -91,10 +91,10 @@ async def verify_sites(benchmark: dict, site_filter: str | None = None) -> dict:
                     page = session.page
 
                     async def matches():
-                        title = page.get_by_role("heading", name=goal["heading"], exact=True).first
-                        extra = goal.get("additional_text")
-                        return page.url == url and await title.is_visible() and (
-                            not extra or await page.get_by_text(extra, exact=True).first.is_visible())
+                        title = page.get_by_role("heading", name=goal["heading"], exact=True).first  # noqa: B023
+                        extra = goal.get("additional_text")  # noqa: B023
+                        return page.url == url and await title.is_visible() and (  # noqa: B023
+                            not extra or await page.get_by_text(extra, exact=True).first.is_visible())  # noqa: B023
 
                     await page.goto(entry, wait_until="domcontentloaded", timeout=25000)
                     before = await matches()
@@ -276,6 +276,7 @@ def verify_reproduction_files(adjudication: dict, evidence_dir: Path) -> None:
 async def capture_site(run_id: str, headers: dict, peer_headers: dict, owner_id) -> dict:
     """Collect safe operator evidence from the packaged API and its tenant-scoped ledgers."""
     import uuid
+
     import httpx
     from sqlalchemy import select
 

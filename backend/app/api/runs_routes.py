@@ -13,15 +13,13 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, Header, HTTPException, Response
 from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select, tuple_, func
+from sqlalchemy import func, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.agent.runtime import interview_persona
 from backend.app.auth.service import AuthContext, get_current_auth, get_tenant_db_for_auth, require_workspace_manager
 from backend.app.billing.entitlements import dispute_hold, resolve_access
 from backend.app.config import get_settings
-from backend.app.llm.allocation import Allocation
-from backend.app.llm.spending import _cap_micros
 from backend.app.db.models import (
     AgentSession,
     AgentStep,
@@ -38,14 +36,16 @@ from backend.app.db.models import (
 )
 from backend.app.db.session import get_tenant_session
 from backend.app.detectors.load import compile_har_to_k6, run_authorized_load_test
-from backend.app.evidence.store import UNVERIFIED_MEDIA_KINDS, EvidenceStore, verify_run_manifest
-from backend.app.llm.gateway import LLMGateway
 from backend.app.evidence.confirmation import publication_v2, summary_v2
 from backend.app.evidence.native_review import apply_review
+from backend.app.evidence.store import UNVERIFIED_MEDIA_KINDS, EvidenceStore, verify_run_manifest
+from backend.app.llm.allocation import Allocation
+from backend.app.llm.gateway import LLMGateway
+from backend.app.llm.spending import _cap_micros
+from backend.app.orchestrator import progress
 from backend.app.orchestrator.admission import admit_funded_run
 from backend.app.orchestrator.coordination import CoordinationMode
 from backend.app.orchestrator.queue import get_job_queue
-from backend.app.orchestrator import progress
 from backend.app.reporting.exporters import (
     generate_csv_export,
     generate_junit_xml,

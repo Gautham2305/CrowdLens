@@ -4,7 +4,6 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-
 from backend.app.agent.journey import Action, Journey, page_context
 from backend.app.agent.runtime import verify_journey_completion
 from backend.app.appintel.explorer import route_family
@@ -16,8 +15,8 @@ from backend.app.detectors.functional import run_functional_engine
 from backend.app.detectors.rating import unnamed_visual_ratings
 from backend.app.llm.routing import FAST_MODEL, REASONING_MODEL, route_production_persona
 from backend.app.orchestrator.runner import specialist_states
-from backend.evals.final_live import score_site
 from backend.evals.component_validation import review_visual_rating
+from backend.evals.final_live import score_site
 
 
 def test_exact_normalized_completion_requires_the_executed_destination():

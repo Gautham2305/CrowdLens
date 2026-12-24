@@ -2,11 +2,10 @@
 from uuid import uuid4
 
 import pytest
-
-from backend.app.db.models import Run, LLMSpendAttempt
+from backend.app.db.models import LLMSpendAttempt, Run
 from backend.app.db.session import get_admin_session
 from backend.app.llm import spending
-from backend.app.llm.allocation import Allocation, MASTER, COMPLEX, MIN_DECISIONS, VERIFICATION
+from backend.app.llm.allocation import COMPLEX, MASTER, MIN_DECISIONS, VERIFICATION, Allocation
 from backend.app.llm.pricing import TARIFF_VERSION, estimate_from_token_limits
 from backend.app.orchestrator.queue import DurableJobQueue
 from backend.tests.test_llm_spend_integration import scopes  # noqa
@@ -20,7 +19,7 @@ async def test_overrun_blocks_only_affected_workspace(scopes, monkeypatch):
     monkeypatch.setattr(spending, "get_settings", lambda: policy)
     first, other = (account[0] for account in accounts)
     async with get_admin_session() as db:
-        for org, rid in [first, other]:
+        for org, rid in [first, other]:  # noqa: B007
             run = await db.get(Run, rid)
             run.status = "running"
             run.agent_count = run.credits_reserved = 1
@@ -74,7 +73,7 @@ async def test_isolated_contexts_drop_state(proving_ground_server):
     from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
     pool = get_browser_pool()
     try:
-        for index in range(2):
+        for index in range(2):  # noqa: B007
             spec = BrowserSessionSpec(str(uuid4()), uuid4().hex, allowed_primary_hosts={"127.0.0.1:8765"},
                                       record_har=False, record_video=False)
             async with pool.open_session(spec) as browser:
@@ -100,9 +99,10 @@ from backend.tests.test_engines_and_pipeline import proving_ground_server  # noq
 @pytest.mark.asyncio
 async def test_companion_parallel_expiry_cap_and_peer(workspaces):
     import asyncio
-    from sqlalchemy import select
     from datetime import UTC, datetime, timedelta
+
     from backend.app.db.models import HumanCompanionTask
+    from sqlalchemy import select
     client, [(org, _, env, auth), (_, _, _, peer)] = workspaces
     run = (await client.post("/api/runs", headers=auth, json={
         "environment_id": str(env), "agent_count": 1})).raise_for_status().json()
@@ -133,10 +133,11 @@ async def test_companion_parallel_expiry_cap_and_peer(workspaces):
 async def test_error_body_and_formula_boundaries(monkeypatch):
     import csv
     import io
+
     import httpx
-    from fastapi import HTTPException
     from backend.app.billing.whop import WhopBillingProvider
     from backend.app.reporting.exporters import generate_csv_export
+    from fastapi import HTTPException
     provider = WhopBillingProvider()
     monkeypatch.setattr(provider, "_headers", lambda: {})
 
@@ -155,6 +156,7 @@ async def test_error_body_and_formula_boundaries(monkeypatch):
 
 def test_page_text_cannot_create_action_or_evidence_authority():
     from types import SimpleNamespace
+
     from backend.app.agent.runtime import Journey, bound_observe_actions
     from backend.app.browser.capabilities import approved_reads, authorized_reads
     from backend.app.evidence.confirmation import publication_v2

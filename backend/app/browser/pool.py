@@ -12,20 +12,21 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import psutil
-from playwright.async_api import Browser, BrowserContext, CDPSession, Error as BrowserError, Page, Playwright
+from playwright.async_api import Browser, BrowserContext, CDPSession, Page, Playwright
+from playwright.async_api import Error as BrowserError
 
+from backend.app.browser.capabilities import reads
 from backend.app.browser.driver import browser_environment, start_browser_driver
 from backend.app.browser.network import ResourceJournal, browser_failure, origin_response, resource_identity
 from backend.app.browser.resources import BrowserSlots
-from backend.app.browser.capabilities import reads
 from backend.app.config import get_settings
 from backend.app.security.apg_diagnostic import APG_HOST
-from backend.app.security.validation_fixture import apg_resources, heldout_resources
-from backend.app.security.validation_scope import HELDOUT_HOST, validation_request_allowed
 from backend.app.security.egress_proxy import EgressScopePolicy, get_global_egress_proxy, isolated_egress_proxy
 from backend.app.security.process_sandbox import PROXY_PORT, target_process_isolation_required
 from backend.app.security.redactor import redact_evidence_url, redact_text
 from backend.app.security.ssrf import destination_in_scope
+from backend.app.security.validation_fixture import apg_resources, heldout_resources
+from backend.app.security.validation_scope import HELDOUT_HOST, validation_request_allowed
 
 
 @dataclass

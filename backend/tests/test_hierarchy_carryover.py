@@ -2,7 +2,6 @@ import sqlite3
 from contextlib import closing
 
 import pytest
-
 from backend.app.llm.pricing import RequestEstimate
 from backend.evals.hierarchy_bridge import CAP, HAIKU, REQUEST_LIMIT, RelayError
 from backend.evals.hierarchy_carryover import HOLD, CarryoverLedger, verify_historical_hold

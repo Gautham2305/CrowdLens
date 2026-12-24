@@ -9,7 +9,6 @@ from pathlib import Path
 
 import httpx
 import pytest
-
 from backend.app import main
 from backend.app.agent import runtime
 from backend.app.browser.pool import get_browser_pool

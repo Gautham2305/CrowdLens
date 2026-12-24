@@ -1,7 +1,6 @@
 from html import escape
 
 import pytest
-
 from backend.app.api import runs_routes
 from backend.tests.test_run_admission_integration import workspaces  # noqa: F401
 

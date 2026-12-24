@@ -5,24 +5,32 @@ from __future__ import annotations
 import hashlib
 import secrets
 import uuid
-from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
-from sqlalchemy import select, func
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.app.auth.service import AuthContext, require_workspace_manager, get_tenant_db_for_auth
+from backend.app.auth.service import AuthContext, get_tenant_db_for_auth, require_workspace_manager
+from backend.app.billing.entitlements import dispute_hold, resolve_access
 from backend.app.billing.ledger import (
-    process_whop_webhook_idempotently, reconcile_whop_payment_receipt, refund_fraction, whop_full_refund, whop_refund_notification_payment,
+    process_whop_webhook_idempotently,
+    reconcile_whop_payment_receipt,
+    refund_fraction,
+    whop_full_refund,
+    whop_refund_notification_payment,
 )
 from backend.app.billing.whop import WebhookSignatureError, WhopBillingProvider
-from backend.app.billing.entitlements import dispute_hold, resolve_access
 from backend.app.config import get_settings
-from backend.app.db.models import BillingCheckoutIntent, BillingWebhookEvent, CreditLedgerEntry, Subscription, WhopAccountLink
+from backend.app.db.models import (
+    BillingWebhookEvent,
+    CreditLedgerEntry,
+    Subscription,
+    WhopAccountLink,
+)
 from backend.app.db.session import get_admin_session, get_tenant_session
 
 router = APIRouter(tags=["billing"])

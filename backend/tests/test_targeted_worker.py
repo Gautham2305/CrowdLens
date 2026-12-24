@@ -8,8 +8,6 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
-from sqlalchemy import select
-
 from backend.app import main
 from backend.app.agent.objectives import ObjectiveCondition, ObjectiveContract
 from backend.app.browser.pool import get_browser_pool
@@ -23,6 +21,7 @@ from backend.evals.component_validation import score_execution
 from backend.evals.intelligence_pilot import _unwrap
 from backend.tests.test_launch_product import isolation_probe, run_job
 from backend.tests.test_targeted_components import ComponentSite
+from sqlalchemy import select
 
 
 @pytest.mark.integration

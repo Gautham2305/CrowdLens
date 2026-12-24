@@ -2,7 +2,6 @@ import base64
 import xml.etree.ElementTree as ET
 
 import pytest
-
 from backend.app.agent.journey import Action, Journey
 from backend.app.browser.network import ResourceJournal
 from backend.app.evidence.confirmation import VERIFICATION_KEY, publication_v2, summary_v2

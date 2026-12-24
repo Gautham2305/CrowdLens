@@ -6,10 +6,10 @@ import contextlib
 from typing import Any
 from urllib.parse import urlparse
 
-from backend.app.agent.runtime import CandidateFinding
 from backend.app.agent.journey import fingerprint, page_context
-from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
+from backend.app.agent.runtime import CandidateFinding
 from backend.app.browser.network import usable_document
+from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
 from backend.app.detectors.accessibility import _find_axe_script, install_axe
 from backend.app.detectors.semantic_states import open_native_disclosure
 

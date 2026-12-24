@@ -1,9 +1,9 @@
 """Executable route authorization inventory frozen alongside FRONTEND_CONTRACT_V2.json."""
-import pytest
 import httpx
-from fastapi.routing import APIRoute
+import pytest
 from backend.app.api import admin_routes, auth_routes, billing_routes, projects_routes, runs_routes
 from backend.app.main import create_app
+from fastapi.routing import APIRoute
 
 ROUTES = {
     "GET /api/projects": "get_current_auth",

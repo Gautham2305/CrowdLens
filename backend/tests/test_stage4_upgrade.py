@@ -6,10 +6,9 @@ from uuid import uuid4
 import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
+from backend.tests.test_run_admission_integration import workspaces  # noqa: F401
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
-
-from backend.tests.test_run_admission_integration import workspaces  # noqa: F401
 
 
 @pytest.mark.asyncio

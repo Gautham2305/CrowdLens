@@ -10,10 +10,24 @@ from zipfile import ZipFile
 
 from backend.app.config import get_settings
 from backend.app.security.apg_diagnostic import (
-    APG_ARCHIVE_SHA256, APG_LAYOUT_FILES, APG_LAYOUT_PREFIX, APG_REVISION, APG_STAGES, APG_SWITCH_FILES, APG_SWITCH_PREFIX,
-    APG_PLAYGROUND_FILES, APG_WIKI_ENTRY, APG_WIKI_SOURCE_SHA, apg_asset_path,
+    APG_ARCHIVE_SHA256,
+    APG_LAYOUT_FILES,
+    APG_LAYOUT_PREFIX,
+    APG_PLAYGROUND_FILES,
+    APG_REVISION,
+    APG_STAGES,
+    APG_SWITCH_FILES,
+    APG_SWITCH_PREFIX,
+    APG_WIKI_ENTRY,
+    APG_WIKI_SOURCE_SHA,
+    apg_asset_path,
 )
-from backend.app.security.validation_scope import HELDOUT_BUNDLE_SHA256, HELDOUT_ENTRY, heldout_document_path, heldout_asset_path
+from backend.app.security.validation_scope import (
+    HELDOUT_BUNDLE_SHA256,
+    HELDOUT_ENTRY,
+    heldout_asset_path,
+    heldout_document_path,
+)
 
 _FIXTURE_FILE = Path("/validation-fixture/citylights.zip")
 _APG_FILE = Path("/validation-fixture/apg.zip")

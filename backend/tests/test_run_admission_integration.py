@@ -38,18 +38,18 @@ from backend.app.db.session import (
     get_tenant_session,
     reset_engines,
 )
-from backend.app.main import _handle_scheduled_trigger, app
 from backend.app.evidence.store import EvidenceStore, index_artifact
 from backend.app.llm.gateway import CassetteAdapter, LLMCallResult, LLMGateway
 from backend.app.llm.pricing import RequestEstimate
 from backend.app.llm.spending import reserve_attempt, settle_attempt
+from backend.app.main import _handle_scheduled_trigger, app
 from backend.app.orchestrator import admission
 from backend.app.orchestrator import runner as product_runner
 from backend.app.orchestrator.queue import DurableJobQueue
 from backend.app.security.egress_proxy import EgressScopePolicy, isolated_egress_proxy
 from backend.app.security.process_sandbox import isolated_command
-from backend.evals.product_bridge import ProductGateway
 from backend.evals.intelligence_pilot import _unwrap
+from backend.evals.product_bridge import ProductGateway
 from sqlalchemy import delete, select, text
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
@@ -308,8 +308,9 @@ async def test_unified_worker_runs_twenty_scheduled_personas_offline(workspaces,
                     with pytest.raises(RuntimeError, match="injected specialist interruption"):
                         await main._handle_execute_run(job)
                     from dataclasses import replace
-                    from backend.app.orchestrator.recovery import Claim
+
                     from backend.app.evidence.store import EvidenceStore
+                    from backend.app.orchestrator.recovery import Claim
 
                     dispatched = list(models)
                     async with get_admin_session() as db:
@@ -357,8 +358,9 @@ async def test_unified_worker_runs_twenty_scheduled_personas_offline(workspaces,
     async with get_tenant_session(org_id) as db:
         artifact = await db.scalar(select(Artifact).where(Artifact.run_id == run_id,
                                    Artifact.kind == "journey_checkpoint_json"))
-    from backend.app.evidence.store import EvidenceStore
     import hashlib
+
+    from backend.app.evidence.store import EvidenceStore
 
     artifact_path = report_url + "/artifacts/" + artifact.sha256
     download = await client.get(artifact_path, headers=headers)

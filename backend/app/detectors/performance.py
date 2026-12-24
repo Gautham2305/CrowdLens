@@ -14,8 +14,8 @@ import httpx
 
 from backend.app.agent.runtime import CandidateFinding
 from backend.app.browser.driver import browser_environment
-from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
 from backend.app.browser.network import usable_document
+from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
 from backend.app.config import get_settings
 
 VITALS_OBS_JS = """

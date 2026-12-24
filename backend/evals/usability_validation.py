@@ -19,8 +19,22 @@ from backend.app.llm.gateway import AnthropicAdapter
 from backend.app.llm.pricing import estimate_request
 from backend.app.security.redactor import redact_text
 from backend.evals.autonomous_usability import (
-    CAP_MICROS, INPUT_LIMIT, OUTPUT_LIMIT, PERSONAS, Decision, ExperimentStop, Ledger, baseline_decision,
-    execute, monitor_memory, normalized, open_fixture, public_observation, select_control, summarize, verify_finish,
+    CAP_MICROS,
+    INPUT_LIMIT,
+    OUTPUT_LIMIT,
+    PERSONAS,
+    Decision,
+    ExperimentStop,
+    Ledger,
+    baseline_decision,
+    execute,
+    monitor_memory,
+    normalized,
+    open_fixture,
+    public_observation,
+    select_control,
+    summarize,
+    verify_finish,
 )
 from backend.evals.controlled_anthropic import PILOT_MODEL, _read_anthropic_key
 from backend.evals.heldout_usability import HELDOUT

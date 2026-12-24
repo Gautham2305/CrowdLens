@@ -1,8 +1,8 @@
 """Exact, workspace-authorized Observe reads. Renderer content cannot grant authority."""
+import re
 from contextlib import contextmanager
 from contextvars import ContextVar
 from urllib.parse import urlsplit
-import re
 
 
 def approved_reads(entry: str, paths: list[str]) -> frozenset[str]:

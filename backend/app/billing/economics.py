@@ -41,9 +41,9 @@ async def recent_costs(db: AsyncSession, runs: list[Run]) -> dict:
     run_ids = [r.id for r in runs]
     attempts = defaultdict(list)
     charged = defaultdict(set)
-    a, l = LLMSpendAttempt, LLMSpendLedger
-    rows = await db.execute(select(a.org_id, a.run_id, a.persona_id, a.status, a.reserved_micros, l.cost_usd)
-                            .outerjoin(l, and_(a.id == l.id, a.org_id == l.org_id, a.run_id == l.run_id))
+    a, ledger = LLMSpendAttempt, LLMSpendLedger
+    rows = await db.execute(select(a.org_id, a.run_id, a.persona_id, a.status, a.reserved_micros, ledger.cost_usd)
+                            .outerjoin(ledger, and_(a.id == ledger.id, a.org_id == ledger.org_id, a.run_id == ledger.run_id))
                             .where(a.run_id.in_(run_ids)))
     for org, run, *attempt in rows:
         attempts[org, run].append(attempt)

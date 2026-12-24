@@ -2,27 +2,30 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
 import hashlib
 import json
 import os
 import sys
 import time
 import uuid
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
 import pytest
-from playwright.async_api import Error as BrowserError
-from sqlalchemy import select
-
 from backend.app import main
 from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
 from backend.app.config import get_settings
 from backend.app.db.models import DurableJob, Environment, Organization, Project, Run, ScheduledRun
-from backend.app.db.session import get_admin_engine, get_admin_session, get_app_engine, get_tenant_session, reset_engines
+from backend.app.db.session import (
+    get_admin_engine,
+    get_admin_session,
+    get_app_engine,
+    get_tenant_session,
+    reset_engines,
+)
 from backend.app.detectors.accessibility import _find_axe_script, install_axe
 from backend.app.llm.gateway import CassetteAdapter, LLMGateway
 from backend.app.orchestrator import runner
@@ -34,6 +37,8 @@ from backend.app.security.redactor import redact_text
 from backend.evals.launch_apps import APPLICATIONS, TERMINAL, serve_application
 from backend.evals.launch_diagnostics import observe_original_objective
 from backend.evals.launch_product import LaunchGateway, exchange
+from playwright.async_api import Error as BrowserError
+from sqlalchemy import select
 
 ENGINES = ["functional", "usability", "accessibility", "responsive", "performance"]
 

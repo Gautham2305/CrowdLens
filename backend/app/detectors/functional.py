@@ -8,8 +8,8 @@ from collections import Counter
 from typing import Any
 from urllib.parse import urlparse
 
-from backend.app.agent.runtime import AgentSessionOutcome, CandidateFinding
 from backend.app.agent.journey import fingerprint, page_context
+from backend.app.agent.runtime import AgentSessionOutcome, CandidateFinding
 from backend.app.browser.network import resource_identity, usable_document
 from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
 from backend.app.perception.serializer import capture_observation

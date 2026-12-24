@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 
 from backend.app.agent.objectives import ObjectiveCondition, ObjectiveContract
 from backend.app.appintel.explorer import AppBrief, DiscoveryResult, InferredWorkflow
-from backend.app.appintel.intelligence import PERSONA_POPULATION_SIZE, ApplicationIntelligence, ObservedObjective
+from backend.app.appintel.intelligence import ApplicationIntelligence, ObservedObjective
 from backend.app.llm.gateway import LLMGateway
 from backend.app.perception.serializer import wrap_untrusted_content
 from backend.app.security.policy_gate import EnvironmentMode, PolicyContext

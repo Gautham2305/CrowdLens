@@ -1,7 +1,8 @@
 """Minimal normalized, replayable membership facts without raw webhook payloads."""
-from alembic import op
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import JSONB
+
+from alembic import op
 
 revision = "010_membership_events"
 down_revision = "009_session_boundary"

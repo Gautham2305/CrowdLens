@@ -10,9 +10,6 @@ from uuid import uuid4
 import httpx
 import jwt
 import pytest
-from cryptography.hazmat.primitives.asymmetric import rsa
-from fastapi import HTTPException
-
 from backend.app.api.runs_routes import CompanionSubmitRequest
 from backend.app.auth.service import require_workspace_manager
 from backend.app.billing.ledger import apply_credit_delta
@@ -22,6 +19,8 @@ from backend.app.orchestrator.queue import DurableJobQueue
 from backend.app.reporting.exporters import generate_csv_export
 from backend.app.security.egress_proxy import EgressProxyServer, EgressScopePolicy
 from backend.app.security.ssrf import SSRFBlockedError, validate_and_pin_url
+from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi import HTTPException
 
 
 @pytest.mark.asyncio

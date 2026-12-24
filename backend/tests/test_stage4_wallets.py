@@ -4,11 +4,18 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
-
 from backend.app.db.models import LLMSpendAttempt, Persona, Run
 from backend.app.db.session import get_admin_session
 from backend.app.llm.allocation import (
-    COMPLEX, MASTER, MIN_DECISIONS, VERIFICATION, Allocation, check_wallet, commitments, month_start, persona_wallet,
+    COMPLEX,
+    MASTER,
+    MIN_DECISIONS,
+    VERIFICATION,
+    Allocation,
+    check_wallet,
+    commitments,
+    month_start,
+    persona_wallet,
 )
 from backend.app.llm.pricing import TARIFF_VERSION
 from backend.tests.test_llm_spend_integration import scopes  # noqa: F401
@@ -27,7 +34,7 @@ async def test_each_of_twenty_seats_has_independent_spend(scopes):
         run.agent_count = run.credits_reserved = 20
         run.inference_ceiling_micros = ceiling
         seats = [uuid4() for _ in range(20)]
-        for index, seat in enumerate(seats):
+        for index, seat in enumerate(seats):  # noqa: B007
             db.add(Persona(id=seat, org_id=org, run_id=identity, name="Synthetic", segment_id=str(seat),
                            narrative_json={}, behavioral_profile_json={}, mission_json={}))
         await db.flush()
@@ -65,6 +72,7 @@ async def test_each_of_twenty_seats_has_independent_spend(scopes):
 async def test_thirty_days_period_rollover_preserves_open_exposure(scopes, monkeypatch):
     """Compare dispatch and admission on a disposable ledger across a UTC month boundary."""
     from decimal import Decimal
+
     from backend.app.db.models import LLMSpendLedger
     from backend.app.llm import spending
 

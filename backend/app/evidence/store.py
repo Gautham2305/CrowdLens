@@ -16,8 +16,8 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.config import get_settings
-from backend.app.security.keyring import envelope, select_key, unpack
 from backend.app.db.models import Artifact
+from backend.app.security.keyring import envelope, select_key, unpack
 
 _SAFE_PART = re.compile(r"[a-zA-Z0-9_-]{1,100}\Z")
 UNVERIFIED_MEDIA_KINDS = frozenset(("trace", "video", "har", "screenshot", "step_screenshot", "step_som"))

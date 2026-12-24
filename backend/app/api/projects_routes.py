@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from urllib.parse import urlsplit
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
@@ -33,10 +33,10 @@ from backend.app.security.ssrf import SSRFBlockedError, validate_and_pin_url
 from backend.app.security.vault import compute_auth_context_hash, encrypt_extra_fields, encrypt_secret
 from backend.app.verification.service import (
     generate_verification_token,
+    has_current_authority,
     normalize_target_host,
     sign_load_authorization,
     verify_domain_dns_txt,
-    has_current_authority,
     verify_domain_well_known,
 )
 

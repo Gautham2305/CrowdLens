@@ -5,15 +5,14 @@ from __future__ import annotations
 import contextlib
 import json
 import random
-import re
 import time
 from collections.abc import Callable, Coroutine
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 from urllib.parse import urldefrag, urljoin
-from backend.app.browser.capabilities import reads as observe_grants
 
-from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
+from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from pydantic import BaseModel, ConfigDict, Field
 
 from backend.app.agent.completion import matches_visible_name, normalize_visible_text
@@ -28,16 +27,21 @@ from backend.app.agent.journey import (
 )
 from backend.app.agent.observations import ObservedControl, unnamed_controls
 from backend.app.appintel.explorer import detect_bot_challenge
+from backend.app.browser.capabilities import reads as observe_grants
 from backend.app.browser.network import origin_response, resource_identity
 from backend.app.browser.pool import BrowserSessionSpec, ManagedBrowserSession, get_browser_pool
 from backend.app.browser.replay import RecordedStepAction, build_locator_bundle
 from backend.app.config import get_settings
 from backend.app.llm.gateway import LLMGateway
 from backend.app.llm.routing import REASONING_MODEL, choose_persona_model, route_production_persona
-from backend.app.llm.structured import StructuredOutputError
 from backend.app.llm.spending import BudgetExceededError
+from backend.app.llm.structured import StructuredOutputError
 from backend.app.perception.serializer import (
-    PENDING_UPDATE_SELECTOR, PageObservation, capture_observation, render_inference_layout, wrap_untrusted_content,
+    PENDING_UPDATE_SELECTOR,
+    PageObservation,
+    capture_observation,
+    render_inference_layout,
+    wrap_untrusted_content,
 )
 from backend.app.personas.generator import GeneratedPersona
 from backend.app.security.http_client import http_origin

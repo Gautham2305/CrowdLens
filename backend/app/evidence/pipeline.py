@@ -11,28 +11,33 @@ from itertools import islice, zip_longest
 from typing import Any, Literal
 from urllib.parse import urljoin, urlparse
 
-from pydantic import BaseModel, Field
 from playwright.async_api import Error as BrowserError
+from pydantic import BaseModel, Field
 
 from backend.app.agent.journey import element_identity, fingerprint, page_context
 from backend.app.agent.observations import ObservedControl, unnamed_controls
 from backend.app.agent.runtime import CandidateFinding, activate_observed_control
-from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
 from backend.app.browser.network import usable_document
-from backend.app.browser.resources import BrowserCapacityError
+from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
 from backend.app.browser.replay import RecordedStepAction, replay_recorded_steps
-from backend.app.config import get_settings
+from backend.app.browser.resources import BrowserCapacityError
 from backend.app.detectors.rating import unnamed_visual_ratings
-from backend.app.evidence.confirmation import VERIFICATION_KEY, finding_disposition, published_provenance, section_replay_verified
+from backend.app.evidence.confirmation import (
+    VERIFICATION_KEY,
+    finding_disposition,
+    published_provenance,
+    section_replay_verified,
+)
+from backend.app.evidence.native_review import KIND as REVIEW_KIND
+from backend.app.evidence.native_review import NativeReview, receipt
 from backend.app.evidence.probe_replay import exact_probe_kind, replay_exact_probes
 from backend.app.evidence.store import EvidenceStore, StoredArtifact
-from backend.app.evidence.native_review import NativeReview, KIND as REVIEW_KIND, receipt
 from backend.app.llm.gateway import LLMGateway
 from backend.app.perception.serializer import capture_observation
 from backend.app.security.http_client import http_origin
 from backend.app.security.policy_gate import PolicyContext, ProposedAction, evaluate_action
 from backend.app.security.redactor import redact_evidence, redact_evidence_url, redact_text
-from backend.app.security.ssrf import SSRFBlockedError, is_proving_ground_allowed
+from backend.app.security.ssrf import SSRFBlockedError
 
 
 class JudgeVerdict(BaseModel):
@@ -433,6 +438,7 @@ async def verify_and_assemble_findings(
 
         if primary.control_geometry and not extra_secrets:
             from io import BytesIO
+
             from PIL import Image, ImageDraw
             width, height, x, y, w, h = primary.control_geometry
             if min(width, height, w, h) > 0 and x < width and y < height and x + w > 0 and y + h > 0:

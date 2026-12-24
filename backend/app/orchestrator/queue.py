@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import socket
 import time
@@ -14,11 +13,11 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from asyncpg import PostgresConnectionError
 from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.exc import DBAPIError
-from asyncpg import PostgresConnectionError
-from sqlalchemy.orm import aliased
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from backend.app.db.models import DurableJob, Organization, Run, ScheduledRun
 from backend.app.db.session import get_admin_session
@@ -350,6 +349,7 @@ class DurableJobQueue:
 
             async def _hb(
                 jid: uuid.UUID = job_id, attempt: int = job.attempts, stop: asyncio.Event = stop_ev,
+                claimed: DurableJob = job, guard: LeaseGuard | None = guard,
             ) -> None:
                 interval = self.lease_seconds / 4.0
                 renew = time.monotonic() + interval
@@ -360,7 +360,7 @@ class DurableJobQueue:
                     if guard:
                         guard.tick()
                     async with asyncio.timeout(min(5.0, interval)):
-                        await self._check_claim(job)
+                        await self._check_claim(claimed)
                         if time.monotonic() >= renew:
                             await self.heartbeat_job(jid, attempt)
                             renew = time.monotonic() + interval

@@ -1,18 +1,17 @@
 """Local verified-fact adapters. No checkout, provider requests or real customer records."""
 import asyncio
-from dataclasses import replace
 import json
+from dataclasses import replace
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select, text
-
 from backend.app.billing.ledger import grant_credits, process_whop_webhook_idempotently, reconcile_verified_dispute
 from backend.app.billing.provider import VerifiedDisputeResolution, VerifiedWebhookEvent
 from backend.app.config import get_settings
 from backend.app.db.models import CreditLedgerEntry
 from backend.app.db.session import get_admin_session, get_tenant_session
 from backend.tests.test_run_admission_integration import workspaces  # noqa: F401
+from sqlalchemy import select, text
 
 
 @pytest.mark.asyncio

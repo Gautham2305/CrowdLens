@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+from collections import Counter
 from typing import Any
 from urllib.parse import urlparse
 
 from backend.app.agent.runtime import AgentSessionOutcome, CandidateFinding
+from backend.app.agent.journey import fingerprint, page_context
+from backend.app.browser.network import resource_identity, usable_document
 from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
 from backend.app.perception.serializer import capture_observation
 from backend.app.security.policy_gate import EnvironmentMode
@@ -24,17 +27,20 @@ async def run_functional_engine(
     discovered_states: list[dict[str, Any]],
     agent_outcomes: list[AgentSessionOutcome],
     mode: EnvironmentMode,
+    stats: dict[str, Any] | None = None,
 ) -> list[CandidateFinding]:
     """Consolidate runtime agent functional telemetry + run active boundary & double-submit probes."""
     findings: list[CandidateFinding] = []
     seen_fingerprints: set[str] = set()
+    coverage_limits: Counter[str] = Counter()
+    examples: list[dict[str, str]] = []
 
     # 1. Extract all measured functional errors discovered across agent sessions
     for outcome in agent_outcomes:
         for cf in outcome.candidate_findings:
             if cf.engine == "functional":
-                fp = _fingerprint_error(f"{cf.url}|{cf.title}")
-                if fp not in seen_fingerprints:
+                fp = cf.browser_evidence.defect if cf.browser_evidence else _fingerprint_error(f"{cf.url}|{cf.title}")
+                if cf.browser_evidence or fp not in seen_fingerprints:
                     seen_fingerprints.add(fp)
                     findings.append(cf)
 
@@ -46,6 +52,7 @@ async def run_functional_engine(
     pool = get_browser_pool()
     spec = BrowserSessionSpec(
         run_id=run_id,
+        read_only=mode == "observe",
         session_id=f"det_func_{run_id[:8]}",
         allowed_primary_hosts={primary_host, (parsed.hostname or "").lower()},
         record_har=False,
@@ -58,28 +65,41 @@ async def run_functional_engine(
             url = str(st["url"])
             err_before = len(sess.page_errors)
             resp_before = len(sess.response_events)
+            resource_start = sess.resources.position
             try:
-                await page.goto(url, wait_until="domcontentloaded", timeout=15000)
+                response = await page.goto(url, wait_until="domcontentloaded", timeout=15000)
                 with contextlib.suppress(Exception):
                     await page.wait_for_load_state("networkidle", timeout=2000)
             except Exception:
                 continue
 
+            document_loaded = usable_document(response, page.url, url)
+            if not document_loaded:
+                coverage_limits["document_unavailable"] += 1
+
             # Check broken <img> elements (naturalWidth === 0)
-            broken_imgs = await page.evaluate(
-                """() => Array.from(document.querySelectorAll('img')).filter(i => i.complete && i.naturalWidth === 0).map(i => i.src)"""
-            )
+            broken_imgs = await page.evaluate("""() => Array.from(document.images)
+                .filter(i => i.complete && i.naturalWidth === 0 && (i.currentSrc || i.src))
+                .map(i => i.currentSrc || i.src)""") if document_loaded else []
+            asset_ids = {resource_identity(src) for src in broken_imgs}
             for b_src in broken_imgs:
-                fp = _fingerprint_error(f"broken_img|{url}|{b_src}")
+                fp = fingerprint("broken_image", page_context(url), resource_identity(b_src))
                 if fp not in seen_fingerprints:
                     seen_fingerprints.add(fp)
+                    event = sess.resources.match(b_src, resource_start, "image")
+                    if not event or not event.site_failure:
+                        outcome = event.outcome if event and event.outcome != "response_ok" else "unverified"
+                        coverage_limits[outcome] += 1
+                        if event and len(examples) < 12:
+                            examples.append({"resource": event.url, "outcome": outcome})
+                        continue
                     shot = await page.screenshot(type="png")
                     findings.append(
                         CandidateFinding(
                             category="functional",
                             engine="functional",
-                            title=f"Broken image asset failed to load ({b_src.rsplit('/', 1)[-1]})",
-                            summary=f"Image '{b_src}' rendered with naturalWidth === 0 on {url}.",
+                            title=f"Broken image asset failed to load ({event.url.rsplit('/', 1)[-1]})",
+                            summary=f"The image request returned HTTP {event.status} and no image rendered on the observed page.",
                             provenance="measured",
                             severity_hint="medium",
                             confidence=0.98,
@@ -90,26 +110,29 @@ async def run_functional_engine(
                             device_name="desktop_1440",
                             modality="pointer",
                             screenshot_png=shot,
-                            evidence_detail={"image_src": b_src},
+                            canonical_defect=fp,
+                            evidence_detail={"image_src": event.url, "root_cause": "broken_image_http_response",
+                                             "status": event.status, "attribution": event.outcome},
                         )
                     )
 
             # Check stuck spinners / aria-busy
             stuck = await page.evaluate(
                 """() => Array.from(document.querySelectorAll('[aria-busy="true"], .spinner, .loading')).length"""
-            )
+            ) if document_loaded else 0
             if stuck:
                 await page.wait_for_timeout(1200)
 
             # Check interactive toggles / checkboxes for JS uncaught errors
-            toggles = await page.locator("input[type='checkbox'], input[type='radio']").all()
-            for tog in toggles[:3]:
-                with contextlib.suppress(Exception):
-                    await tog.click(timeout=2000)
-                    await page.wait_for_timeout(150)
+            if document_loaded and mode != "observe":
+                toggles = await page.locator("input[type='checkbox'], input[type='radio']").all()
+                for tog in toggles[:3]:
+                    with contextlib.suppress(Exception):
+                        await tog.click(timeout=2000)
+                        await page.wait_for_timeout(150)
 
             # In verified/sandbox modes, test form boundary inputs (>40 chars & unicode) + dead submit
-            if mode in {"standard", "sandbox", "load"}:
+            if document_loaded and mode in {"standard", "sandbox", "load"}:
                 obs = await capture_observation(page, include_screenshot=False)
                 for el in obs.elements:
                     if el.tag == "input" and el.type in {"text", "search", ""}:
@@ -126,8 +149,11 @@ async def run_functional_engine(
                                 await page.wait_for_timeout(400)
                             break
 
-            # Inspect new page errors & HTTP >=400 responses
-            for pe in sess.page_errors[err_before:]:
+            dependency_restricted = not document_loaded or any(event.resource_type in {"script", "stylesheet", "document"}
+                and event.outcome not in {"response_ok", "http_failure"} for event in sess.resources.since(resource_start))
+            if dependency_restricted and sess.page_errors[err_before:]:
+                coverage_limits["page_error_with_restricted_dependency"] += 1
+            for pe in ([] if dependency_restricted else sess.page_errors[err_before:]):
                 fp = _fingerprint_error(f"pageerror|{url}|{pe}")
                 if fp not in seen_fingerprints:
                     seen_fingerprints.add(fp)
@@ -153,8 +179,10 @@ async def run_functional_engine(
                     )
 
             for rv in sess.response_events[resp_before:]:
-                if rv["status"] >= 500 or (rv["status"] == 404 and not rv["url"].endswith("favicon.ico")):
-                    fp = _fingerprint_error(f"http|{rv['status']}|{rv['url'].split('?')[0]}")
+                if rv.get("resource_id") in asset_ids:
+                    continue
+                if rv.get("outcome") == "http_failure" and (rv["status"] >= 500 or (rv["status"] == 404 and not rv["url"].endswith("favicon.ico"))):
+                    fp = fingerprint("http", page_context(url), rv.get("resource_id", rv["url"]), rv["status"], rv.get("resource_type"))
                     if fp not in seen_fingerprints:
                         seen_fingerprints.add(fp)
                         shot = await page.screenshot(type="png")
@@ -178,4 +206,6 @@ async def run_functional_engine(
                                 evidence_detail=rv,
                             )
                         )
+    if stats is not None:
+        stats.update(resource_observations=dict(coverage_limits), examples=examples)
     return findings

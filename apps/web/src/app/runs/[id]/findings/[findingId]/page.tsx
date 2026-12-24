@@ -1,4 +1,5 @@
 "use client";
+import { findingDisplay } from "@/lib/findingDisplay";
 
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
@@ -8,6 +9,12 @@ import { AppShell } from "@/components/AppShell";
 import { RunSubnav } from "@/components/RunSubnav";
 import { ConfidenceMeter, ProvenanceBadge, SeverityBadge } from "@/components/ProvenanceBadge";
 import { apiFetch } from "@/lib/api";
+
+interface EvidenceReference {
+  kind: string;
+  sha256: string;
+  reference?: string;
+}
 
 interface FindingItem {
   id: string;
@@ -19,15 +26,18 @@ interface FindingItem {
   provenance: string;
   severity: string;
   severity_breakdown: Record<string, number | string>;
-  confidence: number;
+  confidence: number | null;
+  disposition?: string;
+  independent_verification?: string;
   reproduction: {
+    rate?: string;
     steps?: Array<string | Record<string, unknown>>;
     attempts?: number;
     successes?: number;
     playwright_snippet?: string;
     reproduced_in_fresh_context?: boolean;
-  };
-  evidence_refs: {
+  } | null;
+  evidence_refs: EvidenceReference[] | {
     screenshot_sha256?: string;
     before_screenshot_sha256?: string;
     after_screenshot_sha256?: string;
@@ -39,6 +49,7 @@ interface FindingItem {
   affected: {
     url?: string;
     selector?: string;
+    target_path?: string[];
     viewport?: string;
     browser?: string;
     personas?: string[];
@@ -46,6 +57,7 @@ interface FindingItem {
   };
   standards: Record<string, unknown>;
   recommendation: {
+    summary?: string;
     fix?: string;
     root_cause?: string;
     verification_step?: string;
@@ -56,6 +68,8 @@ interface FindingItem {
 }
 
 interface RunDetail {
+  contract_version?: number;
+  manifest_verified?: boolean;
   id: string;
   findings: FindingItem[];
 }
@@ -79,13 +93,18 @@ export default function FindingWorkbenchPage() {
 
   useEffect(() => {
     if (!runId || !findingId) return;
+    let active = true;
+    setError(null);
+    setFinding(null);
     apiFetch<RunDetail>(`/api/runs/${runId}`)
       .then((run) => {
+        if (!active) return;
         const match = run.findings.find((f) => f.id === findingId) || null;
         if (!match) setError("Finding not found in this run.");
-        setFinding(match);
+        setFinding(match && findingDisplay(run, match));
       })
-      .catch((e: Error) => setError(e.message));
+      .catch((e: Error) => { if (active) setError(e.message); });
+    return () => { active = false; };
   }, [runId, findingId]);
 
   const handleTriage = async (status: string) => {
@@ -104,16 +123,19 @@ export default function FindingWorkbenchPage() {
     }
   };
 
-  const screenshotSha =
-    finding?.evidence_refs?.screenshot_sha256 ||
-    finding?.evidence_refs?.after_screenshot_sha256 ||
-    finding?.evidence_refs?.before_screenshot_sha256;
+  const refs = finding?.evidence_refs;
+  const screenshotSha = Array.isArray(refs)
+    ? refs.find((ref) => ["screenshot", "control_location"].includes(ref.kind) && /^[a-f0-9]{64}$/.test(ref.sha256))?.sha256
+    : [refs?.screenshot_sha256, refs?.after_screenshot_sha256, refs?.before_screenshot_sha256]
+        .find(sha => typeof sha === "string" && /^[a-f0-9]{64}$/.test(sha));
+  const evidenceFiles = Array.isArray(refs)
+    ? refs.filter((ref) => ref.kind === "evidence_json" && /^[a-f0-9]{64}$/.test(ref.sha256))
+    : [];
 
-  const playwrightCode =
-    finding?.reproduction?.playwright_snippet ||
-    `// Deterministic Playwright reproduction for finding ${finding?.id || ""}\nimport { test, expect } from "@playwright/test";\n\ntest("${(finding?.title || "finding").replace(/"/g, "'")}", async ({ page }) => {\n  await page.goto("${finding?.affected?.url || "/"}");\n  // Inspect selector: ${finding?.affected?.selector || "document"}\n});`;
+  const playwrightCode = finding?.reproduction?.playwright_snippet;
 
   const copySnippet = () => {
+    if (!playwrightCode) return;
     navigator.clipboard.writeText(playwrightCode).catch(() => {});
     setCopiedSpec(true);
     window.setTimeout(() => setCopiedSpec(false), 1800);
@@ -150,12 +172,14 @@ export default function FindingWorkbenchPage() {
             <div className="flex flex-wrap items-start justify-between gap-4">
               <div className="space-y-2">
                 <div className="flex flex-wrap items-center gap-2">
-                  <SeverityBadge severity={finding.severity} />
+                  {finding.disposition === "confirmed_defect" && <SeverityBadge severity={finding.severity} />}
+                  <span>{finding.disposition?.replaceAll("_", " ")}</span>
                   <ProvenanceBadge provenance={finding.provenance} />
                   <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-0.5 font-mono text-xs text-[var(--text-secondary)]">
                     {finding.engine}
                   </span>
-                  <ConfidenceMeter confidence={finding.confidence} />
+                  {finding.confidence != null && <ConfidenceMeter confidence={finding.confidence} />}
+                  <span>{finding.independent_verification?.replaceAll("_", " ")}</span>
                 </div>
                 <h2 className="text-lg font-semibold text-[var(--text-primary)]">{finding.title}</h2>
                 <p className="max-w-3xl text-sm text-[var(--text-secondary)]">{finding.summary}</p>
@@ -190,7 +214,7 @@ export default function FindingWorkbenchPage() {
               <div>
                 <div className="text-[var(--text-muted)]">Target selector / component</div>
                 <div className="mt-0.5 truncate font-mono text-[var(--text-primary)]">
-                  {finding.affected?.selector || "Document level"}
+                  {finding.affected?.selector || finding.affected?.target_path?.join(" → ") || "Document level"}
                 </div>
               </div>
               <div>
@@ -217,7 +241,7 @@ export default function FindingWorkbenchPage() {
                     className="inline-flex items-center gap-1 text-xs text-[var(--accent)] hover:underline"
                   >
                     <Download className="h-3.5 w-3.5" />
-                    Open raw artifact
+                    Open evidence artifact
                   </a>
                 )}
               </div>
@@ -225,7 +249,7 @@ export default function FindingWorkbenchPage() {
                 <div className="overflow-hidden rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
                   <img
                     src={`/api/runs/${runId}/artifacts/${screenshotSha}`}
-                    alt={`Screenshot evidence for ${finding.title}`}
+                    alt={`Visual evidence for ${finding.title}`}
                     className="max-h-[460px] w-full object-contain"
                   />
                 </div>
@@ -255,7 +279,7 @@ export default function FindingWorkbenchPage() {
                     </div>
                   ))}
                   {Object.keys(finding.severity_breakdown || {}).length === 0 && (
-                    <div className="text-[var(--text-muted)]">Deterministic rule-based severity.</div>
+                    <div className="text-[var(--text-muted)]">Impact has not been independently rated.</div>
                   )}
                 </dl>
               </div>
@@ -263,7 +287,7 @@ export default function FindingWorkbenchPage() {
               <div className="border-t border-[var(--border-subtle)] pt-3">
                 <h3 className="text-sm font-semibold text-[var(--text-primary)]">Remediation</h3>
                 <p className="mt-1.5 text-xs leading-relaxed text-[var(--text-secondary)]">
-                  {finding.recommendation?.fix ||
+                  {finding.recommendation?.summary || finding.recommendation?.fix ||
                     finding.recommendation?.root_cause ||
                     "Inspect the failing element, HTTP status, or accessibility attribute referenced in the evidence payload."}
                 </p>
@@ -287,10 +311,10 @@ export default function FindingWorkbenchPage() {
                 <h3 className="text-sm font-semibold text-[var(--text-primary)]">
                   Deterministic reproduction
                 </h3>
-                {finding.reproduction?.attempts !== undefined && (
+                {(finding.reproduction?.rate || finding.reproduction?.attempts !== undefined) && (
                   <span className="inline-flex items-center gap-1 font-mono text-xs text-emerald-400">
                     <ShieldCheck className="h-3.5 w-3.5" />
-                    {finding.reproduction.successes ?? 0}/{finding.reproduction.attempts} fresh contexts
+                    {finding.reproduction.rate || `${finding.reproduction.successes ?? 0}/${finding.reproduction.attempts}`} fresh contexts
                   </span>
                 )}
               </div>
@@ -302,7 +326,7 @@ export default function FindingWorkbenchPage() {
                 ))}
                 {(!finding.reproduction?.steps || finding.reproduction.steps.length === 0) && (
                   <li className="text-[var(--text-muted)]">
-                    Navigate to {finding.affected?.url || "the target route"} and verify the measured telemetry condition.
+                    Verified replay steps are unavailable for this finding.
                   </li>
                 )}
               </ol>
@@ -313,17 +337,17 @@ export default function FindingWorkbenchPage() {
                 <h3 className="text-sm font-semibold text-[var(--text-primary)]">
                   Playwright regression spec
                 </h3>
-                <button
+                {playwrightCode && <button
                   type="button"
                   onClick={copySnippet}
                   className="inline-flex items-center gap-1.5 rounded border border-[var(--border-subtle)] px-2.5 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
                 >
                   {copiedSpec ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
                   {copiedSpec ? "Copied" : "Copy spec"}
-                </button>
+                </button>}
               </div>
               <pre className="max-h-60 overflow-auto rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 font-mono text-[11px] text-[var(--text-primary)]">
-                {playwrightCode}
+                {playwrightCode || "No Playwright spec with a verified symptom assertion is attached."}
               </pre>
             </section>
           </div>
@@ -333,6 +357,10 @@ export default function FindingWorkbenchPage() {
             <h3 className="mb-2 text-sm font-semibold text-[var(--text-primary)]">
               Measured metrics & evidence payload
             </h3>
+            {evidenceFiles.map((ref) => (
+              <a key={ref.sha256} href={`/api/runs/${runId}/artifacts/${ref.sha256}`}
+                className="mr-3 text-xs text-[var(--accent)] hover:underline">Open measured evidence JSON</a>
+            ))}
             <pre className="max-h-72 overflow-auto rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 font-mono text-[11px] text-[var(--text-secondary)]">
               {JSON.stringify({ metrics: finding.metrics, evidence_refs: finding.evidence_refs }, null, 2)}
             </pre>

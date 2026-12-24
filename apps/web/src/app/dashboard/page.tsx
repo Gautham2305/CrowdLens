@@ -39,18 +39,41 @@ export default function DashboardPage() {
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [authError, setAuthError] = useState(false);
+  const [error, setError] = useState("");
+  const [more, setMore] = useState(false);
+  const [paging, setPaging] = useState(false);
 
   useEffect(() => {
     Promise.all([apiFetch<ProjectItem[]>("/api/projects"), apiFetch<RunSummary[]>("/api/runs")])
       .then(([p, r]) => {
         setProjects(p);
         setRuns(r);
+        setMore(r.length === 50);
       })
       .catch((e) => {
         if (e?.status === 401) setAuthError(true);
+        else setError("The workspace could not be loaded. Refresh to retry.");
       })
       .finally(() => setLoading(false));
   }, []);
+
+  const loadOlder = async () => {
+    if (paging || !runs.length) return;
+    setPaging(true);
+    setError("");
+    try {
+      const batch = await apiFetch<RunSummary[]>(`/api/runs?before=${encodeURIComponent(runs[runs.length - 1].id)}`);
+      setRuns((previous) => {
+        const seen = new Set(previous.map((item) => item.id));
+        return [...previous, ...batch.filter((item) => !seen.has(item.id))];
+      });
+      setMore(batch.length === 50);
+    } catch {
+      setError("Could not load older runs. Retry or refresh the workspace.");
+    } finally {
+      setPaging(false);
+    }
+  };
 
   return (
     <AppShell
@@ -79,6 +102,8 @@ export default function DashboardPage() {
             Go to sign in
           </Link>
         </div>
+      ) : error && !runs.length ? (
+        <p role="alert">{error}</p>
       ) : loading ? (
         <div className="space-y-4">
           <div className="h-28 animate-pulse rounded bg-[var(--bg-surface)]" />
@@ -200,6 +225,9 @@ export default function DashboardPage() {
                 </table>
               </div>
             )}
+            {error && <p role="alert">{error}</p>}
+            {more && <button type="button" disabled={paging} className="px-5 py-3 text-sm text-[var(--accent)]"
+              onClick={loadOlder}>{paging ? "Loading older runs…" : "Load older runs"}</button>}
           </section>
         </div>
       )}

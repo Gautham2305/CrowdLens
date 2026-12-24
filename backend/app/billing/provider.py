@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 
 @dataclass(frozen=True)
@@ -21,6 +21,16 @@ class VerifiedWebhookEvent:
     timestamp: int
     event_type: str
     data: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class VerifiedDisputeResolution:
+    """Trusted settlement adapter output only. Never deserialize customer input here."""
+    company_id: str
+    payment_id: str
+    dispute_id: str
+    outcome: Literal["won", "lost"]
+    membership_id: str = ""
 
 
 class BillingProvider(Protocol):

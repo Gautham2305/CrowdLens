@@ -6,15 +6,22 @@ import asyncio
 import contextlib
 import json
 import os
-import re
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlsplit, urlunsplit
 
 from backend.app.agent.runtime import CandidateFinding
+from backend.app.browser.network import usable_document
 from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
 from backend.app.config import get_settings
-from backend.app.security.egress_proxy import EgressScopePolicy, get_global_egress_proxy
+from backend.app.security.egress_proxy import (
+    EgressProxyServer,
+    EgressScopePolicy,
+    get_global_egress_proxy,
+    isolated_egress_proxy,
+)
+from backend.app.security.process_sandbox import PROXY_PORT, isolated_command, target_process_isolation_required
 from backend.app.security.ssrf import validate_and_pin_url
 
 STATIC_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".woff", ".woff2", ".css", ".ico")
@@ -28,56 +35,53 @@ def compile_har_to_k6(
     duration_seconds: int = 20,
     think_time_sec: float = 0.5,
 ) -> str:
-    """Compile agent-recorded HAR traffic into a parameterized, token-correlated k6 JS load script."""
-    endpoints: list[tuple[str, str]] = []
-    seen: set[tuple[str, str]] = set()
+    """Compile bounded, same-origin GET requests from agent-recorded HAR traffic."""
+    if not 1 <= target_vus <= 500 or not 1 <= duration_seconds <= 600 or not 0.1 <= think_time_sec <= 30:
+        raise ValueError("Workload limits are invalid.")
+    endpoints: dict[str, None] = {}
 
     for har in har_dicts:
         for entry in har.get("log", {}).get("entries", []):
             req = entry.get("request", {})
             method = str(req.get("method", "GET")).upper()
             url = str(req.get("url", ""))
-            parsed = urlparse(url)
-            host_port = f"{parsed.hostname}:{parsed.port}" if parsed.port else (parsed.hostname or "")
-            if host_port.lower() not in allowed_primary_hosts and (parsed.hostname or "").lower() not in allowed_primary_hosts:
+            if method != "GET":
+                continue
+            try:
+                parsed = urlsplit(url)
+                if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
+                    continue
+                host_port = f"{parsed.hostname}:{parsed.port}" if parsed.port else parsed.hostname
+            except ValueError:
+                continue
+            if host_port.lower() not in allowed_primary_hosts:
                 continue
             if parsed.path.lower().endswith(STATIC_EXTS):
                 continue
-            pair = (method, url)
-            if pair not in seen:
-                seen.add(pair)
-                endpoints.append(pair)
+            endpoint = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+            endpoints.setdefault(endpoint, None)
 
-    endpoints = endpoints[:12]
-    req_lines: list[str] = []
-    for method, url in endpoints:
-        safe_url = url.replace("'", "\\'")
-        if method == "GET":
-            req_lines.append(f"  {{ const r = http.get('{safe_url}', params); check(r, {{ 'status < 500': (res) => res.status < 500 }}); }}")
-        elif method == "POST":
-            req_lines.append(f"  {{ const r = http.post('{safe_url}', JSON.stringify({{probe: 'k6'}}), Object.assign({{}}, params, {{headers: {{'Content-Type': 'application/json'}}}})); check(r, {{ 'status < 500': (res) => res.status < 500 }}); }}")
+    req_lines = [
+        f"  {{ const r = http.get({json.dumps(url)}, params); check(r, {{ 'status < 500': (res) => res.status < 500 }}); }}"
+        for url in list(endpoints)[:12]
+    ]
 
     if not req_lines:
         raise ValueError("No eligible first-party endpoints found in recorded HARs to compile k6 script.")
 
-    half_dur = max(5, duration_seconds // 2)
     return f"""import http from 'k6/http';
 import {{ check, sleep }} from 'k6';
 
 export const options = {{
-  stages: [
-    {{ duration: '{max(3, half_dur // 2)}s', target: {target_vus} }},
-    {{ duration: '{half_dur}s', target: {target_vus} }},
-    {{ duration: '3s', target: 0 }},
-  ],
+  scenarios: {{ recorded: {{ executor: 'constant-vus', vus: {target_vus}, duration: '{duration_seconds}s', gracefulStop: '0s' }} }},
+  maxRedirects: 0,
   thresholds: {{
     http_req_failed: ['rate<0.10'],
   }},
 }};
 
 export default function () {{
-  const jar = http.cookieJar();
-  const params = {{ jar, headers: {{ 'X-CrowdLens-Load-Test': 'authorized' }} }};
+  const params = {{ redirects: 0, timeout: '3s', headers: {{ 'X-CrowdLens-Load-Test': 'authorized' }} }};
 {chr(10).join(req_lines)}
   sleep({think_time_sec});
 }}
@@ -94,64 +98,71 @@ async def run_authorized_load_test(
     allowed_primary_hosts: set[str],
     work_dir: Path,
     abort_event: asyncio.Event | None = None,
+    window_end: datetime | None = None,
 ) -> tuple[list[CandidateFinding], dict[str, Any]]:
-    """Validate 1-VU semantics, run k6 through EgressProxy + concurrent UX probe, with <3s kill switch."""
-    validate_and_pin_url(entry_url)
+    """Run the server-generated profile with bounded duration and child environment."""
+    if abort_event and abort_event.is_set():
+        return [], {"status": "aborted", "aborted_reason": "Cancelled before launch."}
+    if window_end is not None and (window_end - datetime.now(UTC)).total_seconds() < duration_seconds:
+        return [], {"status": "blocked", "aborted_reason": "Authorization window is too short."}
+    await asyncio.wait_for(asyncio.to_thread(validate_and_pin_url, entry_url), 6)
     settings = get_settings()
     k6_bin = Path(settings.k6_binary_path)
     if not k6_bin.exists():
         raise FileNotFoundError(f"k6 binary missing at {k6_bin}")
 
-    proxy = await get_global_egress_proxy()
-    proxy.register_run(
-        EgressScopePolicy(
-            run_id=run_id,
-            primary_hosts=set(allowed_primary_hosts),
-            max_requests_per_second=max(250, target_vus * 25),
-        )
+    policy = EgressScopePolicy(
+        run_id=run_id, primary_hosts=set(allowed_primary_hosts), max_requests_per_second=max(250, target_vus * 25),
     )
-    proxy_url = proxy.get_proxy_url(run_id)
+    async with contextlib.AsyncExitStack() as stack:
+        if target_process_isolation_required():
+            proxy, proxy_socket = await stack.enter_async_context(isolated_egress_proxy(policy))
+        else:
+            proxy = await get_global_egress_proxy()
+            proxy.register_run(policy)
+            proxy_socket = None
+        return await _execute_profile(
+            run_id=run_id, entry_url=entry_url, k6_script=k6_script, k6_bin=k6_bin,
+            target_vus=target_vus, duration_seconds=duration_seconds, allowed_primary_hosts=allowed_primary_hosts,
+            work_dir=work_dir, abort_event=abort_event, window_end=window_end, proxy=proxy, proxy_socket=proxy_socket,
+        )
 
+
+async def _execute_profile(
+    *, run_id: str, entry_url: str, k6_script: str, k6_bin: Path, target_vus: int,
+    duration_seconds: int, allowed_primary_hosts: set[str], work_dir: Path, abort_event: asyncio.Event | None,
+    window_end: datetime | None, proxy: EgressProxyServer, proxy_socket: Path | None,
+) -> tuple[list[CandidateFinding], dict[str, Any]]:
     work_dir.mkdir(parents=True, exist_ok=True)
     script_path = work_dir / "load_test.js"
     summary_path = work_dir / "k6_summary.json"
     script_path.write_text(k6_script, encoding="utf-8")
 
-    env = dict(os.environ)
-    env["HTTP_PROXY"] = proxy_url
-    env["HTTPS_PROXY"] = proxy_url
-    env["NO_PROXY"] = ""  # Force ALL traffic including localhost proving ground through EgressProxy!
-
-    # 1. 1-VU Semantic Pre-Check
-    pre_proc = await asyncio.create_subprocess_exec(
-        str(k6_bin),
-        "run",
-        "--vus",
-        "1",
-        "--iterations",
-        "1",
-        str(script_path),
-        env=env,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
+    proxy_url = f"http://127.0.0.1:{PROXY_PORT}" if proxy_socket else proxy.get_proxy_url(run_id)
+    proxy_env = {"HTTP_PROXY": proxy_url, "HTTPS_PROXY": proxy_url, "NO_PROXY": "", "K6_NO_USAGE_REPORT": "true"}
+    env = {key: value for key, value in os.environ.items() if key.upper() == "SYSTEMROOT"}
+    env.update(
+        **proxy_env,
+        TMPDIR=str(work_dir.resolve()), TEMP=str(work_dir.resolve()), TMP=str(work_dir.resolve()),
     )
-    _out1, err1 = await asyncio.wait_for(pre_proc.communicate(), timeout=30.0)
-    if pre_proc.returncode != 0:
-        return [], {
-            "status": "semantic_validation_failed",
-            "error": err1.decode("utf-8", errors="replace")[:500],
-        }
-
-    # 2. Run actual k6 load test + concurrent real-browser UX probe + emergency abort watcher
+    if proxy_socket:
+        sandbox_bin = Path("/sandbox/k6")
+        sandbox_script = Path("/sandbox/profile.js")
+        command = isolated_command(
+            (str(sandbox_bin), "run", "--summary-export", "/tmp/load-summary.json", str(sandbox_script)),  # noqa: S108
+            proxy_socket=proxy_socket, mounts=((k6_bin, sandbox_bin), (script_path, sandbox_script)),
+            environment=proxy_env, load_summary=True,
+        )
+    else:
+        summary_path.unlink(missing_ok=True)
+        command = (str(k6_bin.resolve()), "run", "--summary-export", str(summary_path), str(script_path))
+    if window_end is not None and (window_end - datetime.now(UTC)).total_seconds() < duration_seconds:
+        return [], {"status": "blocked", "aborted_reason": "Authorization window is too short."}
     proc = await asyncio.create_subprocess_exec(
-        str(k6_bin),
-        "run",
-        "--summary-export",
-        str(summary_path),
-        str(script_path),
+        *command,
         env=env,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE if proxy_socket else asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
     )
 
     ux_probe_latencies: list[int] = []
@@ -172,15 +183,16 @@ async def run_authorized_load_test(
                     break
                 t0 = asyncio.get_event_loop().time()
                 with contextlib.suppress(Exception):
-                    await sess.page.goto(entry_url, wait_until="domcontentloaded", timeout=10000)
-                ux_probe_latencies.append(int((asyncio.get_event_loop().time() - t0) * 1000))
+                    response = await sess.page.goto(entry_url, wait_until="domcontentloaded", timeout=10000)
+                    if usable_document(response, sess.page.url, entry_url):
+                        ux_probe_latencies.append(int((asyncio.get_event_loop().time() - t0) * 1000))
                 await asyncio.sleep(max(1.0, duration_seconds / 4.0))
 
     async def _kill_watcher() -> None:
         nonlocal aborted_reason
         while proc.returncode is None:
-            if abort_event and abort_event.is_set():
-                aborted_reason = "Emergency Kill Switch activated"
+            if (abort_event and abort_event.is_set()) or (window_end and datetime.now(UTC) >= window_end):
+                aborted_reason = "Cancelled or authorization expired."
                 proxy.abort_run(run_id)
                 with contextlib.suppress(ProcessLookupError):
                     proc.terminate()
@@ -189,16 +201,28 @@ async def run_authorized_load_test(
 
     probe_task = asyncio.create_task(_ux_probe())
     watch_task = asyncio.create_task(_kill_watcher())
+    summary_bytes: bytes | None = None
     try:
-        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=float(duration_seconds + 45))
+        summary_bytes, _ = await asyncio.wait_for(proc.communicate(), timeout=float(duration_seconds + 10))
+    except TimeoutError:
+        aborted_reason = "Load worker exceeded its execution deadline."
     finally:
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            await proc.wait()
         watch_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await watch_task
-        await probe_task
+        probe_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.gather(probe_task, return_exceptions=True)
 
     summary_data: dict[str, Any] = {}
-    if summary_path.exists():
+    if summary_bytes:
+        with contextlib.suppress(ValueError):
+            summary_data = json.loads(summary_bytes)
+    elif not proxy_socket and summary_path.exists():
         with contextlib.suppress(Exception):
             summary_data = json.loads(summary_path.read_text(encoding="utf-8"))
 
@@ -241,17 +265,12 @@ async def run_authorized_load_test(
         )
 
     return findings, {
-        "status": "aborted" if aborted_reason else "completed",
+        "status": "aborted" if aborted_reason else ("completed" if proc.returncode == 0 and total_reqs else "failed"),
         "aborted_reason": aborted_reason,
         "target_vus": target_vus,
         "total_requests": total_reqs,
         "p95_ms": round(p95_ms, 2),
         "fail_rate": round(fail_rate, 4),
         "ux_probe_latencies_ms": ux_probe_latencies,
-        "raw_stdout_tail": stdout_b.decode("utf-8", errors="replace")[-500:] if stdout_b else "",
-        "raw_stderr_tail": stderr_b.decode("utf-8", errors="replace")[-300:] if stderr_b else "",
         "script_k6": k6_script,
     }
-
-
-_ = re.compile  # keep import clean

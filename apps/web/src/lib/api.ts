@@ -6,6 +6,8 @@ export interface AuthMe {
     slug: string;
     plan_slug: string;
     credit_balance: number;
+    spendable_credits?: number;
+    dispute_hold?: boolean;
     reserved_credits: number;
     retention_days: number;
   };
@@ -33,9 +35,11 @@ export async function apiFetch<T = unknown>(path: string, init?: RequestInit): P
     let msg = `Request failed (${res.status})`;
     try {
       const data = await res.json();
-      msg = data.detail || data.message || msg;
+      const reason = data.detail ?? data.message;
+      if (typeof reason === "string" && reason.length <= 500) msg = reason;
+      else if (Array.isArray(reason)) msg = "Check the submitted fields and try again.";
     } catch {
-      msg = (await res.text()) || msg;
+      // Do not expose the upstream response body or consume it twice.
     }
     throw new ApiError(res.status, msg);
   }

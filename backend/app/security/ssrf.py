@@ -14,6 +14,10 @@ ALLOWED_SCHEMES = {"http", "https"}
 
 # Explicit metadata & special-use IPv4/IPv6 ranges beyond standard Python is_private
 EXTRA_BLOCKED_NETS = (
+    ipaddress.ip_network("64:ff9b::/96"),
+    ipaddress.ip_network("64:ff9b:1::/48"),
+    ipaddress.ip_network("2002::/16"),
+    ipaddress.ip_network("2001::/32"),
     ipaddress.ip_network("169.254.0.0/16"),   # Cloud metadata & link-local
     ipaddress.ip_network("100.64.0.0/10"),    # Carrier-grade NAT
     ipaddress.ip_network("0.0.0.0/8"),        # "This network"
@@ -35,6 +39,21 @@ class PinnedTarget:
     port: int
     pinned_ip: str
     netloc: str
+
+
+def destination_in_scope(url: str, allowed: set[str]) -> bool:
+    """Match the exact authority before DNS. Bare names authorize default ports."""
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme not in ALLOWED_SCHEMES or not parsed.hostname or parsed.username or parsed.password:
+            return False
+        hostname = parsed.hostname.lower()
+        authority_host = f"[{hostname}]" if ":" in hostname else hostname
+        default_port = 443 if parsed.scheme == "https" else 80
+        port = parsed.port or default_port
+        return f"{authority_host}:{port}" in allowed or (port == default_port and hostname in allowed)
+    except ValueError:
+        return False
 
 
 def is_forbidden_ip(ip_str: str) -> bool:
@@ -94,6 +113,9 @@ def validate_and_pin_url(url: str) -> PinnedTarget:
             pinned_ip=pinned,
             netloc=f"{hostname}:{port}",
         )
+
+    if port != (443 if scheme == "https" else 80) or parsed.port == 0:
+        raise SSRFBlockedError("Only the standard port for the requested scheme is allowed.")
 
     # Resolve all A/AAAA addresses synchronously or via OS resolver and validate EVERY address
     try:

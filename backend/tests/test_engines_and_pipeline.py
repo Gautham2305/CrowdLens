@@ -6,6 +6,7 @@ import asyncio
 import threading
 import time
 import uuid
+import warnings
 from pathlib import Path
 
 import pytest
@@ -112,6 +113,14 @@ async def test_all_nine_engines_against_proving_ground_and_exporters(proving_gro
             discovered_states=[{"url": f"{proving_ground_server}/saas/dashboard?defects=all"}],
         )
         assert len(xbr_meta["engines"]) == 3
+        assert "chromium" in xbr_meta["verified_engines"]
+        assert set(xbr_meta["verified_engines"]) | set(xbr_meta["unavailable_engines"]) == set(xbr_meta["engines"])
+        if xbr_meta["unavailable_engines"]:
+            warnings.warn(
+                "Cross-browser verification unavailable for: " + ", ".join(xbr_meta["unavailable_engines"]),
+                RuntimeWarning,
+                stacklevel=1,
+            )
         assert any("Unsupported Safari/Firefox" in f.summary or "error" in f.title.lower() for f in xbr_f)
 
         # 6. Performance Engine (Web Vitals + Lighthouse)

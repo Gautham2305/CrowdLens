@@ -9,13 +9,19 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import secrets
+import tempfile
 import time
 import uuid
 from collections import defaultdict
+from collections.abc import AsyncIterator
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+from pathlib import Path
 from urllib.parse import urlparse
 
-from backend.app.security.ssrf import PinnedTarget, SSRFBlockedError, validate_and_pin_url
+from backend.app.security.redactor import redact_evidence_url
+from backend.app.security.ssrf import PinnedTarget, SSRFBlockedError, destination_in_scope, validate_and_pin_url
 
 
 @dataclass
@@ -28,13 +34,47 @@ class EgressScopePolicy:
     blocked_events: list[dict[str, str]] = field(default_factory=list)
 
 
+class WorkerNetworkLease:
+    """Track proxies created by one worker claim, including specialist child tasks."""
+
+    def __init__(self) -> None:
+        self._bindings: dict[tuple[EgressProxyServer, str], EgressScopePolicy] = {}
+        self.closed = False
+
+    async def run(self, handler, job):
+        token = _network_lease.set(self)
+        try:
+            return await handler(job)
+        finally:
+            self.revoke()
+            _network_lease.reset(token)
+
+    def bind(self, server: EgressProxyServer, policy: EgressScopePolicy) -> None:
+        if self.closed:
+            raise RuntimeError("The worker network lease ended.")
+        self._bindings[server, policy.run_id] = policy
+
+    def revoke(self) -> None:
+        self.closed = True
+        for (server, key), policy in self._bindings.items():
+            # A newly registered policy with the same run ID belongs to a different lifetime.
+            if server._policies.get(key) is policy:
+                server.unregister_run(key)
+        self._bindings.clear()
+
+
+_network_lease: ContextVar[WorkerNetworkLease | None] = ContextVar("network_lease", default=None)
+
+
 class EgressProxyServer:
     """Async TCP HTTP/CONNECT proxy enforcing pinned IPs, scope rules, rate limits, and kill switch."""
 
     def __init__(self, host: str = "127.0.0.1", port: int = 0) -> None:
         self.host = host
+        self._dedicated_socket = False
         self.port = port
         self._server: asyncio.AbstractServer | None = None
+        self._secrets: dict[str, str] = {}
         self._policies: dict[str, EgressScopePolicy] = {}
         self._active_writers: dict[str, set[asyncio.StreamWriter]] = defaultdict(set)
         self._rps_windows: dict[str, list[float]] = defaultdict(list)
@@ -42,10 +82,14 @@ class EgressProxyServer:
     def register_run(self, policy: EgressScopePolicy) -> str:
         """Register or safely merge a run scope policy without clearing abort flags or blocked logs."""
         existing = self._policies.get(policy.run_id)
+        lease = _network_lease.get()
+        if lease is not None:
+            lease.bind(self, existing or policy)
         if existing is not None:
             existing.primary_hosts |= policy.primary_hosts
             existing.third_party_allowlist |= policy.third_party_allowlist
             return policy.run_id
+        self._secrets[policy.run_id] = secrets.token_urlsafe(32)
         self._policies[policy.run_id] = policy
         return policy.run_id
 
@@ -59,6 +103,8 @@ class EgressProxyServer:
                 writer.close()
 
     def unregister_run(self, run_id: str) -> list[dict[str, str]]:
+        self.abort_run(run_id)
+        self._secrets.pop(run_id, None)
         policy = self._policies.pop(run_id, None)
         self._active_writers.pop(run_id, None)
         self._rps_windows.pop(run_id, None)
@@ -80,8 +126,11 @@ class EgressProxyServer:
             await self._server.wait_closed()
             self._server = None
 
+    def password_for(self, run_id: str) -> str:
+        return self._secrets[run_id]
+
     def get_proxy_url(self, run_id: str) -> str:
-        return f"http://{run_id}:crowdlens@{self.host}:{self.port}"
+        return f"http://{run_id}:{self.password_for(run_id)}@{self.host}:{self.port}"
 
     def _extract_run_id(self, headers: dict[str, str]) -> str | None:
         auth = headers.get("proxy-authorization", "")
@@ -90,15 +139,17 @@ class EgressProxyServer:
 
             with contextlib.suppress(Exception):
                 decoded = base64.b64decode(auth.split(" ", 1)[1]).decode("utf-8")
-                return decoded.split(":", 1)[0]
-        custom = headers.get("x-crowdlens-run-id")
-        if custom:
-            return custom.strip()
-        if len(self._policies) == 1:
+                run_id, value = decoded.split(":", 1)
+                if run_id in self._secrets and secrets.compare_digest(value, self._secrets[run_id]):
+                    return run_id
+            return None
+        if auth or "x-crowdlens-run-id" in headers:
+            return None
+        if self._dedicated_socket and len(self._policies) == 1:
             return next(iter(self._policies.keys()))
         return None
 
-    def _check_policy_and_pin(self, run_id: str | None, url: str) -> PinnedTarget:
+    async def _check_policy_and_pin(self, run_id: str | None, url: str) -> PinnedTarget:
         if not run_id or run_id not in self._policies:
             raise SSRFBlockedError("Unregistered run proxy session")
         policy = self._policies[run_id]
@@ -113,23 +164,25 @@ class EgressProxyServer:
         win.append(now)
         self._rps_windows[run_id] = win
 
-        pinned = validate_and_pin_url(url)
-        host_port = f"{pinned.hostname}:{pinned.port}"
         allowed_hosts = policy.primary_hosts | policy.third_party_allowlist
-        in_scope = (
-            pinned.hostname in allowed_hosts
-            or host_port in allowed_hosts
-            or any(pinned.hostname.endswith("." + h) for h in allowed_hosts if ":" not in h)
-        )
-        if not in_scope:
+        if not destination_in_scope(url, allowed_hosts):
             policy.blocked_events.append(
                 {
                     "timestamp": str(time.time()),
-                    "url": url,
-                    "reason": f"Off-scope egress blocked for {pinned.hostname}",
+                    "url": redact_evidence_url(url),
+                    "reason": "Off-scope egress blocked",
                 }
             )
-            raise SSRFBlockedError(f"Off-scope target blocked: {pinned.hostname}")
+            raise SSRFBlockedError("Off-scope destination blocked.")
+        try:
+            pinned = await asyncio.wait_for(asyncio.to_thread(validate_and_pin_url, url), 6)
+        except (TimeoutError, OSError, ValueError) as exc:
+            if len(policy.blocked_events) < 4096:
+                policy.blocked_events.append({"timestamp": str(time.time()), "url": redact_evidence_url(url),
+                                              "reason": "Destination validation failed"})
+            raise SSRFBlockedError("Destination validation failed") from exc
+        if policy.aborted or self._policies.get(run_id) is not policy:
+            raise SSRFBlockedError("Run revoked during resolution")
         return pinned
 
     async def _handle_client(
@@ -155,21 +208,32 @@ class EgressProxyServer:
                 headers[k.strip().lower()] = v.strip()
 
         run_id = self._extract_run_id(headers)
-        if run_id:
-            self._active_writers[run_id].add(client_writer)
-
-        if method.upper() == "CONNECT":
-            host_only, _, port_str = target.partition(":")
-            port_num = int(port_str) if port_str else 443
-            scheme = "https" if port_num == 443 else "http"
-            full_url = f"{scheme}://{host_only}:{port_num}/"
-        else:
-            full_url = target
+        if run_id not in self._policies:
+            try:
+                client_writer.write(b'HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="local"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
+                await client_writer.drain()
+            finally:
+                client_writer.close()
+            return
+        if len(self._active_writers[run_id]) >= 128:
+            client_writer.close()
+            return
+        self._active_writers[run_id].add(client_writer)
 
         try:
-            pinned = self._check_policy_and_pin(run_id, full_url)
-        except SSRFBlockedError as exc:
-            err_body = f"CrowdLens Egress Blocked: {exc}".encode()
+            if method.upper() == "CONNECT":
+                parsed_authority = urlparse(f"//{target}")
+                port = parsed_authority.port or 443
+                scheme = "https" if port == 443 else "http"
+                full_url = f"{scheme}://{parsed_authority.netloc}/"
+            else:
+                full_url = target
+            policy = self._policies.get(run_id)
+            pinned = await self._check_policy_and_pin(run_id, full_url)
+        except ValueError:
+            if run_id:
+                self._active_writers[run_id].discard(client_writer)
+            err_body = b"CrowdLens egress rejected the destination."
             client_writer.write(
                 b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n"
                 + f"Content-Length: {len(err_body)}\r\nConnection: close\r\n\r\n".encode("ascii")
@@ -185,8 +249,9 @@ class EgressProxyServer:
                 asyncio.open_connection(pinned.pinned_ip, pinned.port),
                 timeout=10.0,
             )
-            if run_id:
-                self._active_writers[run_id].add(upstream_writer)
+            if policy is None or policy.aborted or self._policies.get(run_id) is not policy:
+                return
+            self._active_writers[run_id].add(upstream_writer)
 
             if method.upper() == "CONNECT":
                 client_writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -205,7 +270,7 @@ class EgressProxyServer:
                     if not line:
                         continue
                     k_lower = line.split(":", 1)[0].strip().lower()
-                    if k_lower in {"proxy-authorization", "proxy-connection", "connection", "keep-alive"}:
+                    if k_lower in {"proxy-authorization", "x-crowdlens-run-id", "proxy-connection", "connection", "keep-alive"}:
                         continue
                     rebuilt.append(line)
                 rebuilt.append("Connection: close")
@@ -213,10 +278,14 @@ class EgressProxyServer:
                 rebuilt.append("")
                 upstream_writer.write("\r\n".join(rebuilt).encode("latin-1"))
                 await upstream_writer.drain()
-                await asyncio.gather(
-                    self._pipe(client_reader, upstream_writer),
-                    self._pipe(upstream_reader, client_writer),
-                )
+                # Plain HTTP uses one connection per validated request. The browser may hold
+                # its socket open until the proxy signals the end of the upstream response.
+                upload = asyncio.create_task(self._pipe(client_reader, upstream_writer))
+                try:
+                    await self._pipe(upstream_reader, client_writer)
+                finally:
+                    upload.cancel()
+                    await asyncio.gather(upload, return_exceptions=True)
         except Exception:
             with contextlib.suppress(Exception):
                 client_writer.write(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
@@ -234,9 +303,14 @@ class EgressProxyServer:
 
     @staticmethod
     async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        remaining = 32 * 1024 * 1024
         with contextlib.suppress(OSError, asyncio.CancelledError):
             while True:
-                data = await reader.read(65536)
+                data = await asyncio.wait_for(reader.read(65536), timeout=30)
+                remaining -= len(data)
+                if remaining < 0:
+                    writer.close()
+                    return
                 if not data:
                     break
                 writer.write(data)
@@ -244,14 +318,44 @@ class EgressProxyServer:
 
 
 _global_proxy: EgressProxyServer | None = None
+_global_loop: asyncio.AbstractEventLoop | None = None
+_global_lock: asyncio.Lock | None = None
+
+
+@contextlib.asynccontextmanager
+async def isolated_egress_proxy(policy: EgressScopePolicy) -> AsyncIterator[tuple[EgressProxyServer, Path]]:
+    """A filesystem-scoped connection to a fresh, single-policy proxy."""
+    proxy = EgressProxyServer()
+    proxy.register_run(policy)
+    proxy._dedicated_socket = True
+    with tempfile.TemporaryDirectory(prefix="cl-egress-") as directory:
+        path = Path(directory) / "proxy.sock"
+        proxy._server = await asyncio.start_unix_server(proxy._handle_client, str(path))
+        try:
+            yield proxy, path
+        finally:
+            await proxy.stop()
+            proxy.unregister_run(policy.run_id)
+            lease = _network_lease.get()
+            if lease is not None:
+                lease._bindings.pop((proxy, policy.run_id), None)
 
 
 async def get_global_egress_proxy() -> EgressProxyServer:
-    global _global_proxy
-    if _global_proxy is None:
-        _global_proxy = EgressProxyServer()
-        await _global_proxy.start()
-    return _global_proxy
+    global _global_proxy, _global_loop, _global_lock
+    loop = asyncio.get_running_loop()
+    if _global_loop is not loop:
+        if _global_proxy is not None and _global_proxy._server is not None:
+            with contextlib.suppress(RuntimeError):
+                _global_proxy._server.close()
+        _global_proxy, _global_loop, _global_lock = None, loop, asyncio.Lock()
+    assert _global_lock is not None
+    async with _global_lock:
+        if _global_proxy is None or _global_proxy._server is None:
+            proxy = EgressProxyServer()
+            await proxy.start()
+            _global_proxy = proxy
+        return _global_proxy
 
 
 def make_run_proxy_id(run_id: uuid.UUID | str) -> str:

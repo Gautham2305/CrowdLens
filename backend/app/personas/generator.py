@@ -7,15 +7,19 @@ Instant Audits—never relying on hardcoded industry/SaaS/e-commerce templates.
 from __future__ import annotations
 
 import itertools
+import math
 import uuid
+from collections import Counter
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from backend.app.agent.objectives import ObjectiveCondition, ObjectiveContract
 from backend.app.appintel.explorer import AppBrief, DiscoveryResult, InferredWorkflow
+from backend.app.appintel.intelligence import PERSONA_POPULATION_SIZE, ApplicationIntelligence, ObservedObjective
 from backend.app.llm.gateway import LLMGateway
 from backend.app.perception.serializer import wrap_untrusted_content
-from backend.app.security.policy_gate import EnvironmentMode
+from backend.app.security.policy_gate import EnvironmentMode, PolicyContext
 
 
 class DeviceProfile(BaseModel):
@@ -70,6 +74,18 @@ class PersonaMission(BaseModel):
     target_workflow: str
     postconditions: list[dict[str, str]]  # e.g. [{"type": "url_contains", "value": "/billing"}]
     max_steps: int = 18
+    user_motivation: str | None = None
+    user_role: str | None = None
+    journey_complexity: Literal["simple", "moderate", "complex", "exploratory"] | None = None
+    product_familiarity: Literal["first_visit", "occasional", "familiar"] | None = None
+    objective_id: str | None = None
+    objective_kind: Literal["navigation", "exploration"] | None = None
+    interaction: Literal["navigation", "form", "canvas", "controls", "reading"] | None = None
+    objective_contract: ObjectiveContract | None = None
+    objective_context: str | None = None
+    exploration_sections_required: int = Field(default=0, ge=0, le=2)
+    assignment_status: Literal["master", "repaired", "unrecoverable"] | None = None
+    assignment_failure: str | None = None
 
 
 class GeneratedPersona(BaseModel):
@@ -99,7 +115,7 @@ def _vision_from_key(vkey: str) -> VisionProfile:
     if vkey == "zoom_200":
         return VisionProfile(mode="zoom_200", zoom_percent=200)
     if vkey == "reflow_320":
-        return VisionProfile(mode="reflow_320", zoom_percent=100)
+        return VisionProfile(mode="reflow_320", zoom_percent=400)
     if vkey == "deuteranopia":
         return VisionProfile(mode="deuteranopia", cdp_deficiency="deuteranopia")
     if vkey == "blurredVision":
@@ -214,9 +230,10 @@ def _sample_parameter_vectors(
             ["standard", "zoom_200", "reflow_320", "reduced_motion"],
         )
     )
+    stride = next(value for value in range(13, 13 + len(dim_combos)) if math.gcd(value, len(dim_combos)) == 1)
     combo_idx = 0
     while len(chosen) < count:
-        seg, dev, rmode, vis = dim_combos[combo_idx % len(dim_combos)]
+        seg, dev, rmode, vis = dim_combos[(combo_idx * stride) % len(dim_combos)]
         combo_idx += 1
         prof = round(0.2 + ((combo_idx * 17) % 75) / 100.0, 2)
         exp = round(0.15 + ((combo_idx * 23) % 80) / 100.0, 2)
@@ -302,6 +319,154 @@ def build_coverage_map(
     return items
 
 
+def _apply_observed_objective(persona: GeneratedPersona, objective: ObservedObjective, states: dict) -> None:
+    source = states[objective.source_state]
+    destination = states.get(objective.destination_state)
+    profile = persona.behavioral_profile
+    if profile.input_modality in {"keyboard_only", "ax_tree_probe"}:
+        focus = "Use keyboard navigation and note whether focus and control names explain the available choices."
+    elif profile.digital_proficiency < 0.55:
+        focus = "Look for plain-language guidance before acting and note where a first-time visitor would hesitate."
+    elif profile.device.has_touch:
+        focus = "Check whether controls and feedback remain discoverable at your touch viewport."
+    else:
+        focus = "Look for the most direct advertised option, then consider an alternative if it stops making progress."
+
+    if destination and objective.section_heading:
+        goal = f"Find and review the {objective.section_heading} section. {focus}"
+        rules = [{"type": "url_exact", "value": destination["url"]},
+                 {"type": "viewport_heading", "value": objective.section_heading}]
+        feasibility = "witnessed_section"
+    elif destination and objective.panel_witness:
+        goal = f"Find and review the additional information associated with {objective.label}. {focus}"
+        rules = [{"type": "url_exact", "value": destination["url"]}, objective.panel_witness.model_dump()]
+        feasibility = "witnessed_control"
+    elif destination and objective.range_control_witness:
+        goal = f"Find the {objective.label} control and inspect how it is presented without changing its value. {focus}"
+        rules = [{"type": "url_exact", "value": destination["url"]}, objective.range_control_witness.model_dump()]
+        feasibility = "witnessed_link"
+    elif destination:
+        goal = f"Find the {objective.label} section. {focus}"
+        rules = [{"type": "url_exact", "value": destination["url"]},
+                 {"type": "heading_exact", "value": objective.destination_heading or destination["headings"][0]}]
+        feasibility = "witnessed_link"
+    else:
+        goals = {
+            "canvas": "Identify the workspace and discover which tools the interface makes available.",
+            "form": "Determine what the form is for and what the visitor needs before completing it.",
+            "controls": "Identify the primary controls and determine what the interface says they do.",
+            "reading": "Find the primary information and determine what a visitor can do next.",
+        }
+        goal = f"Explore {objective.label}. Inspect two distinct named sections and compare their information. {focus}"
+        rules = []
+        feasibility = "observed_surface"
+    source_heading = objective.starts_with_heading
+    contract = ObjectiveContract(
+        id=objective.id, goal=goal, start_url=source["url"], kind="journey" if destination else "exploration",
+        feasibility=feasibility,
+        start_conditions=(ObjectiveCondition(type="heading_exact", value=source_heading),) if source_heading else (),
+        completion=tuple(ObjectiveCondition.model_validate(rule) for rule in rules),
+    )
+    persona.mission = persona.mission.model_copy(update={
+        "title": f"{objective.kind.title()} · {objective.label}", "goal_description": goal,
+        "entry_url": source["url"], "target_workflow": objective.label, "postconditions": rules,
+        "objective_id": objective.id, "objective_kind": objective.kind, "interaction": objective.interaction,
+        "exploration_sections_required": 0 if destination else 2,
+        "objective_contract": contract, "objective_context": contract.destination_context,
+        "user_motivation": (f"Locate the observed {objective.label} destination." if destination else goals.get(objective.interaction, goals["reading"])),
+        "journey_complexity": ("moderate" if profile.digital_proficiency < 0.55 or not profile.device.has_touch else "simple")
+        if destination else "exploratory",
+        "product_familiarity": ("first_visit" if profile.domain_expertise < 0.4 else "occasional"
+                                if profile.domain_expertise < 0.7 else "familiar"),
+    })
+    persona.expectations = ["Clear next steps and observable feedback", focus]
+
+
+def _observed_navigation_target(discovery: DiscoveryResult, workflow: InferredWorkflow) -> dict[str, str] | None:
+    """Resolve a plain navigation task against a unique transition witnessed in discovery."""
+    label = workflow.name.removeprefix("Navigate ")
+    if label == workflow.name:
+        return None
+    states = {state["state_signature"]: state for state in discovery.app_model.get("states", [])}
+    destinations = {edge["to"] for edge in discovery.app_model.get("edges", [])
+                    if edge["from"] == workflow.entry_signature and edge["to"] != edge["from"] and edge["label"] == label
+                    and edge["to"] in states}
+    if len(destinations) != 1:
+        return None
+    target = states[destinations.pop()]
+    heading = next((value for value in target.get("headings", []) if value.strip()), "")
+    if not heading or target["url"] == states.get(workflow.entry_signature, {}).get("url"):
+        return None
+    return {"url": target["url"], "heading": heading}
+
+
+def production_persona_slots(brief: AppBrief, is_instant_audit: bool, agent_count: int = 20) -> list[dict]:
+    return [
+        {"slot": index, "modality": "pointer" if vector["vision"] == "reflow_320" else vector["input_modality"], "device": "laptop_1280" if vector["vision"] == "reflow_320" else vector["device"],
+         "vision": vector["vision"], "reading": vector["reading_mode"],
+         "proficiency": vector["digital_proficiency"], "expertise": vector["domain_expertise"]}
+        for index, vector in enumerate(_sample_parameter_vectors(brief, agent_count, is_instant_audit), 1)
+    ]
+
+
+def _assign_master_population(personas, intelligence, states, policy, sealed):
+    objectives = {objective.id: objective for objective in intelligence.objectives}
+    assignments = {assignment.slot: assignment for assignment in intelligence.persona_assignments}
+    issues = intelligence.assignment_issues or {}
+    used = Counter()
+    unresolved = []
+
+    def apply(persona, objective, *, require_journey=False):
+        if (objective is None or objective.source_state not in states
+                or (objective.destination_state and objective.destination_state not in states)):
+            return False
+        if objective.kind == "exploration" and not sealed:
+            state = states[objective.source_state]
+            sections = {str(name).strip().casefold() for name in state.get("content_sections", []) if str(name).strip()}
+            if len(sections) < 2 or objective.interaction in {"form", "canvas"}:
+                return False
+        trial = persona.model_copy()
+        try:
+            _apply_observed_objective(trial, objective, states)
+            contract = trial.mission.objective_contract
+            if require_journey and contract.kind != "journey":
+                return False
+            if policy is not None:
+                contract.admit(policy, persona.behavioral_profile.input_modality, sealed=sealed,
+                               require_journey=require_journey)
+        except ValueError:
+            return False
+        persona.mission = trial.mission
+        persona.expectations = trial.expectations
+        used[objective.id] += 1
+        return True
+
+    for slot, persona in enumerate(personas, 1):
+        assignment = assignments.get(slot)
+        if assignment is None or not apply(persona, objectives.get(assignment.objective_id)):
+            unresolved.append((persona, issues.get(slot, "objective_not_admitted" if assignment else "missing_slot")))
+            continue
+        persona.mission.assignment_status = "master"
+        persona.mission.user_role = assignment.role
+        persona.mission.user_motivation = assignment.motivation
+        persona.mission.journey_complexity = assignment.complexity
+
+    witnessed = [objective for objective in objectives.values() if objective.kind == "navigation"]
+    for persona, reason in unresolved:
+        # One bounded pass through observed journeys, favoring coverage not supplied by valid slots.
+        for objective in sorted(witnessed, key=lambda candidate: used[candidate.id]):
+            if apply(persona, objective, require_journey=True):
+                persona.mission.assignment_status = "repaired"
+                persona.mission.assignment_failure = reason
+                break
+        else:
+            persona.mission = persona.mission.model_copy(update={
+                "title": "Objective unavailable", "goal_description": "No witnessed compatible journey was admitted.",
+                "target_workflow": "unavailable", "postconditions": [], "assignment_status": "unrecoverable",
+                "assignment_failure": reason,
+            })
+
+
 async def generate_persona_population(
     *,
     discovery: DiscoveryResult,
@@ -310,12 +475,20 @@ async def generate_persona_population(
     llm_gateway: LLMGateway | None = None,
     run_id: str | None = None,
     org_id: str | None = None,
+    use_master_assignments: bool = False,
+    specified_objectives: tuple[ObjectiveContract, ...] | None = None,
+    assign_independent_modalities: bool = False,
+    assignment_policy: PolicyContext | None = None,
+    sealed_assignments: bool = False,
 ) -> list[GeneratedPersona]:
     """Generate 1..20 application-specific, mechanically-enforceable personas."""
     brief = discovery.app_brief
     vectors = _sample_parameter_vectors(brief, agent_count, is_instant_audit)
     workflows: list[InferredWorkflow] = brief.workflows or []
     states = discovery.app_model.get("states", [])
+
+    intelligence_data = discovery.app_model.get("intelligence")
+    intelligence = ApplicationIntelligence.model_validate(intelligence_data) if intelligence_data else None
 
     # Build grounded narrative descriptions
     personas: list[GeneratedPersona] = []
@@ -325,11 +498,11 @@ async def generate_persona_population(
         # Handle 320px reflow viewport override mechanically
         if vis_profile.mode == "reflow_320":
             dev_profile = DeviceProfile(
-                name="mobile_390",
-                width=320,
-                height=640,
-                has_touch=True,
-                is_mobile=True,
+                name="laptop_1280",
+                width=1280,
+                height=1024,
+                has_touch=False,
+                is_mobile=False,
                 device_scale_factor=1.0,
             )
 
@@ -348,7 +521,7 @@ async def generate_persona_population(
             patience=vec["patience"],
             risk_aversion=vec["risk_aversion"],
             price_sensitivity=vec["price_sensitivity"],
-            input_modality=vec["input_modality"],
+            input_modality="pointer" if vis_profile.mode == "reflow_320" else vec["input_modality"],
             device=dev_profile,
             vision=vis_profile,
             error_proneness=vec["error_proneness"],
@@ -357,7 +530,13 @@ async def generate_persona_population(
             {"type": "no_console_errors", "value": "true"},
             {"type": "http_status_ok", "value": "true"},
         ]
-        if wf:
+        destination = _observed_navigation_target(discovery, wf) if wf else None
+        if destination:
+            postconditions.extend([
+                {"type": "url_exact", "value": destination["url"]},
+                {"type": "heading_exact", "value": destination["heading"]},
+            ])
+        elif wf:
             # Derive workflow-specific observable postcondition from entry URL path / expected completion
             sig_token = wf.expected_completion_signal.strip()
             for st in states:
@@ -367,15 +546,15 @@ async def generate_persona_population(
                         postconditions.append({"type": "url_contains", "value": path_seg})
                     break
             if sig_token and len(sig_token) >= 5 and "error" not in sig_token.lower():
-                postconditions.append({"type": "text_contains_any", "value": sig_token[:32]})
+                postconditions.append({"type": "text_contains", "value": sig_token[:96]})
 
         mission = PersonaMission(
             title=wf.name if wf else f"Explore {brief.application_name}",
             goal_description=(
                 f"As a {vec['role_label']} in segment '{vec['segment_id']}', accomplish: "
-                f"{wf.name if wf else brief.purpose}. Expect: {wf.expected_completion_signal if wf else 'smooth workflow'}"
+                f"{wf.name if wf else brief.purpose}."
             ),
-            entry_url=wf_entry_url if idx % 3 == 0 else discovery.entry_url,
+            entry_url=wf_entry_url if destination or idx % 3 == 0 else discovery.entry_url,
             target_workflow=wf.name if wf else "primary_exploration",
             postconditions=postconditions,
             max_steps=8 if is_instant_audit else 18,
@@ -403,8 +582,39 @@ async def generate_persona_population(
             )
         )
 
-    # Optionally enrich persona narratives via a single batched Sonnet call when live LLM is configured
-    if llm_gateway and llm_gateway.is_live_configured and not is_instant_audit:
+    if specified_objectives is not None:
+        if assign_independent_modalities and len(specified_objectives) == len(personas):
+            for persona, contract in zip(personas, specified_objectives, strict=True):
+                modality, = contract.compatible_modalities
+                persona.behavioral_profile = persona.behavioral_profile.model_copy(update={
+                    "input_modality": modality, "device": DEVICE_CATALOG["desktop_1440"],
+                    "vision": VisionProfile(),
+                })
+        if len(specified_objectives) != len(personas) or any(
+            contract.kind != "journey" or contract.feasibility != "independently_specified" or
+            persona.behavioral_profile.input_modality not in contract.compatible_modalities
+            for contract, persona in zip(specified_objectives, personas, strict=False)
+        ):
+            raise ValueError("The execution cohort requires one compatible independent journey per persona.")
+        for persona, contract in zip(personas, specified_objectives, strict=True):
+            persona.mission = persona.mission.model_copy(update={
+                "title": "Independently specified journey", "goal_description": contract.goal, "entry_url": contract.start_url,
+                "target_workflow": "independent_journey", "postconditions": [rule.model_dump() for rule in contract.completion],
+                "objective_id": contract.id, "objective_context": contract.destination_context,
+                "objective_contract": contract, "objective_kind": "navigation", "interaction": "navigation",
+                "journey_complexity": contract.complexity,
+            })
+            persona.expectations = ["Clear controls and observable progress."]
+    elif intelligence and use_master_assignments:
+        _assign_master_population(personas, intelligence, {state["state_signature"]: state for state in states},
+                                  assignment_policy, sealed_assignments)
+    elif intelligence and intelligence.objectives:
+        states_by_id = {state["state_signature"]: state for state in states}
+        for index, persona in enumerate(personas):
+            _apply_observed_objective(persona, intelligence.objectives[index % len(intelligence.objectives)], states_by_id)
+
+    # The optional legacy narrative enrichment has its own provider call.
+    if specified_objectives is None and intelligence is None and llm_gateway and llm_gateway.is_live_configured and not is_instant_audit:
         compact_specs = [
             {
                 "id": p.id,

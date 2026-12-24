@@ -3,23 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import secrets
-import time
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Response
 from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import select, tuple_, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.agent.runtime import interview_persona
-from backend.app.auth.service import AuthContext, get_current_auth, get_tenant_db_for_auth
-from backend.app.billing.ledger import reserve_credits_for_run
+from backend.app.auth.service import AuthContext, get_current_auth, get_tenant_db_for_auth, require_workspace_manager
+from backend.app.billing.entitlements import dispute_hold, resolve_access
 from backend.app.config import get_settings
+from backend.app.llm.allocation import Allocation
+from backend.app.llm.spending import _cap_micros
 from backend.app.db.models import (
     AgentSession,
     AgentStep,
@@ -31,18 +33,19 @@ from backend.app.db.models import (
     HumanCompanionTask,
     LoadAuthorization,
     LoadTest,
-    Organization,
     Persona,
-    Project,
     Run,
-    User,
 )
-from backend.app.db.session import get_admin_session
+from backend.app.db.session import get_tenant_session
 from backend.app.detectors.load import compile_har_to_k6, run_authorized_load_test
-from backend.app.evidence.store import EvidenceStore, verify_run_manifest
+from backend.app.evidence.store import UNVERIFIED_MEDIA_KINDS, EvidenceStore, verify_run_manifest
 from backend.app.llm.gateway import LLMGateway
+from backend.app.evidence.confirmation import publication_v2, summary_v2
+from backend.app.evidence.native_review import apply_review
+from backend.app.orchestrator.admission import admit_funded_run
+from backend.app.orchestrator.coordination import CoordinationMode
 from backend.app.orchestrator.queue import get_job_queue
-from backend.app.orchestrator.runner import get_run_event_bus
+from backend.app.orchestrator import progress
 from backend.app.reporting.exporters import (
     generate_csv_export,
     generate_junit_xml,
@@ -52,13 +55,23 @@ from backend.app.reporting.exporters import (
     render_pdf_report,
 )
 from backend.app.security.egress_proxy import get_global_egress_proxy
-from backend.app.security.ssrf import SSRFBlockedError, validate_and_pin_url
-from backend.app.verification.service import normalize_target_host, verify_load_authorization_window
+from backend.app.verification.service import has_current_authority, validate_load_dispatch
 
 router = APIRouter(tags=["runs"])
 
-_instant_audit_ip_bucket: dict[str, list[float]] = {}
-_instant_audit_cache: dict[str, tuple[float, uuid.UUID]] = {}
+
+def _finding_labels(finding: Finding, signed_digests: set[tuple[str, str]]) -> dict[str, Any]:
+    metrics = finding.metrics_json or {}
+    refs = [ref for ref in finding.evidence_refs_json or []
+            if (ref.get("kind"), ref.get("sha256")) in signed_digests]
+    labels = publication_v2(finding.provenance, finding.category, metrics, refs)
+    apply_review(labels, finding, signed_digests)
+    return labels
+
+
+def _signed_evidence_digests(run: Run, verified: bool) -> set[tuple[str, str]]:
+    return {(item.get("kind"), item["sha256"]) for item in (run.manifest_json or {}).get("artifacts", [])} if verified else set()
+
 _active_load_aborts: dict[str, asyncio.Event] = {}
 
 
@@ -74,10 +87,7 @@ class CreateRunRequest(BaseModel):
     concurrency: int = Field(ge=1, le=8, default=2)
     focus_areas: list[str] = Field(default_factory=list)
     baseline_run_id: uuid.UUID | None = None
-
-
-class InstantAuditRequest(BaseModel):
-    url: str
+    coordination: CoordinationMode = "legacy"
 
 
 class FindingUpdateRequest(BaseModel):
@@ -104,178 +114,72 @@ class CompanionSubmitRequest(BaseModel):
     participant_label: str = Field(min_length=1, max_length=80)
     completed: bool
     duration_seconds: int = Field(ge=1, le=3600)
-    stuck_step_url: str | None = None
+    stuck_step_url: str | None = Field(default=None, max_length=2048)
     notes: str = Field(default="", max_length=1000)
 
 
 @router.post("/api/runs/estimate")
-async def estimate_run_cost(body: EstimateRequest) -> dict[str, Any]:
-    # Empirically calibrated estimates (Claude Haiku 5.5 default + 15% Sonnet 5.5 escalation + shared discovery)
-    est_usd = round(0.18 + body.agent_count * 0.095, 2)
-    return {
-        "agent_count": body.agent_count,
-        "credits_required": body.agent_count,
-        "estimated_variable_cost_usd": est_usd,
-        "max_budget_cap_usd": get_settings().max_run_cost_usd,
-    }
-
-
-@router.post("/api/runs/instant-audit")
-async def launch_instant_audit(body: InstantAuditRequest, request: Request) -> dict[str, Any]:
-    """Safe, inexpensive Instant Audit (Observe mode, 2 dynamic app-specific personas, cached 24h)."""
-    client_ip = request.client.host if request.client else "unknown"
-    now = time.time()
-    recent = [t for t in _instant_audit_ip_bucket.get(client_ip, []) if now - t < 3600]
-    if len(recent) >= 10:
-        raise HTTPException(status_code=429, detail="Instant Audit hourly rate limit reached. Sign in for full runs.")
-    recent.append(now)
-    _instant_audit_ip_bucket[client_ip] = recent
-
-    try:
-        validate_and_pin_url(body.url)
-        host = normalize_target_host(body.url)
-    except (SSRFBlockedError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    cached = _instant_audit_cache.get(body.url.strip())
-    if cached and (now - cached[0]) < 86400:
-        return {"run_id": str(cached[1]), "cached": True, "url": body.url}
-
-    async with get_admin_session() as db:
-        sys_email = "instant-audit@crowdlens.local"
-        sys_user = (await db.execute(select(User).where(User.email == sys_email))).scalar_one_or_none()
-        if sys_user is None:
-            sys_user = User(email=sys_email, name="Instant Audit Public", role="system")
-            db.add(sys_user)
-            await db.flush()
-        sys_org = (await db.execute(select(Organization).where(Organization.slug == "instant-audit-public"))).scalar_one_or_none()
-        if sys_org is None:
-            sys_org = Organization(name="Instant Audit Public", slug="instant-audit-public", plan_slug="instant_audit", owner_user_id=sys_user.id)
-            db.add(sys_org)
-            await db.flush()
-
-        proj = Project(org_id=sys_org.id, name=f"Audit {host}", primary_url=body.url.strip())
-        db.add(proj)
-        await db.flush()
-        env = Environment(org_id=sys_org.id, project_id=proj.id, name="Public Observe", base_url=body.url.strip(), origin_host=host, mode="observe")
-        db.add(env)
-        await db.flush()
-        run = Run(
-            org_id=sys_org.id,
-            project_id=proj.id,
-            environment_id=env.id,
-            is_instant_audit=True,
-            status="queued",
-            mode="observe",
-            agent_count=2,
-            concurrency=2,
-            estimated_cost_usd=0.08,
-            credits_reserved=0,
-        )
-        db.add(run)
-        await db.flush()
-        run_id = run.id
-        org_id = sys_org.id
-
-    _instant_audit_cache[body.url.strip()] = (now, run_id)
-    await get_job_queue().enqueue(org_id=org_id, run_id=run_id, job_type="execute_run", payload={"run_id": str(run_id)})
-    return {"run_id": str(run_id), "cached": False, "status": "queued"}
-
-
-@router.get("/api/audit/{run_id}")
-async def get_public_instant_audit(run_id: uuid.UUID) -> dict[str, Any]:
-    """Read-only public view strictly limited to is_instant_audit=True runs."""
-    async with get_admin_session() as db:
-        run = (await db.execute(select(Run).where(Run.id == run_id, Run.is_instant_audit.is_(True)))).scalar_one_or_none()
-        if not run:
-            raise HTTPException(status_code=404, detail="Instant Audit not found")
-        findings = (await db.execute(select(Finding).where(Finding.run_id == run_id))).scalars().all()
-        cov = (await db.execute(select(CoverageItem).where(CoverageItem.run_id == run_id))).scalars().all()
-        app_model = (
-            (await db.execute(select(AppModel).where(AppModel.id == run.app_model_id))).scalar_one_or_none()
-            if run.app_model_id
-            else None
-        )
-        personas = (await db.execute(select(Persona).where(Persona.run_id == run_id))).scalars().all()
-
-    return {
-        "id": str(run.id),
-        "status": run.status,
-        "mode": run.mode,
-        "agent_count": run.agent_count,
-        "summary": run.summary_json,
-        "app_brief": app_model.brief_json if app_model else None,
-        "personas": [{"id": str(p.id), "name": p.name, "domain_attributes": p.domain_attributes_json} for p in personas],
-        "coverage_map": [{"engine": c.engine, "status": c.status, "reason": c.reason} for c in cov],
-        "findings": [
-            {
-                "id": str(f.id),
-                "category": f.category,
-                "engine": f.engine,
-                "title": f.title,
-                "summary": f.summary,
-                "provenance": f.provenance,
-                "severity": f.severity,
-                "confidence": f.confidence,
-                "affected": f.affected_json,
-                "recommendation": f.recommendation_json,
-            }
-            for f in findings
-        ],
-    }
+async def estimate_run_cost(body: EstimateRequest, auth: AuthContext = Depends(require_workspace_manager)) -> dict[str, Any]:
+    settings = get_settings()
+    n = body.agent_count
+    cap = _cap_micros(settings.max_run_cost_usd)
+    reason = None
+    async with get_tenant_session(auth.org.id) as tenant:
+        held = await dispute_hold(tenant, auth.org.id)
+    if settings.app_env == "production" and not settings.live_validation_admission:
+        async with get_tenant_session(auth.org.id) as tenant:
+            reason = (await resolve_access(tenant, auth.org.id)).reason(n)
+        cap = min(cap, n * settings.inference_micros_per_credit)
+        try:
+            Allocation(n, cap)
+        except ValueError:
+            reason = "This workload has no adequate inference allowance."
+    if auth.org.credit_debt or auth.org.credit_balance < n:
+        reason = "Insufficient spendable workspace credits."
+    if held:
+        reason = "Credits are on hold during payment dispute review."
+    return {"agent_count": n, "credits_required": n, "estimated_variable_cost_usd": None,
+            "max_budget_cap_usd": max(0, cap) / 1_000_000, "available_credits": 0 if held else auth.org.credit_balance,
+            "max_concurrency": 1 if settings.unified_intelligence else min(n, settings.max_concurrent_browsers),
+            "blocking_reason": reason}
 
 
 @router.post("/api/runs")
 async def create_run(
     body: CreateRunRequest,
-    auth: AuthContext = Depends(get_current_auth),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    auth: AuthContext = Depends(require_workspace_manager),
+    idempotency_key: str | None = Header(default=None, min_length=1, max_length=128, alias="Idempotency-Key"),
 ) -> dict[str, Any]:
-    env = (await db.execute(select(Environment).where(Environment.id == body.environment_id))).scalar_one_or_none()
-    if not env:
-        raise HTTPException(status_code=404, detail="Environment not found")
-
-    # Enforce verification rules for non-observe modes
-    if env.mode != "observe" and not env.is_verified:
-        raise HTTPException(status_code=403, detail="Domain ownership verification required for non-observe runs.")
-
-    run_id = uuid.uuid4()
-    est_usd = round(0.18 + body.agent_count * 0.095, 2)
-
-    async with get_admin_session() as adb:
-        await reserve_credits_for_run(adb, org_id=auth.org.id, run_id=run_id, credits_needed=body.agent_count)
-
-    run = Run(
-        id=run_id,
-        org_id=auth.org.id,
-        project_id=env.project_id,
-        environment_id=env.id,
-        baseline_run_id=body.baseline_run_id,
-        status="queued",
-        mode=env.mode,
-        agent_count=body.agent_count,
-        concurrency=min(body.concurrency, get_settings().max_concurrent_browsers),
-        focus_areas=body.focus_areas,
-        estimated_cost_usd=est_usd,
-        credits_reserved=body.agent_count,
-    )
-    db.add(run)
-    await db.flush()
-    await db.commit()
-
-    await get_job_queue().enqueue(org_id=auth.org.id, run_id=run_id, job_type="execute_run", payload={"run_id": str(run_id)})
-    return {"id": str(run_id), "status": "queued", "mode": env.mode, "credits_reserved": body.agent_count}
+    async with get_tenant_session(auth.org.id) as db:
+        if auth.grant:
+            if (body.environment_id != auth.grant.environment or body.agent_count != auth.grant.seats
+                    or body.focus_areas or body.baseline_run_id or body.coordination != "legacy"
+                    or body.concurrency != 2 or get_settings().live_validation_admission):
+                raise HTTPException(403, "Run outside token scope.")
+            idempotency_key = auth.grant.request_key
+        run = await admit_funded_run(
+            db, org_id=auth.org.id, environment_id=body.environment_id, agent_count=body.agent_count,
+            concurrency=body.concurrency, request_key=idempotency_key, focus_areas=body.focus_areas,
+            baseline_run_id=body.baseline_run_id, coordination=body.coordination, observe_only=bool(auth.grant),
+        )
+    return {"id": str(run.id), "status": run.status, "mode": run.mode, "credits_reserved": run.credits_reserved}
 
 
 @router.get("/api/runs")
 async def list_runs(
     project_id: uuid.UUID | None = None,
+    before: uuid.UUID | None = None,
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> list[dict[str, Any]]:
-    stmt = select(Run).order_by(Run.created_at.desc()).limit(50)
+    stmt = select(Run).order_by(Run.created_at.desc(), Run.id.desc()).limit(50)
     if project_id:
         stmt = stmt.where(Run.project_id == project_id)
+    if before:
+        anchor = await db.get(Run, before)
+        if anchor is None or anchor.org_id != auth.org.id or (project_id and anchor.project_id != project_id):
+            raise HTTPException(404, "Run cursor unavailable.")
+        stmt = stmt.where(tuple_(Run.created_at, Run.id) < tuple_(anchor.created_at, anchor.id))
     rows = (await db.execute(stmt)).scalars().all()
     return [
         {
@@ -286,7 +190,7 @@ async def list_runs(
             "mode": r.mode,
             "agent_count": r.agent_count,
             "actual_cost_usd": float(r.actual_cost_usd),
-            "summary": r.summary_json,
+            "summary": summary_v2(r.summary_json),
             "created_at": r.created_at.isoformat(),
             "completed_at": r.completed_at.isoformat() if r.completed_at else None,
         }
@@ -316,10 +220,23 @@ async def get_run_detail(
     load_tests = (await db.execute(select(LoadTest).where(LoadTest.run_id == run_id))).scalars().all()
 
     manifest_ok, manifest_msg = (
-        verify_run_manifest(run.manifest_json, run.manifest_signature, EvidenceStore())
-        if run.manifest_json and run.manifest_signature
+        await asyncio.to_thread(verify_run_manifest, run.manifest_json, run.manifest_signature, EvidenceStore())
+        if run.manifest_json and run.manifest_signature and run.manifest_json.get("org_id") == str(auth.org.id)
+        and run.manifest_json.get("run_id") == str(run_id)
         else (False, "Pending")
     )
+    signed_digests = _signed_evidence_digests(run, manifest_ok)
+    labels = {f.id: _finding_labels(f, signed_digests) for f in findings}
+    summary = summary_v2(run.summary_json)
+    summary["finding_counts"] = {"total": len(labels), **{
+        severity: sum(row["severity"] == severity for row in labels.values())
+        for severity in ("critical", "high", "medium", "low", "unrated")
+    }}
+    for disposition in ("confirmed_defect", "reproduced_candidate", "unconfirmed_candidate", "testing_limitation",
+                        "qualitative_observation", "advisory", "measurement"):
+        summary["finding_verification"]["advisories" if disposition == "advisory" else disposition + "s"] = sum(
+            row["disposition"] == disposition for row in labels.values()
+        )
 
     return {
         "id": str(run.id),
@@ -332,13 +249,16 @@ async def get_run_detail(
         "actual_cost_usd": float(run.actual_cost_usd),
         "credits_reserved": run.credits_reserved,
         "credits_settled": run.credits_settled,
-        "summary": run.summary_json,
+        "contract_version": 2,
+        "manual_load_available": get_settings().service_role != "api",
+        "summary": summary,
         "manifest_verified": manifest_ok,
         "manifest_status": manifest_msg,
+        "manifest_scope": ("partial" if run.manifest_json.get("partial") else "complete") if run.manifest_signature else None,
         "app_brief": app_model.brief_json if app_model else None,
         "app_graph": app_model.graph_json if app_model else None,
         "fingerprint": app_model.fingerprint_json if app_model else None,
-        "coverage_map": [{"engine": c.engine, "status": c.status, "reason": c.reason} for c in cov],
+        "coverage_map": [{"engine": c.engine, "status": c.status, "reason": c.reason, **((run.summary_json or {}).get("engine_execution") or {}).get(c.engine, {})} for c in cov],
         "personas": [
             {
                 "id": str(p.id),
@@ -377,18 +297,15 @@ async def get_run_detail(
                 "engine": f.engine,
                 "title": f.title,
                 "summary": f.summary,
-                "provenance": f.provenance,
-                "severity": f.severity,
-                "severity_breakdown": f.severity_breakdown_json,
                 "confidence": f.confidence,
                 "reproduction": f.reproduction_json,
-                "evidence_refs": f.evidence_refs_json,
                 "metrics": f.metrics_json,
                 "affected": f.affected_json,
                 "standards": f.standards_json,
                 "recommendation": f.recommendation_json,
                 "status": f.status,
                 "regression_state": f.regression_state,
+                **labels[f.id],
             }
             for f in findings
         ],
@@ -409,7 +326,7 @@ async def get_run_detail(
 @router.post("/api/runs/{run_id}/cancel")
 async def cancel_run(
     run_id: uuid.UUID,
-    auth: AuthContext = Depends(get_current_auth),
+    auth: AuthContext = Depends(require_workspace_manager),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, bool]:
     run = (await db.execute(select(Run).where(Run.id == run_id))).scalar_one_or_none()
@@ -417,7 +334,7 @@ async def cancel_run(
         raise HTTPException(status_code=404, detail="Run not found")
     proxy = await get_global_egress_proxy()
     proxy.abort_run(str(run_id))
-    await get_job_queue().request_run_cancellation(run_id)
+    await get_job_queue().request_run_cancellation(run_id, org_id=auth.org.id)
     return {"cancel_requested": True}
 
 
@@ -426,29 +343,18 @@ async def stream_run_events(
     run_id: uuid.UUID,
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
+    last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
 ) -> StreamingResponse:
     run = (await db.execute(select(Run).where(Run.id == run_id))).scalar_one_or_none()
     if not run:
         raise HTTPException(status_code=404, detail="Run not found")
 
-    bus = get_run_event_bus()
-    queue = bus.subscribe(str(run_id))
-
-    async def _gen():
-        try:
-            yield f"data: {json.dumps({'type': 'connected', 'run_id': str(run_id), 'status': run.status})}\n\n"
-            while True:
-                try:
-                    evt = await asyncio.wait_for(queue.get(), timeout=15.0)
-                    yield f"data: {json.dumps(evt)}\n\n"
-                    if evt.get("type") == "completed":
-                        break
-                except TimeoutError:
-                    yield ": keepalive\n\n"
-        finally:
-            bus.unsubscribe(str(run_id), queue)
-
-    return StreamingResponse(_gen(), media_type="text/event-stream")
+    after = progress.cursor(last_event_id)
+    await db.commit()
+    return StreamingResponse(
+        progress.stream(auth.org.id, run_id, auth.session_id, auth.user.id, after),
+        media_type="text/event-stream", headers={"X-Accel-Buffering": "no"},
+    )
 
 
 @router.get("/api/runs/{run_id}/agents/{session_id}")
@@ -470,6 +376,7 @@ async def get_agent_session_detail(
         )
     ).scalars().all()
     return {
+        "interview_available": get_settings().app_env != "production",
         "session": {
             "id": str(sess.id),
             "status": sess.status,
@@ -520,6 +427,8 @@ async def interview_run_persona(
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, Any]:
+    if get_settings().app_env == "production":
+        raise HTTPException(409, "Interviews require a dedicated funded allowance.")
     sess = (
         await db.execute(select(AgentSession).where(AgentSession.id == session_id, AgentSession.run_id == run_id))
     ).scalar_one_or_none()
@@ -567,10 +476,29 @@ async def get_artifact(
     art = (
         await db.execute(select(Artifact).where(Artifact.run_id == run_id, Artifact.sha256 == sha256))
     ).scalars().first()
-    if not art:
+    if not art or (get_settings().app_env == "production" and art.kind in UNVERIFIED_MEDIA_KINDS):
         raise HTTPException(status_code=404, detail="Artifact not found")
-    data = EvidenceStore().read_bytes(art.storage_key)
-    return Response(content=data, media_type=art.content_type)
+    if art.storage_key != f"{auth.org.id}/{run_id}/{art.sha256}":
+        raise HTTPException(status_code=404, detail="Artifact not found")
+    store = EvidenceStore()
+    run = await db.get(Run, run_id)
+    manifest = run.manifest_json if run else None
+    if (not manifest or not run.manifest_signature or manifest.get("org_id") != str(auth.org.id)
+            or manifest.get("run_id") != str(run_id) or not verify_run_manifest(manifest, run.manifest_signature)[0]
+            or not any(item.get("storage_key") == art.storage_key and item.get("sha256") == sha256
+                       and item.get("kind") == art.kind for item in manifest.get("artifacts", []))):
+        raise HTTPException(status_code=404, detail="Artifact has no signed membership.")
+    try:
+        data = await asyncio.to_thread(store.read_bytes, art.storage_key)
+    except OSError as exc:
+        raise HTTPException(status_code=404, detail="Artifact unavailable.") from exc
+    if hashlib.sha256(data).hexdigest() != art.sha256:
+        raise HTTPException(status_code=404, detail="Artifact is unavailable.")
+    return Response(content=data, media_type=art.content_type, headers={
+        "Content-Security-Policy": "sandbox; default-src 'none'; frame-ancestors 'none'",
+        "Cache-Control": "private, no-store",
+        "Content-Disposition": "inline" if art.content_type in {"image/png", "image/jpeg"} else "attachment",
+    })
 
 
 @router.get("/api/runs/{run_id}/export/{fmt}")
@@ -608,7 +536,12 @@ async def export_run_report(
         journey_analytics=(detail.get("summary") or {}).get("journey_analytics") or {},
     )
     if fmt == "html":
-        return Response(content=html_doc, media_type="text/html")
+        return Response(content=html_doc, media_type="text/html", headers={
+            "Content-Disposition": f'attachment; filename="report-{run_id}.html"',
+            "Content-Security-Policy": "sandbox; default-src 'none'; frame-ancestors 'none'",
+        })
+    if get_settings().service_role == "api":
+        raise HTTPException(status_code=503, detail="PDF rendering requires an isolated report worker. HTML is available.")
     pdf_bytes = await render_pdf_report(html_doc)
     return Response(content=pdf_bytes, media_type="application/pdf")
 
@@ -617,14 +550,16 @@ async def export_run_report(
 async def trigger_authorized_load(
     run_id: uuid.UUID,
     body: RunLoadRequest,
-    auth: AuthContext = Depends(get_current_auth),
+    auth: AuthContext = Depends(require_workspace_manager),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, Any]:
+    if get_settings().service_role == "api":
+        raise HTTPException(status_code=503, detail="Manual load dispatch requires the isolated worker queue.")
     run = (await db.execute(select(Run).where(Run.id == run_id))).scalar_one_or_none()
     if not run:
         raise HTTPException(status_code=404, detail="Run not found")
     env = (await db.execute(select(Environment).where(Environment.id == run.environment_id))).scalar_one()
-    if not env.is_verified or not env.is_sandbox_attested:
+    if not env.is_sandbox_attested or not await has_current_authority(db, env):
         raise HTTPException(status_code=403, detail="Authorized load testing requires Domain Verification & Sandbox Attestation.")
 
     la = (
@@ -634,34 +569,26 @@ async def trigger_authorized_load(
     ).scalar_one_or_none()
     if not la:
         raise HTTPException(status_code=403, detail="Missing LoadAuthorization record.")
-    ok, msg = verify_load_authorization_window(
-        org_id=auth.org.id,
-        environment_id=env.id,
-        owner_name=la.owner_name,
-        max_vus=la.max_vus,
-        max_duration_seconds=la.max_duration_seconds,
-        window_start=la.window_start,
-        window_end=la.window_end,
-        signature=la.signature,
-        revoked_at=la.revoked_at,
-    )
-    if not ok:
-        raise HTTPException(status_code=403, detail=msg)
-    if body.target_vus > la.max_vus or body.duration_seconds > la.max_duration_seconds:
-        raise HTTPException(status_code=403, detail="Requested load exceeds authorized VU/duration ceiling.")
-
-    script = body.custom_k6_script
-    if not script:
-        # Compile from run's HAR artifacts
-        arts = (await db.execute(select(Artifact).where(Artifact.run_id == run_id, Artifact.kind == "har"))).scalars().all()
-        store = EvidenceStore()
-        hars = [json.loads(store.read_bytes(a.storage_key).decode("utf-8")) for a in arts]
+    try:
+        validate_load_dispatch(env, la, org_id=auth.org.id, vus=body.target_vus, duration_seconds=body.duration_seconds)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    if body.custom_k6_script is not None:
+        raise HTTPException(status_code=422, detail="Load tests use server-generated workloads from recorded evidence.")
+    arts = (await db.execute(select(Artifact).where(Artifact.run_id == run_id, Artifact.kind == "har"))).scalars().all()
+    store = EvidenceStore()
+    hars = [json.loads(store.read_bytes(a.storage_key).decode("utf-8")) for a in arts]
+    try:
         script = compile_har_to_k6(
             har_dicts=hars,
             allowed_primary_hosts={env.origin_host},
             target_vus=body.target_vus,
             duration_seconds=body.duration_seconds,
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if str(run_id) in _active_load_aborts:
+        raise HTTPException(status_code=409, detail="A load test is already active for this run.")
 
     abort_ev = asyncio.Event()
     _active_load_aborts[str(run_id)] = abort_ev
@@ -675,6 +602,7 @@ async def trigger_authorized_load(
             allowed_primary_hosts={env.origin_host},
             work_dir=get_settings().artifacts_path / str(auth.org.id) / str(run_id) / "load_manual",
             abort_event=abort_ev,
+            window_end=la.window_end,
         )
     finally:
         _active_load_aborts.pop(str(run_id), None)
@@ -683,7 +611,7 @@ async def trigger_authorized_load(
         org_id=auth.org.id,
         run_id=run_id,
         authorization_id=la.id,
-        profile="custom",
+        profile="recorded",
         target_vus=body.target_vus,
         duration_seconds=body.duration_seconds,
         status=metrics.get("status", "completed"),
@@ -697,8 +625,13 @@ async def trigger_authorized_load(
 
 @router.post("/api/runs/{run_id}/load/abort")
 async def emergency_abort_load(
-    run_id: uuid.UUID, auth: AuthContext = Depends(get_current_auth)
+    run_id: uuid.UUID,
+    auth: AuthContext = Depends(require_workspace_manager),
+    db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, bool]:
+    owned = await db.scalar(select(Run.id).where(Run.id == run_id, Run.org_id == auth.org.id))
+    if owned is None:
+        raise HTTPException(status_code=404, detail="Run not found")
     ev = _active_load_aborts.get(str(run_id))
     if ev:
         ev.set()
@@ -711,9 +644,12 @@ async def emergency_abort_load(
 async def create_human_companion_task(
     run_id: uuid.UUID,
     body: CompanionCreateRequest,
-    auth: AuthContext = Depends(get_current_auth),
+    auth: AuthContext = Depends(require_workspace_manager),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, str]:
+    owned = await db.scalar(select(Run.id).where(Run.id == run_id, Run.org_id == auth.org.id))
+    if owned is None:
+        raise HTTPException(status_code=404, detail="Run not found")
     token = secrets.token_urlsafe(24)
     task = HumanCompanionTask(
         org_id=auth.org.id,
@@ -728,34 +664,41 @@ async def create_human_companion_task(
 
 
 @router.get("/api/public/companion/{share_token}")
-async def get_human_companion_task(share_token: str) -> dict[str, Any]:
-    async with get_admin_session() as db:
-        t = (await db.execute(select(HumanCompanionTask).where(HumanCompanionTask.share_token == share_token))).scalar_one_or_none()
-        if not t:
-            raise HTTPException(status_code=404, detail="Companion task not found")
-        return {
-            "task_title": t.task_title,
-            "task_instructions": t.task_instructions,
-            "submissions_count": len(t.submissions_json),
-        }
+async def get_human_companion_task(
+    share_token: str,
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_tenant_db_for_auth),
+) -> dict[str, Any]:
+    task = await _companion_task(db, auth.org.id, share_token, lock=False)
+    return {
+        "task_title": task.task_title,
+        "task_instructions": task.task_instructions,
+        "submissions_count": len(task.submissions_json),
+    }
+
+
+async def _companion_task(db: AsyncSession, org_id: uuid.UUID, token: str, *, lock: bool) -> HumanCompanionTask:
+    query = select(HumanCompanionTask).where(
+        HumanCompanionTask.share_token == token,
+        HumanCompanionTask.org_id == org_id,
+        HumanCompanionTask.created_at > func.clock_timestamp() - timedelta(days=7),
+    )
+    task = await db.scalar(query.with_for_update() if lock else query)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Companion task not found")
+    return task
 
 
 @router.post("/api/public/companion/{share_token}/submit")
-async def submit_human_companion_task(share_token: str, body: CompanionSubmitRequest) -> dict[str, Any]:
-    async with get_admin_session() as db:
-        t = (await db.execute(select(HumanCompanionTask).where(HumanCompanionTask.share_token == share_token))).scalar_one_or_none()
-        if not t:
-            raise HTTPException(status_code=404, detail="Companion task not found")
-        subs = list(t.submissions_json)
-        subs.append(
-            {
-                "participant_label": body.participant_label,
-                "completed": body.completed,
-                "duration_seconds": body.duration_seconds,
-                "stuck_step_url": body.stuck_step_url,
-                "notes": body.notes,
-                "submitted_at": datetime.now(UTC).isoformat(),
-            }
-        )
-        t.submissions_json = subs
-        return {"recorded": True, "submissions_count": len(subs)}
+async def submit_human_companion_task(
+    share_token: str,
+    body: CompanionSubmitRequest,
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_tenant_db_for_auth),
+) -> dict[str, Any]:
+    task = await _companion_task(db, auth.org.id, share_token, lock=True)
+    if len(task.submissions_json) >= 100:
+        raise HTTPException(status_code=429, detail="Companion task is full.")
+    submission = {**body.model_dump(), "submitted_at": datetime.now(UTC).isoformat()}
+    task.submissions_json = [*task.submissions_json, submission]
+    return {"recorded": True, "submissions_count": len(task.submissions_json)}

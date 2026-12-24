@@ -19,39 +19,50 @@ interface PerfFinding {
   affected: { url?: string };
 }
 
+interface LighthouseScores {
+  performance?: number;
+  accessibility?: number;
+  best_practices?: number;
+  seo?: number;
+}
+
+interface FieldData {
+  available?: boolean;
+  reason?: string;
+  lcp_p75_ms?: number;
+  cls_p75?: number;
+  inp_p75_ms?: number;
+  data?: { record?: { metrics?: Record<string, { percentiles?: { p75?: number | string } }> } } | null;
+}
+
+interface PerformanceMeta {
+  lab_vitals?: Array<{
+    url: string;
+    ttfb?: number;
+    fcp?: number;
+    lcp?: number;
+    ttfb_ms?: number;
+    fcp_ms?: number;
+    lcp_ms?: number;
+    cls?: number;
+    transfer_kb?: number;
+  }>;
+  lighthouse?: Array<{ url?: string; scores?: LighthouseScores }> | LighthouseScores | null;
+  field_crux?: FieldData;
+  crux?: FieldData;
+}
+
 interface RunDetail {
   id: string;
   summary?: {
-    performance?: {
-      lab_vitals?: Array<{
-        url: string;
-        ttfb_ms?: number;
-        fcp_ms?: number;
-        lcp_ms?: number;
-        cls?: number;
-        tbt_ms?: number;
-        transfer_kb?: number;
-      }>;
-      lighthouse?: {
-        performance?: number;
-        accessibility?: number;
-        best_practices?: number;
-        seo?: number;
-        lcp_ms?: number;
-        cls?: number;
-        tbt_ms?: number;
-      } | null;
-      crux?: {
-        available?: boolean;
-        reason?: string;
-        origin?: string;
-        lcp_p75_ms?: number;
-        cls_p75?: number;
-        inp_p75_ms?: number;
-      } | null;
-    };
+    performance_meta?: PerformanceMeta;
+    performance?: PerformanceMeta;
   } | null;
   findings: PerfFinding[];
+}
+
+function formatMilliseconds(value?: number) {
+  return value === undefined ? "—" : `${Math.round(value)} ms`;
 }
 
 export default function RunPerformancePage() {
@@ -67,10 +78,12 @@ export default function RunPerformancePage() {
       .catch((e: Error) => setError(e.message));
   }, [runId]);
 
-  const perf = run?.summary?.performance;
+  const perf = run?.summary?.performance_meta ?? run?.summary?.performance;
   const perfFindings = (run?.findings || []).filter((f) => f.engine === "performance");
-  const lh = perf?.lighthouse;
-  const crux = perf?.crux;
+  const lighthouse = perf?.lighthouse;
+  const lh = Array.isArray(lighthouse) ? lighthouse[0]?.scores : lighthouse;
+  const crux = perf?.field_crux ?? perf?.crux;
+  const field = crux?.data?.record?.metrics;
   const vitals = perf?.lab_vitals || [];
 
   return (
@@ -130,19 +143,19 @@ export default function RunPerformancePage() {
               <div className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3">
                 <div className="text-[11px] text-[var(--text-secondary)]">Field LCP (p75)</div>
                 <div className="mt-1 font-mono text-lg font-semibold text-[var(--text-primary)]">
-                  {crux.lcp_p75_ms ?? "—"} ms
+                  {field?.largest_contentful_paint?.percentiles?.p75 ?? crux.lcp_p75_ms ?? "—"} ms
                 </div>
               </div>
               <div className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3">
                 <div className="text-[11px] text-[var(--text-secondary)]">Field CLS (p75)</div>
                 <div className="mt-1 font-mono text-lg font-semibold text-[var(--text-primary)]">
-                  {crux.cls_p75 ?? "—"}
+                  {field?.cumulative_layout_shift?.percentiles?.p75 ?? crux.cls_p75 ?? "—"}
                 </div>
               </div>
               <div className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3">
                 <div className="text-[11px] text-[var(--text-secondary)]">Field INP (p75)</div>
                 <div className="mt-1 font-mono text-lg font-semibold text-[var(--text-primary)]">
-                  {crux.inp_p75_ms ?? "—"} ms
+                  {field?.interaction_to_next_paint?.percentiles?.p75 ?? crux.inp_p75_ms ?? "—"} ms
                 </div>
               </div>
             </div>
@@ -178,13 +191,13 @@ export default function RunPerformancePage() {
                 <tr key={`${v.url}-${i}`}>
                   <td className="max-w-xs truncate px-4 py-2.5 text-[var(--text-primary)]">{v.url}</td>
                   <td className="px-4 py-2.5 text-[var(--text-secondary)]">
-                    {v.ttfb_ms !== undefined ? `${Math.round(v.ttfb_ms)} ms` : "—"}
+                    {formatMilliseconds(v.ttfb ?? v.ttfb_ms)}
                   </td>
                   <td className="px-4 py-2.5 text-[var(--text-secondary)]">
-                    {v.fcp_ms !== undefined ? `${Math.round(v.fcp_ms)} ms` : "—"}
+                    {formatMilliseconds(v.fcp ?? v.fcp_ms)}
                   </td>
                   <td className="px-4 py-2.5 text-[var(--text-primary)]">
-                    {v.lcp_ms !== undefined ? `${Math.round(v.lcp_ms)} ms` : "—"}
+                    {formatMilliseconds(v.lcp ?? v.lcp_ms)}
                   </td>
                   <td className="px-4 py-2.5 text-[var(--text-primary)]">
                     {v.cls !== undefined ? v.cls.toFixed(3) : "—"}

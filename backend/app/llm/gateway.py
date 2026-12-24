@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 import time
-import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Protocol, TypeVar
@@ -15,6 +16,9 @@ import anthropic
 from pydantic import BaseModel
 
 from backend.app.config import get_settings
+from backend.app.llm.pricing import MICROS_PER_DOLLAR, estimate_request, usage_micros
+from backend.app.llm.spending import BudgetExceededError, mark_ambiguous, reserve_attempt, settle_attempt
+from backend.app.llm.structured import StructuredOutputError, validate_output
 from backend.app.security.redactor import redact_text
 
 T = TypeVar("T", bound=BaseModel)
@@ -30,40 +34,8 @@ CostBucket = Literal[
     "judge",
     "interview",
     "report",
+    "orchestration",
 ]
-
-# Verified Nov 2026 Anthropic API pricing per 1M tokens (USD)
-MODEL_PRICING_PER_MTOK: dict[str, dict[str, float]] = {
-    "claude-haiku-5-5": {
-        "input": 0.10,
-        "input_over_100k": 0.50,
-        "output": 0.50,
-        "output_over_100k": 2.50,
-        "cache_write_5m": 0.125,
-        "cache_read": 0.01,
-    },
-    "claude-sonnet-5-5": {
-        "input": 2.00,
-        "input_over_100k": 2.00,
-        "output": 10.00,
-        "output_over_100k": 10.00,
-        "cache_write_5m": 2.50,
-        "cache_read": 0.10,
-    },
-    "claude-opus-5-5": {
-        "input": 4.00,
-        "input_over_100k": 4.00,
-        "output": 20.00,
-        "output_over_100k": 20.00,
-        "cache_write_5m": 5.00,
-        "cache_read": 0.20,
-    },
-}
-
-
-class BudgetExceededError(RuntimeError):
-    """Raised when a run or global experimentation spend ceiling would be exceeded."""
-
 
 @dataclass
 class LLMCallResult:
@@ -78,6 +50,10 @@ class LLMCallResult:
     cost_usd: float
     latency_ms: int
     is_cached_replay: bool = False
+    cache_write_1h_tokens: int = 0
+    provider_request_id: str | None = None
+    stop_reason: str | None = None
+    attempt_id: str | None = None
 
 
 def calculate_cost_usd(
@@ -86,122 +62,23 @@ def calculate_cost_usd(
     output_tokens: int,
     cache_write_tokens: int = 0,
     cache_read_tokens: int = 0,
+    cache_write_1h_tokens: int = 0,
 ) -> float:
-    rates = MODEL_PRICING_PER_MTOK.get(model, MODEL_PRICING_PER_MTOK["claude-sonnet-5-5"])
-    in_rate = rates["input_over_100k"] if input_tokens > 100_000 else rates["input"]
-    out_rate = rates["output_over_100k"] if input_tokens > 100_000 else rates["output"]
-    total = (
-        (input_tokens / 1_000_000) * in_rate
-        + (cache_write_tokens / 1_000_000) * rates["cache_write_5m"]
-        + (cache_read_tokens / 1_000_000) * rates["cache_read"]
-        + (output_tokens / 1_000_000) * out_rate
-    )
-    return round(total, 6)
+    """Display the provider list-rate estimate. Admission uses integer microdollars."""
+    return usage_micros(
+        model, input_tokens, output_tokens, cache_write_tokens, cache_read_tokens, cache_write_1h_tokens,
+    ) / MICROS_PER_DOLLAR
 
 
 class SpendTracker:
-    """In-memory + DB-backed cumulative spend guardrail covering every bucket."""
+    """Per-gateway telemetry mirror. Admission and settlement live in PostgreSQL."""
 
-    def __init__(self, experiment_cap_usd: float | None = None, run_cap_usd: float | None = None) -> None:
-        settings = get_settings()
-        self.experiment_cap_usd = experiment_cap_usd if experiment_cap_usd is not None else settings.max_experiment_budget_usd
-        self.run_cap_usd = run_cap_usd if run_cap_usd is not None else settings.max_run_cost_usd
-        self.total_experiment_usd: float = 0.0
+    def __init__(self) -> None:
         self.per_run_usd: dict[str, float] = {}
-        self.entries: list[dict[str, Any]] = []
 
-    def check_before_call(self, run_id: str | None, max_run_override: float | None = None) -> None:
-        if self.total_experiment_usd >= self.experiment_cap_usd:
-            raise BudgetExceededError(
-                f"Global experimentation spend cap ${self.experiment_cap_usd:.2f} reached "
-                f"(${self.total_experiment_usd:.4f} spent)."
-            )
-        if run_id:
-            cap = max_run_override if max_run_override is not None else self.run_cap_usd
-            spent = self.per_run_usd.get(run_id, 0.0)
-            if spent >= cap:
-                raise BudgetExceededError(
-                    f"Run {run_id} spend cap ${cap:.2f} reached (${spent:.4f} spent)."
-                )
-
-    def record(
-        self,
-        *,
-        org_id: str | None,
-        run_id: str | None,
-        bucket: CostBucket,
-        result: LLMCallResult,
-    ) -> None:
-        self.total_experiment_usd += result.cost_usd
-        if run_id:
+    def record(self, run_id: str | None, result: LLMCallResult) -> None:
+        if run_id is not None:
             self.per_run_usd[run_id] = self.per_run_usd.get(run_id, 0.0) + result.cost_usd
-        self.entries.append(
-            {
-                "org_id": org_id,
-                "run_id": run_id,
-                "provider": result.provider,
-                "model": result.model,
-                "bucket": bucket,
-                "input_tokens": result.input_tokens,
-                "cache_write_tokens": result.cache_write_tokens,
-                "cache_read_tokens": result.cache_read_tokens,
-                "output_tokens": result.output_tokens,
-                "cost_usd": result.cost_usd,
-                "latency_ms": result.latency_ms,
-                "is_cached_replay": result.is_cached_replay,
-            }
-        )
-
-    async def sync_from_db(self, run_id: str | None = None) -> None:
-        """Load persisted LLM spend totals from PostgreSQL so caps survive process restarts."""
-        from sqlalchemy import func, select
-
-        from backend.app.db.models import LLMSpendLedger
-        from backend.app.db.session import get_admin_session
-
-        async with get_admin_session() as db:
-            total = (
-                await db.execute(select(func.coalesce(func.sum(LLMSpendLedger.cost_usd), 0)))
-            ).scalar()
-            self.total_experiment_usd = float(total or 0.0)
-            if run_id:
-                run_tot = (
-                    await db.execute(
-                        select(func.coalesce(func.sum(LLMSpendLedger.cost_usd), 0)).where(
-                            LLMSpendLedger.run_id == uuid.UUID(run_id)
-                        )
-                    )
-                ).scalar()
-                self.per_run_usd[run_id] = float(run_tot or 0.0)
-
-    async def persist_spend_entry(
-        self,
-        *,
-        org_id: str | None,
-        run_id: str | None,
-        bucket: CostBucket,
-        result: LLMCallResult,
-    ) -> None:
-        from backend.app.db.models import LLMSpendLedger
-        from backend.app.db.session import get_admin_session
-
-        async with get_admin_session() as db:
-            db.add(
-                LLMSpendLedger(
-                    org_id=uuid.UUID(org_id) if org_id else None,
-                    run_id=uuid.UUID(run_id) if run_id else None,
-                    provider=result.provider,
-                    model=result.model,
-                    bucket=bucket,
-                    input_tokens=result.input_tokens,
-                    cache_write_tokens=result.cache_write_tokens,
-                    cache_read_tokens=result.cache_read_tokens,
-                    output_tokens=result.output_tokens,
-                    cost_usd=result.cost_usd,
-                    latency_ms=result.latency_ms,
-                    is_cached_replay=result.is_cached_replay,
-                )
-            )
 
 
 class LLMProviderAdapter(Protocol):
@@ -220,8 +97,21 @@ class LLMProviderAdapter(Protocol):
 class AnthropicAdapter:
     """Official Anthropic SDK adapter with ephemeral prompt caching and structured JSON enforcement."""
 
-    def __init__(self, api_key: str) -> None:
-        self._client = anthropic.AsyncAnthropic(api_key=api_key)
+    def __init__(self, api_key: str, *, cache_system_prompt: bool = True, timeout: float = 60.0,
+                 strict_tool: bool = False) -> None:
+        self._cache_system_prompt = cache_system_prompt
+        self._strict_tool = strict_tool
+        self._client = anthropic.AsyncAnthropic(
+            api_key=api_key, base_url="https://api.anthropic.com", max_retries=0, timeout=timeout,
+            http_client=anthropic.DefaultAsyncHttpxClient(trust_env=False, follow_redirects=False, timeout=timeout),
+        )
+
+    async def close(self) -> None:
+        await self._client.close()
+
+    @staticmethod
+    def strict_schema(schema: dict[str, Any]) -> dict[str, Any]:
+        return anthropic.transform_schema(schema)
 
     async def complete(
         self,
@@ -248,20 +138,20 @@ class AnthropicAdapter:
             )
         content.append({"type": "text", "text": user_text})
 
-        system_blocks = [
-            {
-                "type": "text",
-                "text": system_prompt,
-                "cache_control": {"type": "ephemeral"},
-            }
-        ]
+        system_block: dict[str, Any] = {"type": "text", "text": system_prompt}
+        if self._cache_system_prompt:
+            system_block["cache_control"] = {"type": "ephemeral"}
         kwargs: dict[str, Any] = {
             "model": model,
             "max_tokens": max_tokens,
-            "system": system_blocks,
+            "system": [system_block],
             "messages": [{"role": "user", "content": content}],
         }
-        if response_schema:
+        native_json = response_schema is not None and model in {"claude-sonnet-5-5", "claude-opus-5-5"}
+        strict_tools = self._strict_tool or bool(response_schema and response_schema.get("title") == "LegalActionChoice")
+        if native_json:
+            kwargs["output_config"] = {"format": {"type": "json_schema", "schema": self.strict_schema(response_schema)}}
+        elif response_schema:
             kwargs["tools"] = [
                 {
                     "name": "emit_structured_output",
@@ -270,36 +160,61 @@ class AnthropicAdapter:
                 }
             ]
             kwargs["tool_choice"] = {"type": "tool", "name": "emit_structured_output"}
+            if strict_tools:
+                kwargs["tools"][0]["input_schema"] = self.strict_schema(response_schema)
+                kwargs["tools"][0]["strict"] = True
+                kwargs["tool_choice"]["disable_parallel_tool_use"] = True
 
         resp = await self._client.messages.create(**kwargs)
         latency_ms = int((time.perf_counter() - t0) * 1000)
 
         parsed: dict[str, Any] | None = None
         text_parts: list[str] = []
+        matching_tools = 0
         for block in resp.content:
             if getattr(block, "type", "") == "tool_use":
-                parsed = dict(getattr(block, "input", {}) or {})
+                if not strict_tools or getattr(block, "name", None) == "emit_structured_output":
+                    matching_tools += 1
+                    tool_input = getattr(block, "input", None)
+                    parsed = dict(tool_input) if isinstance(tool_input, dict) else None
             elif getattr(block, "type", "") == "text":
                 text_parts.append(str(getattr(block, "text", "")))
+        stop_reason = getattr(resp, "stop_reason", None)
+        text_out = "\n".join(text_parts)
+        if native_json:
+            parsed = None
+            if stop_reason == "end_turn" and not matching_tools:
+                with contextlib.suppress(json.JSONDecodeError):
+                    response_json = json.loads(text_out)
+                    if isinstance(response_json, dict):
+                        parsed = response_json
+            # Keep rejected or truncated output out of the generic text parser.
+            text_out = ""
+        elif strict_tools and (matching_tools != 1 or stop_reason != "tool_use"):
+            parsed = None
+            text_out = ""
 
         usage = resp.usage
         in_tok = int(getattr(usage, "input_tokens", 0) or 0)
         cw_tok = int(getattr(usage, "cache_creation_input_tokens", 0) or 0)
         cr_tok = int(getattr(usage, "cache_read_input_tokens", 0) or 0)
+        cw_1h = int(getattr(getattr(usage, "cache_creation", None), "ephemeral_1h_input_tokens", 0) or 0)
         out_tok = int(getattr(usage, "output_tokens", 0) or 0)
 
-        text_out = json.dumps(parsed) if parsed is not None else "\n".join(text_parts)
         return LLMCallResult(
-            text=text_out,
+            text=json.dumps(parsed) if parsed is not None else text_out,
             parsed=parsed,
-            model=model,
+            model=resp.model,
             provider="anthropic",
             input_tokens=in_tok,
             cache_write_tokens=cw_tok,
             cache_read_tokens=cr_tok,
             output_tokens=out_tok,
-            cost_usd=calculate_cost_usd(model, in_tok, out_tok, cw_tok, cr_tok),
+            cost_usd=calculate_cost_usd(resp.model, in_tok, out_tok, cw_tok, cr_tok, cw_1h),
             latency_ms=latency_ms,
+            cache_write_1h_tokens=cw_1h,
+            provider_request_id=getattr(resp, "_request_id", None),
+            stop_reason=stop_reason,
         )
 
 
@@ -489,12 +404,20 @@ class LLMGateway:
         *,
         adapter: LLMProviderAdapter | None = None,
         spend_tracker: SpendTracker | None = None,
+        use_configured_provider: bool = True,
     ) -> None:
         settings = get_settings()
         self._settings = settings
         self._adapter = adapter
-        if self._adapter is None and settings.anthropic_api_key:
-            self._adapter = AnthropicAdapter(settings.anthropic_api_key)
+        if self._adapter is None and use_configured_provider and settings.anthropic_api_key:
+            if settings.app_env == "test":
+                raise RuntimeError("Live inference is disabled in the test environment.")
+            self._adapter = AnthropicAdapter(settings.anthropic_api_key, strict_tool=settings.unified_intelligence,
+                                               cache_system_prompt=not settings.unified_intelligence)
+        if isinstance(self._adapter, (OpenAICompatibleAdapter, GeminiAdapter)):
+            raise RuntimeError("This provider has no verified spending tariff.")
+        if settings.app_env == "test" and isinstance(self._adapter, AnthropicAdapter):
+            raise RuntimeError("Live inference is disabled in the test environment.")
         self.spend_tracker = spend_tracker or SpendTracker()
 
     @property
@@ -518,6 +441,8 @@ class LLMGateway:
         max_run_budget_override: float | None = None,
         extra_secrets: tuple[str, ...] = (),
         max_tokens: int = 1600,
+        schema_override: dict[str, Any] | None = None,
+        model_override: str | None = None,
     ) -> tuple[T, LLMCallResult]:
         """Redact inputs, verify budget headroom, invoke adapter, and validate Pydantic output."""
         if self._adapter is None:
@@ -525,21 +450,53 @@ class LLMGateway:
                 "No LLM API key configured (set ANTHROPIC_API_KEY in .env to execute live AI calls)."
             )
 
-        self.spend_tracker.check_before_call(run_id, max_run_budget_override)
-
         safe_user = redact_text(user_text, extra_secrets)
         safe_sys = redact_text(system_prompt, extra_secrets)
-        model = self.model_for_tier(tier)
-
-        res = await self._adapter.complete(
-            model=model,
-            system_prompt=safe_sys,
-            user_text=safe_user,
-            image_png=image_png,
-            response_schema=schema_model.model_json_schema(),
-            max_tokens=max_tokens,
-        )
-        self.spend_tracker.record(org_id=org_id, run_id=run_id, bucket=bucket, result=res)
-        payload = res.parsed if res.parsed is not None else json.loads(res.text)
-        validated = schema_model.model_validate(payload)
+        if extra_secrets:
+            image_png = None
+        model = model_override or self.model_for_tier(tier)
+        schema = schema_override if schema_override is not None else schema_model.model_json_schema()
+        attempt_id = None
+        if not isinstance(self._adapter, CassetteAdapter):
+            cache_ttl = ("5m" if self._adapter._cache_system_prompt else "none") if type(self._adapter) is AnthropicAdapter else "1h"
+            estimate = estimate_request(model, safe_sys, safe_user, schema, image_png, max_tokens, cache_ttl=cache_ttl)
+            attempt_id = await reserve_attempt(
+                org_id=org_id, run_id=run_id, model=model, bucket=bucket, estimate=estimate,
+                run_budget_override=max_run_budget_override,
+            )
+        try:
+            res = await self._adapter.complete(
+                model=model, system_prompt=safe_sys, user_text=safe_user, image_png=image_png,
+                response_schema=schema, max_tokens=max_tokens,
+            )
+            if attempt_id is not None:
+                actual_micros, overrun = await settle_attempt(attempt_id, res)
+                res.cost_usd = actual_micros / MICROS_PER_DOLLAR
+                res.attempt_id = str(attempt_id)
+                if overrun:
+                    raise BudgetExceededError("Provider usage exceeded the admitted estimate.")
+        except (Exception, asyncio.CancelledError) as exc:
+            if attempt_id is not None:
+                with contextlib.suppress(Exception):
+                    await mark_ambiguous(attempt_id, getattr(exc, "request_id", None))
+            raise
+        self.spend_tracker.record(run_id, res)
+        payload = res.parsed
+        if payload is None:
+            with contextlib.suppress(json.JSONDecodeError):
+                payload = json.loads(res.text)
+        try:
+            if bucket in {"inference", "escalation", "orchestration"} or model_override is not None:
+                validated = validate_output(schema_model, payload, numeric_fields=("element_index",),
+                                            short_notes={"think_aloud": 500, "rationale": 250 if schema_model.__name__ == "LegalActionChoice" else 400})
+            else:
+                validated = schema_model.model_validate(payload)
+        except StructuredOutputError as exc:
+            exc.correlation = {"model": model, "attempt_id": str(attempt_id or "offline")}
+            request = res.provider_request_id
+            if isinstance(request, str) and request.startswith("req_") and request[4:].replace("-", "").replace("_", "").isalnum() and len(request) <= 128:
+                exc.correlation["provider_request_id"] = request
+            if res.stop_reason in {"tool_use", "end_turn", "max_tokens", "refusal", "stop_sequence"}:
+                exc.correlation["stop_reason"] = res.stop_reason
+            raise
         return validated, res

@@ -2,7 +2,6 @@
 
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import {
   Activity,
   CheckCircle2,
@@ -43,11 +42,7 @@ const NINE_ENGINES = [
 ];
 
 export default function LandingPage() {
-  const router = useRouter();
   const { theme, toggleTheme } = useTheme();
-  const [auditUrl, setAuditUrl] = useState("");
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [plans, setPlans] = useState<Record<string, BillingPlanInfo>>({});
 
   useEffect(() => {
@@ -55,26 +50,6 @@ export default function LandingPage() {
       .then((d) => setPlans(d.plans || {}))
       .catch(() => {});
   }, []);
-
-  const handleInstantAudit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    const cleaned = auditUrl.trim();
-    if (!cleaned) return;
-    const normalized = /^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`;
-    setSubmitting(true);
-    try {
-      const res = await apiFetch<{ run_id: string }>("/api/runs/instant-audit", {
-        method: "POST",
-        body: JSON.stringify({ url: normalized }),
-      });
-      router.push(`/audit/${res.run_id}`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not start Instant Audit.");
-    } finally {
-      setSubmitting(false);
-    }
-  };
 
   const displayPlans = Object.entries(plans).filter(([slug]) =>
     ["builder", "pro_team", "agency_scale"].includes(slug)
@@ -127,44 +102,11 @@ export default function LandingPage() {
               Find out who gets stuck in your application, and prove why it broke.
             </h1>
             <p className="mt-5 max-w-xl text-base leading-relaxed text-[var(--text-secondary)]">
-              Enter any web application URL. CrowdLens maps its workflows, generates up to 20
-              application-specific personas with mechanically enforced browser constraints, and runs
-              nine deterministic testing engines—backed by screenshots, traces, and verifiable
-              reproduction scripts.
+              Verify a target you control, configure a funded run and review the evidence collected by each applicable engine.
             </p>
-
-            {/* Working Public Instant Audit Launcher */}
-            <form onSubmit={handleInstantAudit} className="mt-8 max-w-xl">
-              <label htmlFor="instant-audit-url" className="block text-sm font-medium text-[var(--text-primary)]">
-                Run a read-only Instant Audit
-              </label>
-              <div className="mt-2 flex flex-col gap-2 sm:flex-row">
-                <input
-                  id="instant-audit-url"
-                  type="url"
-                  required
-                  value={auditUrl}
-                  onChange={(e) => setAuditUrl(e.target.value)}
-                  placeholder="https://your-app.com"
-                  className="flex-1 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2.5 font-mono text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
-                />
-                <button
-                  type="submit"
-                  disabled={submitting}
-                  className="rounded bg-[var(--accent)] px-5 py-2.5 text-sm font-medium text-[var(--accent-foreground)] hover:bg-[var(--accent-hover)] disabled:opacity-60"
-                >
-                  {submitting ? "Starting audit..." : "Run Instant Audit"}
-                </button>
-              </div>
-              <p className="mt-2 text-xs text-[var(--text-muted)]">
-                Observe mode only (zero form submissions or mutations). Runs deterministic engines plus two adaptive personas.
-              </p>
-              {error && (
-                <p role="alert" className="mt-2 text-xs font-medium text-[var(--prov-reproduced)]">
-                  {error}
-                </p>
-              )}
-            </form>
+            <Link href="/dashboard" className="mt-8 inline-block rounded bg-[var(--accent)] px-5 py-2.5 text-sm font-medium text-[var(--accent-foreground)]">
+              Open your workspace
+            </Link>
           </div>
 
           {/* Right Specimen: Evidence Provenance Architecture */}

@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import Literal
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 
 class ActionRisk(IntEnum):
@@ -68,6 +68,7 @@ class ProposedAction:
     is_payment_field: bool = False
     is_credential_handle: bool = False
     target_is_external_link: bool = False
+    observed_panel_control: bool = False
 
 
 @dataclass(frozen=True)
@@ -87,11 +88,11 @@ class PolicyDecision:
 
 
 def _origin_matches(target_url: str, allowed_origins: set[str]) -> bool:
-    if not target_url or target_url.startswith("#") or target_url.startswith("/"):
+    if not target_url or target_url.startswith("#") or (target_url.startswith("/") and not target_url.startswith("//")):
         return True
     parsed = urlparse(target_url)
     if not parsed.scheme:
-        return True
+        return not parsed.netloc and not target_url.startswith("//")
     if parsed.scheme.lower() not in {"http", "https"}:
         return False
     host = (parsed.hostname or "").lower()
@@ -109,10 +110,27 @@ def classify_action_risk(action: ProposedAction, ctx: PolicyContext) -> ActionRi
         if not _origin_matches(action.target_url, ctx.allowed_origins):
             return ActionRisk.OFF_SCOPE
 
+    if ctx.mode == "observe":
+        if action.action_type == "click" and (
+            not action.target_is_external_link or action.element_role != "link"
+        ) and not action.observed_panel_control:
+            return ActionRisk.SUBMIT
+        if action.action_type == "press_key" and action.element_label not in {"Tab", "Shift+Tab"} and not (
+            action.observed_panel_control and action.element_role == "tab" and action.element_label in {"ArrowRight", "ArrowLeft"}
+        ):
+            return ActionRisk.SUBMIT
+        if action.action_type == "hover":
+            return ActionRisk.SUBMIT
+
     if action.action_type in {"scroll", "wait_for", "inspect_text", "back", "read_inbox", "finish", "abandon", "report_issue"}:
         return ActionRisk.READ
 
     combined_text = f"{action.element_label} {action.element_role}".strip()
+
+    if ctx.mode == "observe" and (action.target_is_external_link or action.action_type == "navigate"):
+        combined_text += " " + unquote(urlparse(action.target_url).path).replace("_", " ").replace("-", " ")
+        if re.search(r"\b(logout|unsubscribe|signout|delete|remove|confirm|submit)\b", combined_text, re.I):
+            return ActionRisk.ACCOUNT_MUTATION
 
     if action.is_payment_field or FINANCIAL_KEYWORDS.search(combined_text):
         return ActionRisk.FINANCIAL
@@ -134,7 +152,7 @@ def classify_action_risk(action: ProposedAction, ctx: PolicyContext) -> ActionRi
         return ActionRisk.ACCOUNT_MUTATION
 
     if action.is_form_submit or (
-        action.action_type == "click" and action.element_role in {"button", "submit"}
+        action.action_type == "click" and action.element_role in {"button", "submit"} and not action.observed_panel_control
     ):
         return ActionRisk.SUBMIT
 

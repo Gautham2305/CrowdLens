@@ -5,11 +5,22 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
+import re
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from backend.app.config import get_settings
+from backend.app.security.keyring import envelope, select_key, unpack
+from backend.app.db.models import Artifact
+
+_SAFE_PART = re.compile(r"[a-zA-Z0-9_-]{1,100}\Z")
+UNVERIFIED_MEDIA_KINDS = frozenset(("trace", "video", "har", "screenshot", "step_screenshot", "step_som"))
 
 
 @dataclass(frozen=True)
@@ -38,12 +49,36 @@ class EvidenceStore:
         content_type: str,
         data: bytes,
     ) -> StoredArtifact:
+        if not (_SAFE_PART.fullmatch(org_id) and _SAFE_PART.fullmatch(run_id)):
+            raise ValueError("Invalid evidence identity.")
         digest = hashlib.sha256(data).hexdigest()
         rel_key = f"{org_id}/{run_id}/{digest}"
         target = self.base_dir / org_id / run_id / digest
+        if target.resolve() != target:
+            raise ValueError("Invalid evidence destination.")
         target.parent.mkdir(parents=True, exist_ok=True)
-        if not target.exists():
-            target.write_bytes(data)
+        if not target.is_file():
+            temporary = None
+            try:
+                with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
+                    temporary = stream.name
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary, target)
+            finally:
+                if temporary is not None:
+                    Path(temporary).unlink(missing_ok=True)
+        elif not self.verify_bytes(rel_key, digest):
+            raise ValueError("Existing evidence bytes do not match their content address.")
+        directory_flag = getattr(os, "O_DIRECTORY", None)
+        if directory_flag is not None:
+            for folder in (target.parent, target.parent.parent, self.base_dir):
+                descriptor = os.open(folder, os.O_RDONLY | directory_flag)
+                try:
+                    os.fsync(descriptor)
+                finally:
+                    os.close(descriptor)
         return StoredArtifact(
             sha256=digest,
             byte_size=len(data),
@@ -52,25 +87,43 @@ class EvidenceStore:
             storage_key=rel_key,
         )
 
-    def read_bytes(self, storage_key: str) -> bytes:
-        target = (self.base_dir / storage_key).resolve()
-        if not str(target).startswith(str(self.base_dir)) or not target.exists():
+    def _artifact_path(self, storage_key: str) -> Path:
+        target = self.base_dir / storage_key
+        if target.resolve() != target or not target.is_relative_to(self.base_dir) or not target.is_file():
             raise FileNotFoundError(f"Artifact not found: {storage_key}")
-        return target.read_bytes()
+        return target
+
+    def read_bytes(self, storage_key: str) -> bytes:
+        return self._artifact_path(storage_key).read_bytes()
 
     def verify_bytes(self, storage_key: str, expected_sha256: str) -> bool:
         try:
-            data = self.read_bytes(storage_key)
+            with self._artifact_path(storage_key).open("rb") as stream:
+                actual_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
         except FileNotFoundError:
             return False
-        return hmac.compare_digest(hashlib.sha256(data).hexdigest(), expected_sha256)
+        return hmac.compare_digest(actual_sha256, expected_sha256)
+
+
+async def index_artifact(db: AsyncSession, *, org_id, run_id, artifact: StoredArtifact) -> None:
+    if (not re.fullmatch("[a-f0-9]{64}", artifact.sha256)
+            or artifact.storage_key != f"{org_id}/{run_id}/{artifact.sha256}"):
+        raise ValueError("Artifact scope differs from its index.")
+    await db.execute(insert(Artifact).values(
+        org_id=org_id, run_id=run_id, sha256=artifact.sha256, kind=artifact.kind,
+        content_type=artifact.content_type, byte_size=artifact.byte_size, storage_key=artifact.storage_key,
+    ).on_conflict_do_nothing(index_elements=["org_id", "run_id", "sha256", "kind"]))
 
 
 def sign_run_manifest(manifest_payload: dict[str, Any]) -> str:
     """Compute canonical HMAC-SHA256 over the run manifest containing all artifact SHA-256 hashes."""
-    secret = get_settings().manifest_signing_key.encode("utf-8")
+    key_id, secret = select_key(get_settings(), "manifest")
+    return envelope(key_id) + _manifest_digest(manifest_payload, key_id, secret)
+
+
+def _manifest_digest(manifest_payload: dict[str, Any], key_id: str, secret: bytes) -> str:
     canonical = json.dumps(manifest_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hmac.new(secret, canonical, hashlib.sha256).hexdigest()
+    return hmac.new(secret, envelope(key_id).encode() + canonical, hashlib.sha256).hexdigest()
 
 
 def verify_run_manifest(
@@ -79,8 +132,13 @@ def verify_run_manifest(
     store: EvidenceStore | None = None,
 ) -> tuple[bool, str]:
     """Verify manifest signature AND verify every referenced artifact exists and matches its SHA-256."""
-    expected = sign_run_manifest(manifest_payload)
-    if not hmac.compare_digest(expected, signature):
+    try:
+        key_id, digest = unpack(signature)
+        _, key = select_key(get_settings(), "manifest", key_id)
+        expected = _manifest_digest(manifest_payload, key_id, key)
+    except (AttributeError, ValueError):
+        return False, "Unknown manifest signing key or invalid envelope."
+    if not digest.isascii() or not hmac.compare_digest(expected, digest):
         return False, "Run manifest HMAC signature mismatch (possible tampering)."
     if store is not None:
         for art in manifest_payload.get("artifacts", []):

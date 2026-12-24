@@ -26,6 +26,7 @@ interface LoadTestEntry {
 }
 
 interface RunDetail {
+  manual_load_available?: boolean;
   id: string;
   mode: string;
   load_tests: LoadTestEntry[];
@@ -76,6 +77,7 @@ export default function RunLoadConsolePage() {
     e.preventDefault();
     setError(null);
     setMessage(null);
+    if (!run?.manual_load_available) return;
     if (!authorizationId.trim()) {
       setError("Enter a signed Load Authorization ID issued on your project environment page.");
       return;
@@ -90,7 +92,6 @@ export default function RunLoadConsolePage() {
             authorization_id: authorizationId.trim(),
             target_vus: targetVus,
             duration_seconds: durationSec,
-            custom_k6_script: k6Script.trim() || null,
           }),
         }
       );
@@ -108,7 +109,7 @@ export default function RunLoadConsolePage() {
     setError(null);
     try {
       await apiFetch(`/api/runs/${runId}/load/abort`, { method: "POST" });
-      setMessage("Emergency kill signal dispatched to k6 process and egress proxy (< 3s shutdown).");
+      setMessage("Abort requested. Check the recorded terminal status.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to trigger emergency abort.");
     } finally {
@@ -125,7 +126,7 @@ export default function RunLoadConsolePage() {
         <button
           type="button"
           onClick={handleEmergencyAbort}
-          disabled={aborting}
+          disabled={aborting || !run?.manual_load_available}
           className="inline-flex items-center gap-1.5 rounded bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-60"
         >
           <OctagonX className="h-3.5 w-3.5" />
@@ -245,11 +246,11 @@ export default function RunLoadConsolePage() {
 
           <button
             type="submit"
-            disabled={running}
+            disabled={running || !run?.manual_load_available}
             className="inline-flex w-full items-center justify-center gap-2 rounded bg-[var(--accent)] px-4 py-2 text-xs font-medium text-[var(--accent-foreground)] hover:opacity-95 disabled:opacity-60"
           >
             <Play className="h-3.5 w-3.5" />
-            {running ? "Executing k6 + UX probe..." : "Run authorized k6 load test"}
+            {!run?.manual_load_available ? "Manual dispatch unavailable" : running ? "Executing k6 + UX probe..." : "Run authorized k6 load test"}
           </button>
         </div>
 
@@ -258,13 +259,13 @@ export default function RunLoadConsolePage() {
             htmlFor="k6-script"
             className="mb-1 block text-xs font-medium text-[var(--text-secondary)]"
           >
-            HAR-compiled k6 script (leave blank to auto-compile from this run&apos;s recorded HAR traces)
+            Workload generated from the run&apos;s recorded requests
           </label>
           <textarea
             id="k6-script"
             rows={12}
             value={k6Script}
-            onChange={(e) => setK6Script(e.target.value)}
+            readOnly
             placeholder="// Auto-generated from recorded HAR artifacts restricted to verified primary origin..."
             className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
           />

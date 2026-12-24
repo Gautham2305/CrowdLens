@@ -55,6 +55,19 @@ class UserSession(Base, TimestampMixin):
     ip_address: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
+class OAuthChallenge(Base):
+    __tablename__ = "oauth_challenges"
+
+    state_digest: Mapped[str] = mapped_column(String(64), primary_key=True)
+    browser_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    flow: Mapped[str] = mapped_column(String(32), nullable=False)
+    verifier: Mapped[str | None] = mapped_column(String(128))
+    redirect_to: Mapped[str | None] = mapped_column(String(512))
+    session_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    org_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
+
+
 class Organization(Base, TimestampMixin):
     __tablename__ = "organizations"
 
@@ -63,6 +76,7 @@ class Organization(Base, TimestampMixin):
     slug: Mapped[str] = mapped_column(String(120), unique=True, nullable=False, index=True)
     plan_slug: Mapped[str] = mapped_column(String(64), default="instant_audit", nullable=False)
     credit_balance: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    credit_debt: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
     reserved_credits: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     retention_days: Mapped[int] = mapped_column(Integer, default=90, nullable=False)
     owner_user_id: Mapped[uuid.UUID] = mapped_column(
@@ -146,13 +160,29 @@ class BillingWebhookEvent(Base):
     webhook_id: Mapped[str] = mapped_column(String(160), primary_key=True)
     provider: Mapped[str] = mapped_column(String(32), default="whop", nullable=False)
     event_type: Mapped[str] = mapped_column(String(120), nullable=False)
+    payment_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     org_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True, index=True)
     payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    membership_digest: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    transition_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     status: Mapped[str] = mapped_column(String(32), default="processed", nullable=False)
     error_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
     received_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, server_default=text("CURRENT_TIMESTAMP"), nullable=False
     )
+
+
+class BillingCheckoutIntent(Base):
+    __tablename__ = "billing_checkout_intents"
+
+    nonce_digest: Mapped[str] = mapped_column(String(64), primary_key=True)
+    org_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("organizations.id"), nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
+    checkout_id: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
+    plan_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    plan_slug: Mapped[str] = mapped_column(String(64), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    used_payment_id: Mapped[str | None] = mapped_column(String(128), unique=True, nullable=True)
 
 
 class Project(Base, TimestampMixin):
@@ -186,6 +216,7 @@ class Environment(Base, TimestampMixin):
     is_sandbox_attested: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     sandbox_attestation_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     allowed_third_party_origins: Mapped[list[str]] = mapped_column(JSONB, default=list, nullable=False)
+    observe_read_paths: Mapped[list[str]] = mapped_column(JSONB, default=list, nullable=False)
 
 
 class DomainVerification(Base, TimestampMixin):
@@ -315,6 +346,7 @@ class Run(Base, TimestampMixin):
     baseline_run_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("runs.id", ondelete="SET NULL"), nullable=True
     )
+    inference_ceiling_micros: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
     is_instant_audit: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="queued", nullable=False, index=True)
     mode: Mapped[str] = mapped_column(String(32), default="observe", nullable=False)
@@ -366,7 +398,7 @@ class AgentSession(Base, TimestampMixin):
         UUID(as_uuid=True), ForeignKey("personas.id", ondelete="CASCADE"), nullable=False
     )
     status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False, index=True)
-    outcome: Mapped[str | None] = mapped_column(String(48), nullable=True)
+    outcome: Mapped[str | None] = mapped_column(Text, nullable=True)
     outcome_verified: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     frustration_score: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     modeled_human_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
@@ -544,12 +576,14 @@ class ScheduledRun(Base, TimestampMixin):
 class OutboundWebhook(Base, TimestampMixin):
     __tablename__ = "webhooks"
 
+    project_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("projects.id", ondelete="CASCADE"))
+
     id: Mapped[uuid.UUID] = uuid_pk()
     org_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True
     )
     url: Mapped[str] = mapped_column(Text, nullable=False)
-    secret_hmac: Mapped[str] = mapped_column(String(128), nullable=False)
+    secret_hmac: Mapped[str] = mapped_column(Text, nullable=False)
     events: Mapped[list[str]] = mapped_column(JSONB, default=list, nullable=False)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 
@@ -570,6 +604,28 @@ class LLMSpendLedger(Base):
     cost_usd: Mapped[float] = mapped_column(Numeric(12, 6), default=0, nullable=False)
     latency_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     is_cached_replay: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )
+
+
+class LLMSpendAttempt(Base):
+    __tablename__ = "llm_spend_attempts"
+
+    persona_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    org_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False, index=True)
+    run_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False, index=True)
+    model: Mapped[str] = mapped_column(String(80), nullable=False)
+    bucket: Mapped[str] = mapped_column(String(32), nullable=False)
+    tariff: Mapped[str] = mapped_column(String(48), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    reserved_micros: Mapped[int] = mapped_column(Integer, nullable=False)
+    max_input_tokens: Mapped[int] = mapped_column(Integer, nullable=False)
+    max_output_tokens: Mapped[int] = mapped_column(Integer, nullable=False)
+    provider_request_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    reconciliation_reference: Mapped[str | None] = mapped_column(String(200), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, server_default=text("CURRENT_TIMESTAMP"), nullable=False
     )

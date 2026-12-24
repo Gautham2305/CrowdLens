@@ -6,7 +6,7 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -20,6 +20,27 @@ _app_engine: AsyncEngine | None = None
 _admin_engine: AsyncEngine | None = None
 
 
+class UnsafeDatabaseRole(RuntimeError):
+    """The configured tenant connection would bypass database isolation."""
+
+
+def _assert_restricted_connection(connection, record, proxy) -> None:
+    """Fail closed on every pooled checkout, including after a role change."""
+    cursor = connection.cursor()
+    try:
+        cursor.execute(
+            "SELECT NOT rolsuper AND NOT rolbypassrls AND current_user = session_user "
+            "AND current_setting('row_security') = 'on' "
+            "FROM pg_catalog.pg_roles WHERE rolname = current_user"
+        )
+        if cursor.fetchone() != (True,):
+            raise UnsafeDatabaseRole("Tenant connection must enforce row security.")
+    finally:
+        cursor.close()
+        # Leave a fresh transaction for e.g. repeatable-read reconciliation.
+        connection.rollback()
+
+
 def get_app_engine() -> AsyncEngine:
     global _app_engine
     if _app_engine is None:
@@ -30,6 +51,7 @@ def get_app_engine() -> AsyncEngine:
             max_overflow=15,
             pool_pre_ping=True,
         )
+        event.listen(_app_engine.sync_engine, "checkout", _assert_restricted_connection)
     return _app_engine
 
 

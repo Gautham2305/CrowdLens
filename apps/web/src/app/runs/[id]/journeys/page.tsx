@@ -19,7 +19,7 @@ interface RunDetail {
       completion_rate?: number;
       verified_completions?: number;
       abandoned_count?: number;
-      avg_path_efficiency?: number;
+      avg_path_efficiency?: number | null;
       avg_frustration?: number;
       abandonment_hotspots?: Array<{ url: string; count: number; top_cause?: string }>;
       step_funnel?: Array<{ step: number; reached: number; frustrated: number }>;
@@ -142,7 +142,7 @@ export default function RunJourneysPage() {
         <div className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
           <div className="text-xs text-[var(--text-secondary)]">Path efficiency</div>
           <div className="mt-1 font-mono text-2xl font-semibold text-[var(--text-primary)]">
-            {ja?.avg_path_efficiency !== undefined ? `${Math.round(ja.avg_path_efficiency * 100)}%` : "N/A"}
+            {ja?.avg_path_efficiency != null ? `${Math.round(ja.avg_path_efficiency * 100)}%` : "N/A"}
           </div>
           <div className="mt-1 text-xs text-[var(--text-muted)]">Optimal steps vs observed steps</div>
         </div>

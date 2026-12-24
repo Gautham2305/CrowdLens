@@ -32,7 +32,7 @@ const LEGAL_DOCS: Record<string, { title: string; updated: string; sections: Arr
       },
       {
         h: "2. Data Retention & Deletion",
-        p: "Workspace owners may configure artifact retention windows (7 to 365 days) and may permanently delete their account and all associated workspace data at any time from Workspace Settings.",
+        p: "Workspace owners can request an evidence retention window. Account deletion requires review of active subscriptions, stored evidence and financial retention obligations.",
       },
     ],
   },

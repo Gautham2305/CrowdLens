@@ -1,18 +1,14 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { useRouter } from "next/navigation";
-import { AlertTriangle, Save, Trash2 } from "lucide-react";
+import { AlertTriangle, Save } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
 import { apiFetch, AuthMe } from "@/lib/api";
 
 export default function WorkspaceSettingsPage() {
-  const router = useRouter();
   const [me, setMe] = useState<AuthMe | null>(null);
   const [retentionDays, setRetentionDays] = useState(30);
-  const [confirmDelete, setConfirmDelete] = useState("");
   const [saving, setSaving] = useState(false);
-  const [deleting, setDeleting] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -36,27 +32,11 @@ export default function WorkspaceSettingsPage() {
         body: JSON.stringify({ retention_days: retentionDays }),
       });
       setRetentionDays(res.retention_days);
-      setMessage(`Evidence retention updated to ${res.retention_days} days.`);
+      setMessage(`Requested retention updated to ${res.retention_days} days.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to save workspace settings.");
     } finally {
       setSaving(false);
-    }
-  };
-
-  const handleDeleteAccount = async () => {
-    if (confirmDelete.trim().toUpperCase() !== "DELETE") {
-      setError('Type "DELETE" to confirm permanent GDPR account and workspace erasure.');
-      return;
-    }
-    setDeleting(true);
-    setError(null);
-    try {
-      await apiFetch("/api/auth/account", { method: "DELETE" });
-      router.push("/login");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to delete account.");
-      setDeleting(false);
     }
   };
 
@@ -80,7 +60,7 @@ export default function WorkspaceSettingsPage() {
             Evidence & artifact retention
           </h2>
           <p className="mt-1 text-xs text-[var(--text-secondary)]">
-            Screenshots, HAR traces, videos, and Playwright trace zips are automatically purged after the retention period.
+            This setting records your requested retention window. Automatic deletion is pending verification.
           </p>
 
           <form onSubmit={handleSaveRetention} className="mt-4 flex flex-wrap items-end gap-3">
@@ -123,31 +103,12 @@ export default function WorkspaceSettingsPage() {
         <section className="rounded border border-[var(--prov-reproduced)]/40 bg-[var(--bg-surface)] p-5">
           <div className="flex items-center gap-2 text-[var(--prov-reproduced)]">
             <AlertTriangle className="h-4 w-4" />
-            <h2 className="text-sm font-semibold">Permanent GDPR account & data erasure</h2>
+            <h2 className="text-sm font-semibold">Account and workspace deletion</h2>
           </div>
           <p className="mt-2 text-xs text-[var(--text-secondary)]">
-            Permanently deletes your user profile, sessions, encrypted target credentials, and owned workspace records. This action cannot be undone.
+            Self-service deletion is unavailable while subscription cancellation and evidence removal require review.
+            Financial records may need to be retained.
           </p>
-
-          <div className="mt-4 flex flex-wrap items-center gap-3">
-            <input
-              type="text"
-              value={confirmDelete}
-              onChange={(e) => setConfirmDelete(e.target.value)}
-              placeholder='Type "DELETE" to confirm'
-              aria-label="Confirm permanent deletion"
-              className="w-56 rounded border border-rose-500/40 bg-[var(--bg-canvas)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
-            />
-            <button
-              type="button"
-              disabled={deleting}
-              onClick={handleDeleteAccount}
-              className="inline-flex items-center gap-1.5 rounded bg-rose-600 px-4 py-2 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-60"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              {deleting ? "Deleting..." : "Delete account permanently"}
-            </button>
-          </div>
         </section>
       </div>
     </AppShell>

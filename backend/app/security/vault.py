@@ -14,10 +14,10 @@ from cryptography.hazmat.primitives.hashes import SHA256
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from backend.app.config import get_settings
+from backend.app.security.keyring import envelope, select_key, unpack
 
 
-def _derive_org_key(org_id: uuid.UUID, master_key: str | None = None) -> bytes:
-    secret = (master_key or get_settings().vault_master_key).encode("utf-8")
+def _derive_org_key(org_id: uuid.UUID, secret: bytes) -> bytes:
     hkdf = HKDF(
         algorithm=SHA256(),
         length=32,
@@ -29,23 +29,32 @@ def _derive_org_key(org_id: uuid.UUID, master_key: str | None = None) -> bytes:
 
 def encrypt_secret(org_id: uuid.UUID, plaintext: str, master_key: str | None = None) -> str:
     """Encrypt secret string with AES-256-GCM bound to org_id AAD."""
-    key = _derive_org_key(org_id, master_key)
+    key_id, secret = ("legacy", master_key.encode()) if master_key else select_key(get_settings(), "vault")
+    key = _derive_org_key(org_id, secret)
+    header = envelope(key_id)
     nonce = os.urandom(12)
     aes = AESGCM(key)
-    ct = aes.encrypt(nonce, plaintext.encode("utf-8"), org_id.bytes)
+    ct = aes.encrypt(nonce, plaintext.encode("utf-8"), org_id.bytes + header.encode())
     payload = base64.urlsafe_b64encode(nonce + ct).decode("ascii")
-    return f"v1:{payload}"
+    return (header or "v1:") + payload
 
 
 def decrypt_secret(org_id: uuid.UUID, token: str, master_key: str | None = None) -> str:
     """Decrypt secret string; raises InvalidTag if org_id mismatches."""
-    if not token.startswith("v1:"):
-        raise ValueError("Unsupported ciphertext version")
-    raw = base64.urlsafe_b64decode(token[3:].encode("ascii"))
+    key_id, payload = unpack(token)
+    if key_id == "legacy":
+        if not token.startswith("v1:"):
+            raise ValueError("Unsupported ciphertext version")
+        payload = token[3:]
+    raw = base64.b64decode(payload, altchars=b"-_", validate=True)
+    if len(raw) < 28 or base64.urlsafe_b64encode(raw).decode() != payload:
+        raise ValueError("Invalid ciphertext encoding")
     nonce, ct = raw[:12], raw[12:]
-    key = _derive_org_key(org_id, master_key)
+    secret = (master_key.encode() if master_key and key_id == "legacy"
+              else select_key(get_settings(), "vault", key_id)[1])
+    key = _derive_org_key(org_id, secret)
     aes = AESGCM(key)
-    pt = aes.decrypt(nonce, ct, org_id.bytes)
+    pt = aes.decrypt(nonce, ct, org_id.bytes + envelope(key_id).encode())
     return pt.decode("utf-8")
 
 

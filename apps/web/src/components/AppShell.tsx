@@ -139,7 +139,7 @@ export function AppShell({
               <div className="flex items-center justify-between">
                 <span className="text-[var(--text-secondary)]">Credits</span>
                 <span className="font-mono font-semibold text-[var(--text-primary)]">
-                  {me.organization.credit_balance}
+                  {me.organization.spendable_credits ?? me.organization.credit_balance}
                 </span>
               </div>
               <div className="flex items-center justify-between">

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -17,18 +18,24 @@ import httpx
 import jwt
 from fastapi import Cookie, Depends, Header, HTTPException, Request, Response
 from jwt import PyJWKClient
-from sqlalchemy import delete, select, update
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.app.auth import run_grant
 from backend.app.config import get_settings
-from backend.app.db.models import AuditLog, Membership, Organization, User, UserSession
+from backend.app.db.models import AuditLog, Membership, Organization, User, UserSession, WhopAccountLink
 from backend.app.db.session import bind_session_tenant, get_admin_session
 
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"  # noqa: S105
 GOOGLE_JWKS_URL = "https://www.googleapis.com/oauth2/v3/certs"
 
-SESSION_COOKIE_NAME = "crowdlens_session"
+
+def session_cookie_name() -> str:
+    return "__Host-crowdlens_session" if get_settings().app_env == "production" else "crowdlens_session"
+
+
+SESSION_COOKIE_NAME = session_cookie_name()
 OAUTH_STATE_COOKIE = "crowdlens_oauth_state"
 
 _jwks_client = PyJWKClient(GOOGLE_JWKS_URL)
@@ -40,6 +47,7 @@ class AuthContext:
     org: Organization
     role: str
     session_id: uuid.UUID
+    grant: run_grant.RunGrant | None = None
 
 
 def hash_session_token(raw_token: str) -> str:
@@ -52,23 +60,6 @@ def generate_pkce_pair() -> tuple[str, str]:
     digest = hashlib.sha256(verifier.encode("ascii")).digest()
     challenge = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
     return verifier, challenge
-
-
-def sign_oauth_state_blob(payload: dict[str, str]) -> str:
-    secret = get_settings().session_secret
-    return jwt.encode(
-        {**payload, "exp": datetime.now(UTC) + timedelta(minutes=10)},
-        secret,
-        algorithm="HS256",
-    )
-
-
-def verify_oauth_state_blob(token: str) -> dict[str, Any]:
-    secret = get_settings().session_secret
-    try:
-        return dict(jwt.decode(token, secret, algorithms=["HS256"]))
-    except jwt.PyJWTError as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid OAuth state: {exc}") from exc
 
 
 def build_google_authorize_url(state_jwt: str, code_challenge: str) -> str:
@@ -84,6 +75,7 @@ def build_google_authorize_url(state_jwt: str, code_challenge: str) -> str:
         "response_type": "code",
         "scope": "openid email profile",
         "state": state_jwt,
+        "nonce": hashlib.sha256(code_challenge.encode("ascii")).hexdigest(),
         "code_challenge": code_challenge,
         "code_challenge_method": "S256",
         "access_type": "offline",
@@ -107,22 +99,27 @@ async def exchange_google_code(code: str, code_verifier: str) -> dict[str, Any]:
             },
         )
         if resp.status_code != 200:
-            raise HTTPException(status_code=401, detail=f"Google token exchange failed: {resp.text}")
+            raise HTTPException(status_code=401, detail="Google token exchange failed.")
         token_data = resp.json()
 
     id_token = token_data.get("id_token")
     if not id_token:
         raise HTTPException(status_code=401, detail="Missing id_token from Google")
 
-    signing_key = _jwks_client.get_signing_key_from_jwt(id_token)
-    claims = jwt.decode(
-        id_token,
-        signing_key.key,
-        algorithms=["RS256"],
-        audience=settings.google_client_id,
-        issuer=["https://accounts.google.com", "accounts.google.com"],
-    )
-    if not claims.get("email_verified"):
+    try:
+        signing_key = await asyncio.to_thread(_jwks_client.get_signing_key_from_jwt, id_token)
+        claims = jwt.decode(
+            id_token, signing_key.key, algorithms=["RS256"], audience=settings.google_client_id,
+            issuer=["https://accounts.google.com", "accounts.google.com"],
+            options={"require": ["exp", "iat", "iss", "aud", "sub", "nonce", "email"]},
+        )
+    except jwt.PyJWTError as exc:
+        raise HTTPException(status_code=401, detail="Google identity validation failed.") from exc
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(code_verifier.encode("ascii")).digest()).rstrip(b"=")
+    if (claims["nonce"] != hashlib.sha256(challenge).hexdigest() or not claims["sub"]
+            or claims.get("azp", settings.google_client_id) != settings.google_client_id):
+        raise HTTPException(status_code=401, detail="Google identity binding failed.")
+    if claims.get("email_verified") is not True:
         raise HTTPException(status_code=403, detail="Google account email is not verified.")
     return dict(claims)
 
@@ -139,6 +136,10 @@ async def upsert_google_user_and_create_session(
     """Find or provision Google-authenticated User + default Organization + DB session token."""
     settings = get_settings()
     norm_email = email.strip().lower()
+    if not norm_email or (google_sub is None and settings.app_env != "test") or (
+        google_sub is not None and (not google_sub or google_sub != google_sub.strip() or not google_sub.isprintable())
+    ):
+        raise HTTPException(status_code=403, detail="A stable provider identity is required.")
     async with get_admin_session() as db:
         user: User | None = None
         if google_sub:
@@ -147,7 +148,11 @@ async def upsert_google_user_and_create_session(
         if user is None:
             res = await db.execute(select(User).where(User.email == norm_email))
             user = res.scalar_one_or_none()
+            if user is not None and google_sub and user.google_sub != google_sub:
+                raise HTTPException(status_code=409, detail="The provider identity does not match this account.")
 
+        if user and (not user.is_active or (google_sub and user.email != norm_email)):
+            raise HTTPException(status_code=403, detail="Identity changes require account review.")
         is_admin = norm_email in settings.admin_email_set
         if user is None:
             user = User(
@@ -166,7 +171,7 @@ async def upsert_google_user_and_create_session(
                 name=f"{user.name}'s Workspace",
                 slug=f"{slug_base}-{secrets.token_hex(3)}",
                 plan_slug="instant_audit",
-                credit_balance=20,  # Starter evaluation credits on signup
+                credit_balance=20 if settings.app_env == "test" else 0,
                 owner_user_id=user.id,
             )
             db.add(org)
@@ -176,8 +181,7 @@ async def upsert_google_user_and_create_session(
             user.name = name or user.name
             user.avatar_url = avatar_url or user.avatar_url
             user.google_sub = google_sub or user.google_sub
-            if is_admin:
-                user.role = "admin"
+            user.role = "admin" if is_admin else "user"
             user.last_login_at = datetime.now(UTC)
 
             m_res = await db.execute(select(Membership).where(Membership.user_id == user.id))
@@ -196,33 +200,48 @@ async def upsert_google_user_and_create_session(
                 o_res = await db.execute(select(Organization).where(Organization.id == membership.org_id))
                 org = o_res.scalar_one()
 
-        raw_token = secrets.token_urlsafe(36)
-        sess = UserSession(
-            user_id=user.id,
-            active_org_id=org.id,
-            token_hash=hash_session_token(raw_token),
-            expires_at=datetime.now(UTC) + timedelta(days=14),
-            user_agent=(user_agent or "")[:500],
-            ip_address=(ip_address or "")[:60],
-        )
-        db.add(sess)
-        db.add(
-            AuditLog(
-                org_id=org.id,
-                user_id=user.id,
-                action="user.login",
-                resource_type="user",
-                resource_id=str(user.id),
-                details_json={"provider": "google" if google_sub else "test_harness"},
-            )
-        )
+        raw_token = _record_login(db, user, org, "google" if google_sub else "test_harness", user_agent, ip_address)
         return user, org, raw_token
+
+
+def _record_login(
+    db: AsyncSession, user: User, org: Organization, provider: str,
+    user_agent: str | None, ip_address: str | None,
+) -> str:
+    raw_token = secrets.token_urlsafe(36)
+    db.add(UserSession(
+        user_id=user.id, active_org_id=org.id, token_hash=hash_session_token(raw_token),
+        expires_at=datetime.now(UTC) + timedelta(days=14), user_agent=(user_agent or "")[:500],
+        ip_address=(ip_address or "")[:60],
+    ))
+    db.add(AuditLog(
+        org_id=org.id, user_id=user.id, action="user.login", resource_type="user",
+        resource_id=str(user.id), details_json={"provider": provider},
+    ))
+    return raw_token
+
+
+async def start_linked_whop_session(
+    whop_user_id: str, *, user_agent: str | None, ip_address: str | None,
+) -> tuple[User, Organization, str]:
+    async with get_admin_session() as db:
+        matches = (await db.execute(select(User, Organization)
+            .select_from(WhopAccountLink)
+            .join(User, User.id == WhopAccountLink.user_id)
+            .join(Organization, Organization.id == WhopAccountLink.org_id)
+            .join(Membership, (Membership.user_id == User.id) & (Membership.org_id == Organization.id))
+            .where(WhopAccountLink.whop_user_id == whop_user_id, User.is_active.is_(True)).limit(2))).all()
+        if len(matches) != 1:
+            raise HTTPException(status_code=403, detail="Link the Whop identity from an active workspace first.")
+        user, org = matches[0]
+        user.last_login_at = datetime.now(UTC)
+        return user, org, _record_login(db, user, org, "whop", user_agent, ip_address)
 
 
 def set_session_cookie(response: Response, raw_token: str) -> None:
     settings = get_settings()
     response.set_cookie(
-        key=SESSION_COOKIE_NAME,
+        key=session_cookie_name(),
         value=raw_token,
         httponly=True,
         secure=(settings.app_env == "production"),
@@ -233,27 +252,10 @@ def set_session_cookie(response: Response, raw_token: str) -> None:
 
 
 async def revoke_session(raw_token: str, *, all_devices: bool = False) -> None:
-    thash = hash_session_token(raw_token)
-    async with get_admin_session() as db:
-        res = await db.execute(select(UserSession).where(UserSession.token_hash == thash))
-        sess = res.scalar_one_or_none()
-        if not sess:
-            return
-        now = datetime.now(UTC)
-        if all_devices:
-            await db.execute(
-                update(UserSession).where(UserSession.user_id == sess.user_id).values(revoked_at=now)
-            )
-        else:
-            sess.revoked_at = now
-
-
-async def delete_user_account_gdpr(user_id: uuid.UUID) -> None:
-    """Erase user account and owned organizations completely."""
-    async with get_admin_session() as db:
-        await db.execute(delete(UserSession).where(UserSession.user_id == user_id))
-        await db.execute(delete(Organization).where(Organization.owner_user_id == user_id))
-        await db.execute(delete(User).where(User.id == user_id))
+    from backend.app.db.session import _session_factory, get_app_engine
+    async with _session_factory(get_app_engine()).begin() as db:
+        await db.execute(text("SELECT public.cl_logout(:digest, :all_devices)"),
+                         {"digest": hash_session_token(raw_token), "all_devices": all_devices})
 
 
 async def get_current_auth(
@@ -261,39 +263,62 @@ async def get_current_auth(
     crowdlens_session: str | None = Cookie(default=None, alias=SESSION_COOKIE_NAME),
     authorization: str | None = Header(default=None),
 ) -> AuthContext:
-    token = crowdlens_session
-    if not token and authorization and authorization.lower().startswith("bearer "):
-        token = authorization.split(" ", 1)[1].strip()
-    if not token:
+    grant = None
+    if crowdlens_session and authorization:
+        raise HTTPException(401, "Choose a single authentication method.")
+    if crowdlens_session:
+        digest = hash_session_token(crowdlens_session)
+    elif authorization and authorization.lower().startswith("bearer "):
+        token = authorization[7:].strip()
+        if get_settings().app_env == "test" and not token.startswith(run_grant.PREFIX):
+            # Existing disposable keyless clients only. Deployed sessions are cookie-only.
+            digest = hash_session_token(token)
+        else:
+            digest, grant = run_grant.resolve(token)
+            route = request.scope["route"].path
+            if not ((request.method == "POST" and route == "/api/runs")
+                    or (request.method == "GET" and route == "/api/runs/{run_id}"
+                        and request.path_params.get("run_id") == str(grant.run_id))):
+                raise HTTPException(403, "Operation outside token scope.")
+    else:
         raise HTTPException(status_code=401, detail="Authentication required")
 
-    thash = hash_session_token(token)
-    async with get_admin_session() as db:
-        res = await db.execute(select(UserSession).where(UserSession.token_hash == thash))
-        sess = res.scalar_one_or_none()
-        if not sess or sess.revoked_at is not None or sess.expires_at < datetime.now(UTC):
-            raise HTTPException(status_code=401, detail="Session expired or revoked")
-
-        u_res = await db.execute(select(User).where(User.id == sess.user_id, User.is_active.is_(True)))
-        user = u_res.scalar_one_or_none()
-        if not user:
-            raise HTTPException(status_code=401, detail="User inactive")
-
-        m_res = await db.execute(select(Membership).where(Membership.user_id == user.id))
-        memberships = list(m_res.scalars().all())
-        if not memberships:
-            raise HTTPException(status_code=403, detail="No active workspace membership")
-
-        chosen_m = next((m for m in memberships if m.org_id == sess.active_org_id), memberships[0])
-        o_res = await db.execute(select(Organization).where(Organization.id == chosen_m.org_id))
-        org = o_res.scalar_one()
-
-        return AuthContext(user=user, org=org, role=chosen_m.role, session_id=sess.id)
+    from backend.app.db.session import _session_factory, get_app_engine
+    async with _session_factory(get_app_engine()).begin() as db:
+        row = (await db.execute(text("SELECT * FROM public.cl_session(:digest)"),
+                                {"digest": digest})).mappings().one_or_none()
+        if not row:
+            raise HTTPException(status_code=401, detail="Session expired or membership revoked")
+        if grant and (row["org_id"] != grant.organization or row["member_role"] not in {"owner", "admin"}):
+            raise HTTPException(403, "Token grant revoked.")
+        await bind_session_tenant(db, row["org_id"])
+        org = await db.get(Organization, row["org_id"])
+        if not org:
+            raise HTTPException(status_code=403, detail="Workspace unavailable")
+        user = User(id=row["user_id"], name=row["display_name"], email=row["email"],
+                    avatar_url=row["avatar"], role=row["platform_role"], is_active=True)
+        return AuthContext(user=user, org=org, role=row["member_role"], session_id=row["session_id"], grant=grant)
 
 
-async def require_admin(auth: AuthContext = Depends(get_current_auth)) -> AuthContext:
-    if auth.user.role != "admin":
+async def require_workspace_manager(auth: AuthContext = Depends(get_current_auth)) -> AuthContext:
+    if auth.role not in {"admin", "owner"}:
+        raise HTTPException(status_code=403, detail="Workspace administrator permission required.")
+    return auth
+
+
+async def require_admin(request: Request, auth: AuthContext = Depends(get_current_auth)) -> AuthContext:
+    if auth.user.role != "admin" or auth.user.email.lower() not in get_settings().admin_email_set:
         raise HTTPException(status_code=403, detail="Founder admin privilege required")
+    async with get_admin_session() as db:
+        session = await db.get(UserSession, auth.session_id)
+        now = datetime.now(UTC)
+        if (not session or session.revoked_at or session.expires_at <= now
+                or session.created_at <= now - timedelta(minutes=15)):
+            raise HTTPException(status_code=403, detail="Recent sign-in required.")
+        target = {key: str(value) for key, value in request.path_params.items() if key in {"run_id", "job_id"}}
+        db.add(AuditLog(org_id=auth.org.id, user_id=auth.user.id, action="admin.authorized",
+                        resource_type="endpoint", resource_id=request.scope["route"].name,
+                        details_json={"method": request.method, **target}))
     return auth
 
 

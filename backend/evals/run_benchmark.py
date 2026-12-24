@@ -11,6 +11,7 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import uvicorn
@@ -95,13 +96,13 @@ def _finding_matches_defect(finding: Any, defect: dict[str, Any]) -> bool:
     """Strict engine + route/keyword match between a detected CandidateFinding and a seeded ground-truth defect."""
     if finding.engine != defect["engine"]:
         return False
-    route = str(defect["route"]).lstrip("/")
+    route = "/" + str(defect["route"]).strip("/").lower()
     f_url = str(getattr(finding, "url", "") or (getattr(finding, "affected", None) or {}).get("url") or "")
-    text = f"{finding.title} {finding.summary} {f_url}".lower()
+    text = f"{finding.title} {finding.summary}".lower()
     defect_id = defect["id"]
 
-    # Route or app keyword check
-    route_match = route.lower() in f_url.lower() or f"/{route.lower()}" in text
+    path = urlsplit(f_url).path.rstrip("/").lower() or "/"
+    route_match = path == route or path.startswith(f"{route}/")
     kw_map: dict[str, list[str]] = {
         "FUNC-SAAS-01": ["typeerror", "billing", "annual", "console", "pageerror"],
         "FUNC-SAAS-02": ["500", "workspace", "projects", "api"],
@@ -483,17 +484,27 @@ def _score_engine(
     detected_clean: list[Any],
 ) -> dict[str, Any]:
     eng_defects = [d for d in defects if d["engine"] == engine]
-    matched_ids: set[str] = set()
-    matched_findings = 0
+    possible = [
+        sorted(defect["id"] for defect in eng_defects if _finding_matches_defect(finding, defect))
+        for finding in detected_dirty
+    ]
+    assignments: dict[str, int] = {}
 
-    for f in detected_dirty:
-        hit_any = False
-        for d in eng_defects:
-            if _finding_matches_defect(f, d):
-                matched_ids.add(d["id"])
-                hit_any = True
-        if hit_any:
-            matched_findings += 1
+    def assign(finding_index: int, tried: set[str]) -> bool:
+        for defect_id in possible[finding_index]:
+            if defect_id in tried:
+                continue
+            tried.add(defect_id)
+            previous = assignments.get(defect_id)
+            if previous is None or assign(previous, tried):
+                assignments[defect_id] = finding_index
+                return True
+        return False
+
+    for finding_index in range(len(possible)):
+        assign(finding_index, set())
+    matched_ids = set(assignments)
+    matched_findings = len(assignments)
 
     tp = len(matched_ids)
     fn = len(eng_defects) - tp

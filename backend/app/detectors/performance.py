@@ -13,27 +13,32 @@ from urllib.parse import urlparse
 import httpx
 
 from backend.app.agent.runtime import CandidateFinding
+from backend.app.browser.driver import browser_environment
 from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
+from backend.app.browser.network import usable_document
 from backend.app.config import get_settings
 
 VITALS_OBS_JS = """
 () => {
-  window.__clVitals = { lcp: 0, cls: 0, inp: 0, fcp: 0, ttfb: 0, long_tasks: 0 };
+  window.__clVitals = { lcp: 0, cls: 0, inp: null, fcp: null, ttfb: null, blocking_ms: 0, long_tasks: 0 };
   try {
-    const nav = performance.getEntriesByType('navigation')[0];
-    if (nav) window.__clVitals.ttfb = Math.round(nav.responseStart - nav.requestStart);
-    const paints = performance.getEntriesByType('paint');
-    for (const p of paints) {
-      if (p.name === 'first-contentful-paint') window.__clVitals.fcp = Math.round(p.startTime);
-    }
+    let start = -Infinity, last = -Infinity, sum = 0;
     new PerformanceObserver((list) => {
       for (const e of list.getEntries()) window.__clVitals.lcp = Math.round(e.startTime);
     }).observe({ type: 'largest-contentful-paint', buffered: true });
     new PerformanceObserver((list) => {
-      for (const e of list.getEntries()) if (!e.hadRecentInput) window.__clVitals.cls += e.value;
+      for (const e of list.getEntries()) if (!e.hadRecentInput) {
+        if (e.startTime - last >= 1000 || e.startTime - start >= 5000) {
+          start = e.startTime;
+          sum = 0;
+        }
+        last = e.startTime;
+        sum += e.value;
+        window.__clVitals.cls = Math.max(window.__clVitals.cls, sum);
+      }
     }).observe({ type: 'layout-shift', buffered: true });
     new PerformanceObserver((list) => {
-      for (const e of list.getEntries()) if (e.duration > 50) window.__clVitals.long_tasks += 1;
+      for (const e of list.getEntries()) if (e.duration > 50) { window.__clVitals.long_tasks++; window.__clVitals.blocking_ms += e.duration - 50; }
     }).observe({ type: 'longtask', buffered: true });
   } catch (e) {}
 }
@@ -63,7 +68,14 @@ async def fetch_crux_field_data(origin: str) -> dict[str, Any] | None:
 
 
 async def run_lighthouse_node(url: str, chrome_path: str | None) -> dict[str, Any] | None:
+    from backend.app.security.http_client import http_origin
+    from backend.app.security.ssrf import is_proving_ground_allowed
+
     settings = get_settings()
+    _, host, port = http_origin(url)
+    if settings.app_env != "test" or not is_proving_ground_allowed(host, port):
+        # Standalone Chrome does not share the app browser's pinned egress policy.
+        return None
     script = Path(settings.node_engines_dir) / "run_lighthouse.mjs"
     if not script.exists():
         return None
@@ -75,6 +87,7 @@ async def run_lighthouse_node(url: str, chrome_path: str | None) -> dict[str, An
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env=browser_environment(),
         )
         stdout, _stderr = await asyncio.wait_for(proc.communicate(), timeout=60.0)
         if proc.returncode == 0 and stdout:
@@ -89,6 +102,7 @@ async def run_performance_engine(
     run_id: str,
     entry_url: str,
     discovered_states: list[dict[str, Any]],
+    include_external_checks: bool = True,
 ) -> tuple[list[CandidateFinding], dict[str, Any]]:
     """Capture live Core Web Vitals, run programmatic Lighthouse, and query CrUX field telemetry."""
     parsed = urlparse(entry_url)
@@ -97,6 +111,7 @@ async def run_performance_engine(
     ).lower()
     pool = get_browser_pool()
     findings: list[CandidateFinding] = []
+    limitations: list[dict[str, str]] = []
     state_vitals: list[dict[str, Any]] = []
     lighthouse_reports: list[dict[str, Any]] = []
 
@@ -115,19 +130,35 @@ async def run_performance_engine(
             url = str(st["url"])
             try:
                 t0 = asyncio.get_event_loop().time()
-                await page.goto(url, wait_until="load", timeout=20000)
+                response = await page.goto(url, wait_until="load", timeout=20000)
+                if response is None or not usable_document(response, page.url, url):
+                    limitations.append({"url": url, "reason": "no_fresh_document"})
+                    continue
                 load_ms = int((asyncio.get_event_loop().time() - t0) * 1000)
                 await page.wait_for_timeout(500)
             except Exception:
+                limitations.append({"url": url, "reason": "navigation_failed"})
                 continue
 
-            vitals = await page.evaluate("() => window.__clVitals || {}")
+            vitals = await page.evaluate("""() => {
+              const nav = performance.getEntriesByType('navigation')[0];
+              const fcp = performance.getEntriesByName('first-contentful-paint')[0];
+              const v = window.__clVitals || {};
+              return {lcp:v.lcp, cls:v.cls, blocking_ms:v.blocking_ms, long_tasks:v.long_tasks,
+                ttfb:nav?.responseStart ? Math.round(nav.responseStart) : null,
+                fcp:fcp ? Math.round(fcp.startTime) : null, inp:null};
+            }""")
+            if any(type(vitals.get(k)) not in (int, float) or not 0 <= vitals[k] <= 1e8
+                   for k in ("lcp", "cls", "blocking_ms", "long_tasks")):
+                limitations.append({"url": url, "reason": "invalid_browser_metrics"})
+                continue
+            vitals["measurement_window"] = "navigation through load plus 500ms, no interaction sample"
             vitals["url"] = url
             vitals["load_ms"] = load_ms
             vitals["cls"] = round(float(vitals.get("cls", 0.0)), 3)
             state_vitals.append(vitals)
 
-            if vitals.get("lcp", 0) > 2500 or load_ms > 2000 or vitals.get("long_tasks", 0) >= 1:
+            if vitals.get("lcp", 0) > 2500 or vitals.get("blocking_ms", 0) > 200:
                 shot = await page.screenshot(type="png")
                 findings.append(
                     CandidateFinding(
@@ -136,7 +167,7 @@ async def run_performance_engine(
                         title=f"Slow rendering / main-thread blocking on {urlparse(url).path}",
                         summary=(
                             f"Lab telemetry measured LCP={vitals.get('lcp', 0)}ms, load={load_ms}ms, "
-                            f"LongTasks={vitals.get('long_tasks', 0)} (Google threshold: LCP <= 2500ms)."
+                            f"observed excess long-task time={vitals.get('blocking_ms', 0):.0f}ms (Google threshold: LCP <= 2500ms)."
                         ),
                         provenance="measured",
                         severity_hint="high" if load_ms > 2000 or vitals.get("lcp", 0) > 4000 else "medium",
@@ -175,16 +206,18 @@ async def run_performance_engine(
                 )
 
     # Programmatic Lighthouse run on entry URL (serialized for 16 GB RAM stability)
-    async with pool.heavy_task_slot():
-        pw = await pool._ensure_playwright()
-        chrome_path = pw.chromium.executable_path if hasattr(pw, "chromium") else None
-        lh = await run_lighthouse_node(entry_url, chrome_path)
-        if lh:
-            lighthouse_reports.append(lh)
-
-    crux = await fetch_crux_field_data(entry_url)
+    crux = None
+    if include_external_checks:
+        async with pool.heavy_task_slot():
+            pw = await pool._ensure_playwright()
+            chrome_path = pw.chromium.executable_path if hasattr(pw, "chromium") else None
+            lh = await run_lighthouse_node(entry_url, chrome_path)
+            if lh:
+                lighthouse_reports.append(lh)
+        crux = await fetch_crux_field_data(entry_url)
     summary = {
         "lab_vitals": state_vitals,
+        "limitations": limitations,
         "lighthouse": lighthouse_reports,
         "field_crux": {
             "available": crux is not None,

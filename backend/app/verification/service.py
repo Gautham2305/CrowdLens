@@ -10,11 +10,27 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlparse
 
-import dns.resolver
-import httpx
+import dns.asyncresolver
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.config import get_settings
-from backend.app.security.ssrf import SSRFBlockedError, validate_and_pin_url
+from backend.app.db.models import DomainVerification, Environment, LoadAuthorization
+from backend.app.security.http_client import pinned_http_client
+from backend.app.security.ssrf import SSRFBlockedError
+
+
+async def has_current_authority(db: AsyncSession, env: Environment) -> bool:
+    if not env.is_verified or env.origin_host != normalize_target_host(env.base_url):
+        return False
+    now = datetime.now(UTC)
+    proof = await db.scalar(select(DomainVerification.id).where(
+        DomainVerification.org_id == env.org_id, DomainVerification.environment_id == env.id,
+        DomainVerification.target_host == env.origin_host, DomainVerification.status == "verified",
+        DomainVerification.method.in_(("dns_txt", "well_known")),
+        DomainVerification.verified_at > now - timedelta(days=30), DomainVerification.verified_at <= now,
+    ).limit(1))
+    return proof is not None
 
 
 def generate_verification_token() -> str:
@@ -33,10 +49,10 @@ async def verify_domain_dns_txt(target_host: str, expected_token: str) -> tuple[
     hostname_only = target_host.split(":", 1)[0]
     lookup_name = f"_crowdlens-verify.{hostname_only}"
     try:
-        answers = dns.resolver.resolve(lookup_name, "TXT", lifetime=5.0)
+        answers = await dns.asyncresolver.resolve(lookup_name, "TXT", lifetime=5.0)
         for rdata in answers:
             txt_value = "".join(s.decode("utf-8") if isinstance(s, bytes) else str(s) for s in rdata.strings)
-            if expected_token in txt_value:
+            if txt_value.strip() == expected_token:
                 return True, f"Verified DNS TXT record at {lookup_name}"
         return False, f"TXT record at {lookup_name} did not contain {expected_token}"
     except Exception as exc:
@@ -47,22 +63,20 @@ async def verify_domain_well_known(base_url: str, expected_token: str) -> tuple[
     parsed = urlparse(base_url)
     check_url = f"{parsed.scheme}://{parsed.netloc}/.well-known/crowdlens-verification.txt"
     try:
-        validate_and_pin_url(check_url)
-        async with httpx.AsyncClient(timeout=8.0, follow_redirects=False) as client:
+        async with pinned_http_client(check_url, request_timeout=8.0) as client:
             resp = await client.get(check_url)
-        if resp.status_code == 200 and expected_token in resp.text:
+        if resp.status_code == 200 and resp.text.strip() == expected_token:
             return True, f"Verified file at {check_url}"
         return False, f"Expected token not found at {check_url} (HTTP {resp.status_code})"
     except SSRFBlockedError as exc:
         return False, str(exc)
     except Exception as exc:
-        return False, f"Well-known fetch error: {exc}"
+        return False, f"Well-known fetch error: {type(exc).__name__}"
 
 
 async def verify_domain_meta_tag(base_url: str, expected_token: str) -> tuple[bool, str]:
     try:
-        validate_and_pin_url(base_url)
-        async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
+        async with pinned_http_client(base_url, request_timeout=8.0) as client:
             resp = await client.get(base_url)
         if resp.status_code == 200:
             pattern = re.compile(
@@ -79,7 +93,7 @@ async def verify_domain_meta_tag(base_url: str, expected_token: str) -> tuple[bo
     except SSRFBlockedError as exc:
         return False, str(exc)
     except Exception as exc:
-        return False, f"Meta verification fetch error: {exc}"
+        return False, f"Meta verification fetch error: {type(exc).__name__}"
 
 
 def sign_load_authorization(
@@ -129,3 +143,26 @@ def verify_load_authorization_window(
     if now < window_start - timedelta(seconds=5) or now > window_end:
         return False, "Current time is outside authorized load testing window."
     return True, "Load authorization valid."
+
+
+def validate_load_dispatch(
+    env: Environment, authorization: LoadAuthorization, *, org_id: uuid.UUID, vus: int, duration_seconds: int,
+) -> None:
+    if (
+        env.org_id != org_id or authorization.org_id != org_id or authorization.environment_id != env.id
+        or not env.is_verified or not env.is_sandbox_attested
+    ):
+        raise ValueError("Load testing requires the owned, verified and sandbox-attested environment.")
+    valid, reason = verify_load_authorization_window(
+        org_id=org_id, environment_id=env.id, owner_name=authorization.owner_name,
+        max_vus=authorization.max_vus, max_duration_seconds=authorization.max_duration_seconds,
+        window_start=authorization.window_start, window_end=authorization.window_end,
+        signature=authorization.signature, revoked_at=authorization.revoked_at,
+    )
+    if not valid:
+        raise ValueError(reason)
+    if not (1 <= vus <= authorization.max_vus and 1 <= duration_seconds <= authorization.max_duration_seconds):
+        raise ValueError("Requested load exceeds the authorization limits.")
+    now = datetime.now(UTC)
+    if not authorization.window_start <= now or now + timedelta(seconds=duration_seconds) > authorization.window_end:
+        raise ValueError("The workload cannot finish inside the authorization window.")

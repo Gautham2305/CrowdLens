@@ -46,10 +46,8 @@ interface LiveStepEvent {
   persona_name: string;
   step_index: number;
   state_signature: string;
-  url: string;
   action_type: string;
   frustration: number;
-  think_aloud: string;
 }
 
 export default function LiveControlCenterPage() {
@@ -63,6 +61,9 @@ export default function LiveControlCenterPage() {
   const [screencasts, setScreencasts] = useState<Record<string, { persona_name: string; jpeg_b64: string }>>({});
   const [liveSteps, setLiveSteps] = useState<LiveStepEvent[]>([]);
   const [cancelling, setCancelling] = useState(false);
+  const [snapshotError, setSnapshotError] = useState("");
+  const [actionError, setActionError] = useState("");
+  const [streamError, setStreamError] = useState("");
 
   const loadRun = async () => {
     if (!runId) return;
@@ -76,24 +77,55 @@ export default function LiveControlCenterPage() {
   useEffect(() => {
     if (!runId) return;
     let active = true;
+    let generation = 0;
+    let latestEvent = 0;
+    let phaseSeen = false;
+    setRun(null);
+    setLiveSteps([]);
+    setAgentPositions({});
+    setScreencasts({});
+    setStates([]);
+    setEdges([]);
+    setPhase("initializing");
+    setActionError("");
+    setStreamError("");
     const fetchSnapshot = () => {
+      const current = ++generation;
       apiFetch<RunDetail>(`/api/runs/${runId}`)
         .then((d) => {
-          if (!active) return;
+          if (!active || current !== generation) return;
+          setSnapshotError("");
           setRun(d);
-          setPhase(d.status);
+          if (!phaseSeen || !["queued", "running"].includes(d.status)) setPhase(d.status);
           if (d.app_graph?.states) setStates(d.app_graph.states);
           if (d.app_graph?.edges) setEdges(d.app_graph.edges);
         })
-        .catch(() => {});
+        .catch(() => {
+          if (active && current === generation) setSnapshotError("Could not refresh this run. Check your session and workspace access.");
+        });
     };
     fetchSnapshot();
 
     const es = new EventSource(`/api/runs/${runId}/events`);
+    es.onopen = () => { if (active) setStreamError(""); };
+    es.onerror = () => {
+      if (active) setStreamError(es.readyState === EventSource.CLOSED
+        ? "Live updates stopped. Check your session." : "Reconnecting to live updates…");
+    };
     es.onmessage = (ev) => {
+      if (!active) return;
       try {
         const msg = JSON.parse(ev.data);
-        if (msg.type === "phase") setPhase(msg.phase);
+        // Status frames inherit the last browser cursor and must still be processed.
+        if (msg.type === "phase" || msg.type === "agent_step") {
+          const id = Number(ev.lastEventId);
+          if (id && id <= latestEvent) return;
+          if (id) latestEvent = id;
+        }
+        if (msg.type === "phase") {
+          phaseSeen = true;
+          setPhase(msg.phase);
+        }
         if (msg.type === "app_model") {
           setStates(msg.states || []);
           setEdges(msg.edges || []);
@@ -116,12 +148,16 @@ export default function LiveControlCenterPage() {
             [msg.session_id]: { persona_name: msg.persona_name, jpeg_b64: msg.jpeg_b64 },
           }));
         }
-        if (msg.type === "completed") {
-          setPhase("completed");
-          fetchSnapshot();
+        if (["connected", "status", "completed"].includes(msg.type)) {
+          if (typeof msg.status === "string" && (!phaseSeen || msg.type === "completed")) setPhase(msg.status);
+          if (["completed", "failed", "cancelled"].includes(msg.status) || msg.type === "completed") {
+            es.close();
+            window.clearInterval(pollId);
+            fetchSnapshot();
+          }
         }
       } catch {
-        // ignore keepalive parse errors
+        setStreamError("An update could not be read. Check the saved run for the latest status.");
       }
     };
     const pollId = window.setInterval(() => {
@@ -137,9 +173,15 @@ export default function LiveControlCenterPage() {
   const handleAbort = async () => {
     if (!runId) return;
     setCancelling(true);
-    await apiFetch(`/api/runs/${runId}/cancel`, { method: "POST" }).catch(() => {});
-    await loadRun().catch(() => {});
-    setCancelling(false);
+    setActionError("");
+    try {
+      await apiFetch(`/api/runs/${runId}/cancel`, { method: "POST" });
+      await loadRun();
+    } catch {
+      setActionError("Could not confirm cancellation. Check the run status before trying again.");
+    } finally {
+      setCancelling(false);
+    }
   };
 
   const sessionByPersona = new Map((run?.sessions || []).map((s) => [s.persona_id, s]));
@@ -176,6 +218,7 @@ export default function LiveControlCenterPage() {
       }
     >
       <div className="space-y-6">
+        {(snapshotError || actionError || streamError) && <p role="status">{actionError || snapshotError || streamError}</p>}
         {/* Telemetry Strip */}
         <div className="grid gap-3 sm:grid-cols-4">
           <div className="obs-panel p-3.5">
@@ -238,7 +281,7 @@ export default function LiveControlCenterPage() {
                 <p>
                   {run?.status === "completed"
                     ? "Run finished. Open any persona session below to inspect synchronized step screenshots, Set-of-Mark overlays, HAR, and trace."
-                    : "CDP viewport frames stream here in real time as browser workers navigate."}
+                    : "Live frames are unavailable on private workers. Progress comes from saved run status."}
                 </p>
               </div>
             )}
@@ -320,7 +363,7 @@ export default function LiveControlCenterPage() {
         {/* Bottom Split: Live Event Ticker & Findings */}
         <div className="grid gap-6 lg:grid-cols-2">
           <section className="obs-panel p-4">
-            <h2 className="mb-3 text-sm font-semibold">Live action &amp; think-aloud stream</h2>
+            <h2 className="mb-3 text-sm font-semibold">Available action events</h2>
             <div className="max-h-64 space-y-2 overflow-y-auto font-mono text-[11px]">
               {liveSteps.map((s, idx) => (
                 <div key={idx} className="obs-subpanel p-2.5">
@@ -328,11 +371,10 @@ export default function LiveControlCenterPage() {
                     <span>{s.persona_name} · step {s.step_index} ({s.action_type})</span>
                     <span>frust {s.frustration.toFixed(2)}</span>
                   </div>
-                  <p className="mt-1 font-sans text-xs text-[var(--text-secondary)]">{s.think_aloud}</p>
                 </div>
               ))}
               {liveSteps.length === 0 && (
-                <p className="text-xs text-[var(--text-muted)]">No live stream steps in buffer.</p>
+                <p className="text-xs text-[var(--text-muted)]">No live action events. Open the saved session to inspect recorded steps.</p>
               )}
             </div>
           </section>
@@ -350,7 +392,7 @@ export default function LiveControlCenterPage() {
                   className="block py-2.5 hover:bg-[var(--bg-elevated)]/40"
                 >
                   <div className="flex items-center gap-2">
-                    <SeverityBadge severity={f.severity} />
+                    {f.severity !== "unrated" && <SeverityBadge severity={f.severity} />}
                     <ProvenanceBadge provenance={f.provenance} />
                     <span className="font-mono text-[11px] text-[var(--text-muted)]">{f.engine}</span>
                   </div>

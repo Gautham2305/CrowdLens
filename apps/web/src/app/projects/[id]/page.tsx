@@ -46,7 +46,7 @@ export default function ProjectDetailPage() {
   const projectId = params?.id;
   const [project, setProject] = useState<ProjectDetail | null>(null);
   const [selectedEnv, setSelectedEnv] = useState<string>("");
-  const [verifyMethod, setVerifyMethod] = useState<"dns_txt" | "well_known" | "meta_tag">("well_known");
+  const [verifyMethod, setVerifyMethod] = useState<"dns_txt" | "well_known">("well_known");
   const [verifyInit, setVerifyInit] = useState<{ verification_id: string; token: string; instructions: string } | null>(null);
   const [verifyStatus, setVerifyStatus] = useState<string | null>(null);
   const [attestText, setAttestText] = useState("I confirm this environment is a non-production staging or sandbox target.");
@@ -251,7 +251,7 @@ export default function ProjectDetailPage() {
                       1. Verify domain ownership (unlocks Standard mode &amp; Vault)
                     </h3>
                     <div className="flex flex-wrap gap-2">
-                      {(["well_known", "dns_txt", "meta_tag"] as const).map((m) => (
+                      {(["well_known", "dns_txt"] as const).map((m) => (
                         <button
                           key={m}
                           type="button"

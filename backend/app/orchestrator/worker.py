@@ -1,0 +1,54 @@
+"""Dedicated production worker entry point. It does not start an HTTP server."""
+
+from __future__ import annotations
+
+import asyncio
+import signal
+import uuid
+from pathlib import Path
+
+from backend.app.browser.driver import start_browser_driver
+from backend.app.browser.pool import get_browser_pool
+from backend.app.config import get_settings
+from backend.app.inbox.service import get_inbox_service
+from backend.app.main import _handle_execute_run, _handle_scheduled_trigger
+from backend.app.orchestrator.queue import get_job_queue
+from backend.app.security.egress_proxy import EgressScopePolicy, isolated_egress_proxy
+
+
+async def verify_worker_isolation() -> None:
+    """Refuse to claim any jobs until the deployed kernel starts sandboxed Chromium."""
+    async with asyncio.timeout(30):
+        async with isolated_egress_proxy(EgressScopePolicy(run_id=uuid.uuid4().hex, primary_hosts=set())) as (_, path):
+            driver = await start_browser_driver(path)
+            try:
+                browser = await driver.chromium.launch(headless=True, chromium_sandbox=True)
+                await browser.close()
+            finally:
+                await driver.stop()
+
+
+async def main() -> None:
+    settings = get_settings()
+    if settings.service_role != "worker":
+        raise RuntimeError("Set SERVICE_ROLE=worker for the dedicated worker.")
+    settings.validate_production_readiness()
+    await verify_worker_isolation()
+    queue = get_job_queue()
+    queue.register_handler("execute_run", _handle_execute_run)
+    queue.register_handler("trigger_scheduled_run", _handle_scheduled_trigger)
+    shutdown = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, shutdown.set)
+    queue.start_background()
+    try:
+        await queue.supervise(shutdown, Path("/tmp/crowdlens-worker-alive"))
+    finally:
+        await queue.stop_background(drain_seconds=120 if shutdown.is_set() else 0)
+        get_inbox_service().stop_smtp()
+        await get_browser_pool().shutdown()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

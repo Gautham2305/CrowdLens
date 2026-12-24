@@ -1,4 +1,4 @@
-FROM python:3.13-slim
+FROM docker.io/library/python:3.13-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -6,7 +6,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-RUN groupadd --system crowdlens && useradd --system --gid crowdlens --create-home crowdlens
+RUN groupadd --gid 10001 crowdlens && useradd --uid 10001 --gid crowdlens --create-home crowdlens \
+    && install -d -m 0750 -o crowdlens -g crowdlens /app/artifacts
 
 COPY pyproject.toml README.md alembic.ini ./
 COPY backend ./backend

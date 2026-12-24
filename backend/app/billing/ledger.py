@@ -3,24 +3,28 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import uuid
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.app.billing.provider import VerifiedWebhookEvent
+from backend.app.billing.membership import apply_transition, drain_pending, identity, period, stamp, transition
+from backend.app.billing.provider import VerifiedDisputeResolution, VerifiedWebhookEvent
+from backend.app.billing.entitlements import dispute_hold
 from backend.app.config import get_settings
 from backend.app.db.models import (
-    AuditLog,
+    BillingCheckoutIntent,
     BillingWebhookEvent,
     CreditLedgerEntry,
     Organization,
+    Run,
     Subscription,
-    WhopAccountLink,
 )
 
 
@@ -30,6 +34,14 @@ class InsufficientCreditsError(HTTPException):
             status_code=402,
             detail=f"Insufficient credits: run requires {needed} credit(s), workspace has {available}.",
         )
+
+
+def apply_credit_delta(org: Organization, delta: int) -> int:
+    """Represent one signed economic balance as spendable credits and outstanding debt."""
+    net = org.credit_balance - (org.credit_debt or 0) + delta
+    org.credit_balance = max(0, net)
+    org.credit_debt = max(0, -net)
+    return net
 
 
 async def grant_credits(
@@ -44,8 +56,7 @@ async def grant_credits(
     """Atomically credit or debit an organization using SELECT FOR UPDATE row lock."""
     res = await db.execute(select(Organization).where(Organization.id == org_id).with_for_update())
     org = res.scalar_one()
-    new_balance = max(0, org.credit_balance + delta)
-    org.credit_balance = new_balance
+    new_balance = apply_credit_delta(org, delta)
     db.add(
         CreditLedgerEntry(
             org_id=org_id,
@@ -67,8 +78,20 @@ async def reserve_credits_for_run(
         return 0
     res = await db.execute(select(Organization).where(Organization.id == org_id).with_for_update())
     org = res.scalar_one()
-    if org.credit_balance < credits_needed:
+    existing = (await db.execute(select(CreditLedgerEntry).where(
+        CreditLedgerEntry.org_id == org_id, CreditLedgerEntry.run_id == run_id,
+        CreditLedgerEntry.entry_type == "reserve_run",
+    ))).scalar_one_or_none()
+    if existing is not None:
+        if existing.delta != -credits_needed:
+            raise ValueError("The run already has a reservation for a different amount.")
+        return org.credit_balance
+    if await dispute_hold(db, org_id):
+        raise HTTPException(402, "Credits are on hold during dispute review.")
+    if org.credit_debt or org.credit_balance < credits_needed:
         raise InsufficientCreditsError(credits_needed, org.credit_balance)
+    run = (await db.execute(select(Run).where(Run.id == run_id, Run.org_id == org_id))).scalar_one()
+    run.credits_reserved = credits_needed
     org.credit_balance -= credits_needed
     org.reserved_credits += credits_needed
     db.add(
@@ -77,7 +100,7 @@ async def reserve_credits_for_run(
             run_id=run_id,
             entry_type="reserve_run",
             delta=-credits_needed,
-            balance_after=org.credit_balance,
+            balance_after=org.credit_balance - org.credit_debt,
             reference_id=str(run_id),
             description=f"Reserved {credits_needed} credits for run {run_id}",
         )
@@ -94,20 +117,35 @@ async def settle_run_credits(
     credits_consumed: int,
 ) -> int:
     """Settle actual agent credits used and refund unused reserved credits."""
-    consumed = max(0, min(credits_consumed, credits_reserved))
+    if not 0 <= credits_consumed <= credits_reserved:
+        raise ValueError("Consumption is outside the reservation.")
+    consumed = credits_consumed
     refund = max(0, credits_reserved - consumed)
     res = await db.execute(select(Organization).where(Organization.id == org_id).with_for_update())
     org = res.scalar_one()
-    org.reserved_credits = max(0, org.reserved_credits - credits_reserved)
+    run = (await db.execute(select(Run).where(Run.id == run_id, Run.org_id == org_id))).scalar_one()
+    entries = (await db.scalars(select(CreditLedgerEntry).where(
+        CreditLedgerEntry.org_id == org_id, CreditLedgerEntry.run_id == run_id,
+        CreditLedgerEntry.entry_type.in_(("reserve_run", "settle_run")),
+    ))).all()
+    if any(entry.entry_type == "settle_run" for entry in entries):
+        return run.credits_settled
+    if (
+        len(entries) != 1 or entries[0].delta != -credits_reserved
+        or run.credits_reserved != credits_reserved or org.reserved_credits < credits_reserved
+    ):
+        raise ValueError("The run's credit reservation does not reconcile with the ledger.")
+    org.reserved_credits -= credits_reserved
+    run.credits_settled = consumed
     if refund > 0:
-        org.credit_balance += refund
+        apply_credit_delta(org, refund)
         db.add(
             CreditLedgerEntry(
                 org_id=org_id,
                 run_id=run_id,
                 entry_type="refund_unused",
                 delta=refund,
-                balance_after=org.credit_balance,
+                balance_after=org.credit_balance - org.credit_debt,
                 reference_id=str(run_id),
                 description=f"Refunded {refund} unused reserved credits for run {run_id}",
             )
@@ -118,7 +156,7 @@ async def settle_run_credits(
             run_id=run_id,
             entry_type="settle_run",
             delta=0,
-            balance_after=org.credit_balance,
+            balance_after=org.credit_balance - org.credit_debt,
             reference_id=str(run_id),
             description=f"Settled {consumed} actual credits consumed for run {run_id}",
         )
@@ -126,199 +164,390 @@ async def settle_run_credits(
     return consumed
 
 
-def _resolve_plan_by_whop_id(whop_plan_id: str | None, fallback_slug: str | None) -> tuple[str, dict[str, Any]]:
-    plans = get_settings().billing_plans
-    if fallback_slug and fallback_slug in plans:
-        return fallback_slug, plans[fallback_slug]
-    if whop_plan_id:
-        for slug, cfg in plans.items():
-            if cfg.get("whop_plan_id") == whop_plan_id:
-                return slug, cfg
-    return "builder", plans["builder"]
+_BILLING_LOCK = 1824609816
+
+
+def _identifier(value: Any) -> str:
+    return value if isinstance(value, str) and len(value) <= 128 and value.isascii() else ""
+
+
+def _nested(data: dict[str, Any], field: str) -> dict[str, Any]:
+    return data[field] if isinstance(data.get(field), dict) else {}
+
+
+def _consistent_id(*values: Any) -> str | None:
+    observed = {_identifier(value) for value in values if value is not None}
+    return next(iter(observed), "") if len(observed) <= 1 and "" not in observed else None
+
+
+def _merchant_id(data: dict[str, Any]) -> str | None:
+    return _consistent_id(data.get("account_id"), data.get("company_id"), _nested(data, "company").get("id"),
+                          _nested(data, "account").get("id"))
+
+
+def whop_refund_notification_payment(event: VerifiedWebhookEvent, merchant: str) -> str | None:
+    if event.event_type.lower() not in {"refund.created", "refund.updated"} or not merchant or _merchant_id(event.data) != merchant:
+        return None
+    return _consistent_id(event.data.get("payment_id"), _nested(event.data, "payment").get("id")) or None
+
+
+def _money(data: dict[str, Any], field: str) -> tuple[Decimal, str] | None:
+    value = data.get(field)
+    amount, currency = (value.get("amount"), value.get("currency")) if isinstance(value, dict) else (value, data.get("currency"))
+    try:
+        number = Decimal(str(amount))
+        if number.is_finite() and isinstance(currency, str) and currency:
+            return number, currency.lower()
+    except InvalidOperation:
+        pass
+    return None
+
+
+def _matches_payment_amount(data: dict[str, Any], cfg: dict[str, Any]) -> bool:
+    try:
+        expected = Decimal(str(cfg.get("price_usd")))
+        return expected.is_finite() and expected > 0 and _money(data, "subtotal") == (expected, "usd")
+    except InvalidOperation:
+        return False
+
+
+def whop_full_refund(data: dict[str, Any]) -> bool:
+    """Use settled total in the same currency, including any separately reported tax."""
+    total = _money(data, "total")
+    refunded = _money(data, "refunded_amount")
+    return bool(data.get("status") == "paid" and data.get("substatus") == "refunded"
+                and total and total[0] > 0 and refunded == total)
+
+
+def refund_fraction(receipt: dict[str, Any]) -> tuple[int, int] | None:
+    """Cumulative posted gross refund, paired with original gross in the same currency."""
+    amount, total = _money(receipt, "refunded_amount"), _money(receipt, "total")
+    if (receipt.get("status") != "paid" or receipt.get("substatus") != "partially_refunded"
+            or not amount or not total or amount[1] != total[1] or total[1] != "usd"
+            or not 0 < amount[0] < total[0] <= 1_000_000
+            or min(amount[0].as_tuple().exponent, total[0].as_tuple().exponent) < -2):
+        return None
+    return int(amount[0]*100), int(total[0]*100)
 
 
 async def process_whop_webhook_idempotently(
-    db: AsyncSession, *, event: VerifiedWebhookEvent, raw_body: bytes
+    db: AsyncSession, *, event: VerifiedWebhookEvent, raw_body: bytes,
 ) -> dict[str, Any]:
-    """Process a cryptographically verified Whop webhook exactly once using Postgres PK idempotency."""
+    """Process signed deliveries and separately enforce one economic operation per payment."""
+    return await _apply_whop_billing_observation(db, event=event, raw_body=raw_body, source="whop")
+
+
+async def reconcile_verified_dispute(db: AsyncSession, result: VerifiedDisputeResolution) -> dict[str, Any]:
+    """Settle only independently authenticated provider facts, never a webhook status hint."""
+    if (result.outcome not in {"won", "lost"}
+            or not all(_identifier(v) for v in (result.company_id, result.payment_id, result.dispute_id))
+            or result.membership_id and not _identifier(result.membership_id)):
+        raise ValueError("Incomplete dispute resolution")
+    data = {"company_id": result.company_id, "payment_id": result.payment_id,
+            "id": result.dispute_id, "outcome": result.outcome}
+    if result.membership_id:
+        data["membership_id"] = result.membership_id
+    raw = json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
+    event = VerifiedWebhookEvent("resolution_" + hashlib.sha256(raw).hexdigest(),
+                                 int(datetime.now(UTC).timestamp()), "dispute." + result.outcome, data)
+    return await _apply_whop_billing_observation(db, event=event, raw_body=raw, source="dispute_readback")
+
+
+async def reconcile_whop_payment_receipt(db: AsyncSession, *, receipt: dict[str, Any]) -> dict[str, Any]:
+    """Reconcile an authenticated receipt read by a trusted operator. No webhook delivery is implied."""
+    fraction = refund_fraction(receipt)
+    if not fraction and (receipt.get("status") != "paid" or receipt.get("substatus") not in {"succeeded", "refunded"}):
+        raise ValueError("Whop receipt has no verified settlement.")
+    is_refund = whop_full_refund(receipt) or bool(fraction)
+    if receipt["substatus"] == "refunded" and not is_refund:
+        raise ValueError("Whop receipt does not prove a full refund.")
+    if not is_refund:
+        refunded = _money(receipt, "refunded_amount")
+        if refunded is None or refunded[0] != 0:
+            raise ValueError("Whop receipt does not prove an unreversed payment.")
+    payment = _identifier(receipt.get("id"))
+    if not payment.startswith("pay_"):
+        raise ValueError("Whop receipt has no supported payment identity.")
+    timestamp = datetime.fromisoformat(receipt["refunded_at"] if is_refund else receipt["paid_at"])
+    if timestamp.tzinfo is None:
+        raise ValueError("Whop settlement timestamp must include a timezone.")
+    kind = "payment.refunded" if is_refund else "payment.succeeded"
+    data = {key: receipt[key] for key in ("id", "account_id", "company_id", "plan_id", "variant_id", "membership_id",
+                                         "checkout_configuration_id", "subtotal", "currency", "paid_at",
+                                         "renewal_period_start", "renewal_period_end") if key in receipt}
+    for field in ("company", "account", "plan", "variant", "membership"):
+        if identity := _nested(receipt, field).get("id"):
+            data[field] = {"id": identity}
+    data["metadata"] = {key: val for key, val in _nested(receipt, "metadata").items()
+                        if key in {"crowdlens_link_nonce", "crowdlens_org_id", "crowdlens_user_id", "crowdlens_plan_slug"}}
+    if is_refund:
+        data["refund_status"] = "partial" if fraction else "full"
+    if fraction:
+        data["posted_cents"], data["original_cents"] = fraction
+    suffix = f":{fraction[0]}:{fraction[1]}" if fraction else ""
+    digest = hashlib.sha256(f"{kind}:{payment}{suffix}".encode()).hexdigest()
+    event = VerifiedWebhookEvent(f"readback_{digest}", int(timestamp.timestamp()), kind, data)
+    raw_body = json.dumps({"type": kind, "data": data}, sort_keys=True, separators=(",", ":")).encode()
+    return await _apply_whop_billing_observation(db, event=event, raw_body=raw_body, source="whop_api", settled_at=timestamp)
+
+
+async def _apply_whop_billing_observation(
+    db: AsyncSession, *, event: VerifiedWebhookEvent, raw_body: bytes, source: str, settled_at: datetime | None = None,
+) -> dict[str, Any]:
     payload_hash = hashlib.sha256(raw_body).hexdigest()
-
-    stmt = (
-        insert(BillingWebhookEvent)
-        .values(
-            webhook_id=event.webhook_id,
-            provider="whop",
-            event_type=event.event_type,
-            payload_hash=payload_hash,
-            status="processing",
-        )
-        .on_conflict_do_nothing(index_elements=["webhook_id"])
-    )
-    ins_res = await db.execute(stmt)
-    if ins_res.rowcount == 0:  # type: ignore[attr-defined]
-        return {"processed": False, "duplicate": True, "webhook_id": event.webhook_id}
-
+    inserted = await db.scalar(insert(BillingWebhookEvent).values(
+        webhook_id=event.webhook_id, provider=source, event_type=event.event_type,
+        payload_hash=payload_hash, status="processing",
+    ).on_conflict_do_nothing(index_elements=["webhook_id"]).returning(BillingWebhookEvent.webhook_id))
+    await db.execute(select(func.pg_advisory_xact_lock(_BILLING_LOCK)))
+    row = await db.get(BillingWebhookEvent, event.webhook_id, with_for_update=True)
+    assert row is not None
+    if inserted is None:
+        conflict = row.payload_hash != payload_hash or row.provider != source or row.event_type != event.event_type
+        # Only a trusted, identical readback can re-evaluate a pending observation.
+        if conflict or source not in {"whop_api", "dispute_readback"} or row.status != "pending_reconciliation":
+            return {"processed": False, "duplicate": True, "webhook_id": event.webhook_id,
+                    "conflicting_payload": conflict, "status": row.status}
     data = event.data
-    meta = dict(data.get("metadata") or {})
-    org_id: uuid.UUID | None = None
-    if meta.get("crowdlens_org_id"):
-        org_id = uuid.UUID(str(meta["crowdlens_org_id"]))
-    elif data.get("user", {}).get("id") or data.get("user_id"):
-        whop_uid = str(data.get("user", {}).get("id") or data.get("user_id"))
-        link_res = await db.execute(
-            select(WhopAccountLink).where(WhopAccountLink.whop_user_id == whop_uid)
+    meta = _nested(data, "metadata")
+    kind = event.event_type.lower()
+    settings = get_settings()
+
+    def finish(status: str) -> dict[str, Any]:
+        row.status = status
+        return {"processed": status in {"processed", "duplicate_economic_event"}, "duplicate": False,
+                "status": status, "event_type": kind}
+
+    merchant = _merchant_id(data)
+    if not settings.whop_company_id or merchant != settings.whop_company_id:
+        return finish("ignored_company_mismatch")
+
+    payment_id = _consistent_id(data.get("payment_id"), _nested(data, "payment").get("id"),
+                                data.get("id") if kind.startswith("payment.") else None)
+    membership_id = _consistent_id(data.get("membership_id"), _nested(data, "membership").get("id"),
+                                   data.get("id") if kind.startswith("membership.") else None)
+    plan_id = _consistent_id(data.get("plan_id"), data.get("variant_id"), _nested(data, "plan").get("id"),
+                             _nested(data, "variant").get("id"))
+    if None in (payment_id, membership_id, plan_id):
+        return finish("ignored_conflicting_identifiers")
+    row.payment_id = payment_id or None
+    sub = await db.scalar(select(Subscription).where(
+        Subscription.provider == "whop", Subscription.external_membership_id == membership_id,
+    )) if membership_id else None
+
+    # A created refund can still fail or be partial. Preserve it for reconciliation
+    # and require authoritative full-refund evidence before reversing credits.
+    if kind in {"refund.created", "refund.updated"}:
+        if data.get("status") in {"failed", "canceled", "cancelled"}:
+            return finish("ignored_failed_refund")
+        return finish("pending_reconciliation")
+
+    resolution = source == "dispute_readback" and kind in {"dispute.won", "dispute.lost"}
+    if kind.startswith("dispute.") and kind != "dispute.created" and not resolution:
+        return finish("pending_reconciliation")
+    if kind in {"payment.refunded", "dispute.created"} or resolution:
+        if not payment_id:
+            return finish("pending_reconciliation")
+        grant = await db.scalar(select(CreditLedgerEntry).where(CreditLedgerEntry.reference_id == f"whop_pay:{payment_id}"))
+        if grant is None or (sub is not None and sub.org_id != grant.org_id):
+            return finish("pending_reconciliation")
+        row.org_id = grant.org_id
+        if kind.startswith("dispute."):
+            case = _consistent_id(data.get("id"), data.get("dispute_id"))
+            if not case or (membership_id and sub is None):
+                return finish("pending_reconciliation")
+            digest = hashlib.sha256(json.dumps([merchant, case]).encode()).hexdigest()
+            await db.scalar(select(Organization.id).where(Organization.id == grant.org_id).with_for_update())
+            hold = (await db.execute(text("""
+                SELECT org_id,payment_id,membership_id,status FROM public.billing_dispute_holds
+                WHERE case_digest=:digest FOR UPDATE
+            """), {"digest": digest})).mappings().one_or_none()
+            if hold and (hold["org_id"], hold["payment_id"], hold["membership_id"]) != (
+                grant.org_id, payment_id, membership_id
+            ):
+                return finish("pending_reconciliation")
+            if kind == "dispute.created":
+                if hold:
+                    return finish("duplicate_economic_event")
+                await db.execute(text("""
+                    INSERT INTO public.billing_dispute_holds(case_digest,org_id,payment_id,membership_id,status)
+                    VALUES(:digest,:org,:payment,:membership,'open')
+                """), {"digest": digest, "org": grant.org_id, "payment": payment_id, "membership": membership_id})
+                return finish("processed")
+            if not hold:
+                return finish("pending_reconciliation")
+            if hold["status"] != "open":
+                return finish("duplicate_economic_event" if hold["status"] == data["outcome"] else "pending_reconciliation")
+            if grant.entry_type == "grant_subscription":
+                if sub is None or not await db.scalar(select(BillingWebhookEvent.webhook_id).where(
+                    BillingWebhookEvent.event_type == "payment.succeeded",
+                    BillingWebhookEvent.payment_id == payment_id, BillingWebhookEvent.org_id == grant.org_id,
+                    BillingWebhookEvent.status == "processed",
+                    BillingWebhookEvent.membership_digest == identity(merchant, membership_id),
+                ).limit(1)):
+                    return finish("pending_reconciliation")
+            elif membership_id or grant.entry_type != "grant_topup":
+                return finish("pending_reconciliation")
+            await db.execute(text("""
+                UPDATE public.billing_dispute_holds SET status=:decision, resolved_at=CURRENT_TIMESTAMP
+                WHERE case_digest=:digest AND status='open'
+            """), {"decision": data["outcome"], "digest": digest})
+            if kind == "dispute.won":
+                return finish("processed")
+        reversal = await db.scalar(select(CreditLedgerEntry.id).where(
+            CreditLedgerEntry.reference_id == f"whop_rev:{payment_id}",
+        ))
+        if reversal is not None:
+            return finish("duplicate_economic_event")
+        partial = kind == "payment.refunded" and data.get("refund_status") == "partial" and source == "whop_api"
+        if kind == "payment.refunded" and data.get("refund_status") != "full" and not partial:
+            return finish("pending_reconciliation")
+        prefix = "partial:" + hashlib.sha256(payment_id.encode()).hexdigest() + ":"
+        reversed_credits = -int(await db.scalar(select(func.coalesce(func.sum(CreditLedgerEntry.delta), 0)).where(
+            CreditLedgerEntry.org_id == grant.org_id, CreditLedgerEntry.entry_type == "partial_reversal",
+            CreditLedgerEntry.reference_id.startswith(prefix),
+        )))
+        target = grant.delta
+        if partial:
+            gross = data["original_cents"]
+            target = (grant.delta * data["posted_cents"] + gross - 1) // gross
+            if target <= reversed_credits:
+                return finish("duplicate_economic_event")
+        if not 0 <= reversed_credits <= target <= grant.delta:
+            raise ValueError("Reversal cannot reconcile with original grant")
+        await grant_credits(
+            db, org_id=grant.org_id, delta=reversed_credits - target,
+            entry_type="partial_reversal" if partial else "revoke_refund_dispute",
+            reference_id=f"{prefix}{target}" if partial else f"whop_rev:{payment_id}",
+            description="Cumulative payment reversal, rounded up to whole credits.",
         )
-        link = link_res.scalar_one_or_none()
-        if link:
-            org_id = link.org_id
-    elif data.get("membership_id"):
-        sub_res = await db.execute(
-            select(Subscription).where(Subscription.external_membership_id == str(data["membership_id"]))
-        )
-        sub = sub_res.scalar_one_or_none()
-        if sub:
-            org_id = sub.org_id
+        org = await db.get(Organization, grant.org_id)
+        if org and org.credit_debt:
+            for run in await db.scalars(select(Run).where(
+                Run.org_id == grant.org_id, Run.status.in_(("queued", "running"))
+            ).with_for_update()):
+                run.cancel_requested = True
+        if sub is not None and not partial:
+            sub.status = "revoked"
+            other_active = await db.scalar(select(Subscription.id).where(
+                Subscription.org_id == sub.org_id, Subscription.id != sub.id, Subscription.status == "active",
+            ).limit(1))
+            if other_active is None:
+                org = await db.get(Organization, grant.org_id)
+                assert org is not None
+                org.plan_slug = "instant_audit"
+        return finish("processed")
 
-    evt_row = (
-        await db.execute(select(BillingWebhookEvent).where(BillingWebhookEvent.webhook_id == event.webhook_id))
-    ).scalar_one()
-    evt_row.org_id = org_id
+    if kind == "payment.failed":
+        if sub is None:
+            return finish("pending_reconciliation")
+        row.org_id = sub.org_id
+        # No credit grant or immediate clawback. Preserve the paid interval for an existing member.
+        sub.metadata_json = {**(sub.metadata_json or {}), "payment_followup": "required"}
+        return finish("pending_reconciliation")
 
-    if org_id is None:
-        evt_row.status = "ignored_unlinked_org"
-        return {"processed": True, "duplicate": False, "status": "ignored_unlinked_org"}
+    if kind != "payment.succeeded":
+        facts = transition(kind, data, plan_id)
+        if membership_id and facts:
+            row.membership_digest = identity(merchant, membership_id)
+            row.transition_json = facts
+        if sub is None:
+            return finish("pending_reconciliation")
+        row.org_id = sub.org_id
+        if plan_id and plan_id != sub.external_plan_id:
+            return finish("pending_reconciliation")
+        if kind == "membership.activated" and sub.status == "active" and not facts:
+            # Acknowledges the already-linked state only. No extension or reactivation.
+            return finish("processed")
+        return finish(apply_transition(sub, facts) if facts else "pending_reconciliation")
 
-    plan_id = str(data.get("plan_id") or data.get("plan", {}).get("id") or "")
-    plan_slug, plan_cfg = _resolve_plan_by_whop_id(plan_id, meta.get("crowdlens_plan_slug"))
-    credits_qty = int(plan_cfg.get("credits", 0))
-    membership_id = str(data.get("membership_id") or data.get("id") or "")
-    payment_id = str(data.get("payment_id") or (data.get("id") if "payment" in event.event_type.lower() else "") or "")
+    if not payment_id or not plan_id:
+        return finish("pending_reconciliation")
+    # Match delayed deliveries by the complete economic binding. Payment ID alone
+    # is insufficient to reconcile conflicting plan, amount or checkout details.
+    amount = _money(data, "subtotal")
+    if amount:
+        binding = [merchant, payment_id, membership_id, plan_id, data.get("checkout_configuration_id"),
+                   str(amount[0].normalize()), amount[1],
+                   *[meta.get(k) for k in ("crowdlens_link_nonce", "crowdlens_org_id",
+                                           "crowdlens_user_id", "crowdlens_plan_slug")]]
+        row.transition_json = {"payment_digest": hashlib.sha256(
+            json.dumps(binding, separators=(",", ":"), sort_keys=True).encode()).hexdigest()}
+    prior_grant = await db.scalar(select(CreditLedgerEntry).where(CreditLedgerEntry.reference_id == f"whop_pay:{payment_id}"))
+    if prior_grant is not None:
+        row.org_id = prior_grant.org_id
+        return finish("duplicate_economic_event")
+    pending_refund = await db.scalar(select(BillingWebhookEvent.webhook_id).where(
+        BillingWebhookEvent.payment_id == payment_id,
+        BillingWebhookEvent.event_type.in_(("refund.created", "refund.updated", "payment.refunded", "dispute.created")),
+        BillingWebhookEvent.status == "pending_reconciliation",
+    ).limit(1))
+    if pending_refund is not None:
+        return finish("pending_reconciliation")
 
-    etype = event.event_type.lower()
-    if etype == "payment.succeeded":
-        # Grant credits strictly once per unique Whop payment_id (prevents double-grant across paired membership events)
-        pay_ref = f"whop_pay:{payment_id or event.webhook_id}"
-        already_granted = (
-            await db.execute(select(CreditLedgerEntry.id).where(CreditLedgerEntry.reference_id == pay_ref))
-        ).scalar_one_or_none()
-        if not already_granted and credits_qty > 0:
-            entry_kind = "grant_topup" if plan_cfg.get("billing_period") == "one_time" else "grant_subscription"
-            await grant_credits(
-                db,
-                org_id=org_id,
-                delta=credits_qty,
-                entry_type=entry_kind,
-                reference_id=pay_ref,
-                description=f"Whop payment succeeded ({plan_slug}: +{credits_qty} credits)",
-            )
-        if plan_cfg.get("billing_period") != "one_time":
-            org_res = await db.execute(select(Organization).where(Organization.id == org_id).with_for_update())
-            org = org_res.scalar_one()
-            org.plan_slug = plan_slug
-            if membership_id:
-                s_res = await db.execute(
-                    select(Subscription).where(Subscription.external_membership_id == membership_id)
-                )
-                sub = s_res.scalar_one_or_none()
-                if sub is None:
-                    db.add(
-                        Subscription(
-                            org_id=org_id,
-                            provider="whop",
-                            external_membership_id=membership_id,
-                            external_plan_id=plan_id or plan_slug,
-                            plan_slug=plan_slug,
-                            status="active",
-                            current_period_start=datetime.now(UTC),
-                            metadata_json=meta,
-                        )
-                    )
-                else:
-                    sub.status = "active"
-                    sub.plan_slug = plan_slug
-                    sub.cancel_at_period_end = False
+    nonce = _identifier(meta.get("crowdlens_link_nonce"))
+    intent = await db.get(BillingCheckoutIntent, hashlib.sha256(nonce.encode()).hexdigest()) if nonce else None
+    external_checkout_id = _identifier(data.get("checkout_configuration_id"))
+    if intent is not None and (
+        intent.plan_id != plan_id or (external_checkout_id and intent.checkout_id != external_checkout_id)
+        or (sub is not None and sub.org_id != intent.org_id)
+        or meta.get("crowdlens_org_id", str(intent.org_id)) != str(intent.org_id)
+        or meta.get("crowdlens_user_id", str(intent.user_id)) != str(intent.user_id)
+        or meta.get("crowdlens_plan_slug", intent.plan_slug) != intent.plan_slug
+    ):
+        return finish("ignored_checkout_mismatch")
+    if sub is not None:
+        if meta.get("crowdlens_org_id", str(sub.org_id)) != str(sub.org_id):
+            return finish("ignored_plan_or_org_mismatch")
+        if sub.external_plan_id != plan_id or sub.status != "active":
+            row.org_id = sub.org_id
+            return finish("pending_reconciliation")
+        org_id, plan_slug = sub.org_id, sub.plan_slug
+    elif (intent is not None and not intent.used_payment_id
+          and (settled_at or datetime.now(UTC)) < intent.expires_at):
+        org_id, plan_slug = intent.org_id, intent.plan_slug
+    else:
+        return finish("pending_reconciliation" if intent else "ignored_unlinked_checkout")
 
-    elif etype in {"membership.activated", "membership.went_valid"}:
-        # Update subscription/plan entitlement state ONLY (credits granted exclusively on payment.succeeded)
-        if membership_id:
-            s_res = await db.execute(
-                select(Subscription).where(Subscription.external_membership_id == membership_id)
-            )
-            sub = s_res.scalar_one_or_none()
-            if sub is None:
-                db.add(
-                    Subscription(
-                        org_id=org_id,
-                        provider="whop",
-                        external_membership_id=membership_id,
-                        external_plan_id=plan_id or plan_slug,
-                        plan_slug=plan_slug,
-                        status="active",
-                        current_period_start=datetime.now(UTC),
-                        metadata_json=meta,
-                    )
-                )
-            else:
-                sub.status = "active"
-                sub.plan_slug = plan_slug
-                sub.cancel_at_period_end = False
-        org_res = await db.execute(select(Organization).where(Organization.id == org_id).with_for_update())
-        org = org_res.scalar_one()
-        org.plan_slug = plan_slug
-
-    elif etype in {"membership.cancelled", "membership.cancel_at_period_end_changed"}:
-        if membership_id:
-            s_res = await db.execute(
-                select(Subscription).where(Subscription.external_membership_id == membership_id)
-            )
-            sub = s_res.scalar_one_or_none()
-            if sub:
-                sub.cancel_at_period_end = True
-                if etype == "membership.cancelled" and data.get("status") == "cancelled":
-                    sub.status = "cancelled"
-
-    elif etype in {"membership.deactivated", "membership.went_invalid", "payment.refunded", "dispute.created"}:
-        revoke_credits = credits_qty
-        if membership_id:
-            s_res = await db.execute(
-                select(Subscription).where(Subscription.external_membership_id == membership_id)
-            )
-            sub = s_res.scalar_one_or_none()
-            if sub:
-                sub.status = "revoked" if "refund" in etype or "dispute" in etype else "expired"
-                plans = get_settings().billing_plans
-                if sub.plan_slug in plans:
-                    revoke_credits = int(plans[sub.plan_slug].get("credits", revoke_credits))
-        if payment_id:
-            orig_entry = (
-                await db.execute(
-                    select(CreditLedgerEntry).where(CreditLedgerEntry.reference_id == f"whop_pay:{payment_id}")
-                )
-            ).scalar_one_or_none()
-            if orig_entry:
-                revoke_credits = abs(orig_entry.delta)
-
-        org_res = await db.execute(select(Organization).where(Organization.id == org_id).with_for_update())
-        org = org_res.scalar_one()
-        org.plan_slug = "instant_audit"
-        if ("refund" in etype or "dispute" in etype) and revoke_credits > 0:
-            await grant_credits(
-                db,
-                org_id=org_id,
-                delta=-revoke_credits,
-                entry_type="revoke_refund_dispute",
-                reference_id=f"whop_rev:{event.webhook_id}",
-                description=f"Revoked {revoke_credits} credits due to {etype}",
-            )
-
-    db.add(
-        AuditLog(
-            org_id=org_id,
-            action=f"billing.webhook.{etype}",
-            resource_type="subscription",
-            resource_id=membership_id or event.webhook_id,
-            details_json={"webhook_id": event.webhook_id, "plan_slug": plan_slug},
-        )
+    cfg = settings.billing_plans.get(plan_slug, {})
+    credits = int(cfg.get("credits", 0))
+    one_time = cfg.get("billing_period") == "one_time"
+    if cfg.get("whop_plan_id") != plan_id or credits <= 0 or not _matches_payment_amount(data, cfg):
+        return finish("pending_reconciliation")
+    if not one_time and not membership_id:
+        return finish("pending_reconciliation")
+    row.org_id = org_id
+    await grant_credits(
+        db, org_id=org_id, delta=credits, entry_type="grant_topup" if one_time else "grant_subscription",
+        reference_id=f"whop_pay:{payment_id}", description=f"Verified Whop payment for {plan_slug}.",
     )
-    evt_row.status = "processed"
-    return {"processed": True, "duplicate": False, "org_id": str(org_id), "event_type": etype}
+    if intent is not None and intent.used_payment_id is None:
+        intent.used_payment_id = payment_id
+    if not one_time:
+        row.membership_digest = identity(merchant, membership_id)
+        window = period(data) or period(_nested(data, "membership"))
+        if sub is None:
+            org = await db.get(Organization, org_id, with_for_update=True)
+            assert org is not None
+            org.plan_slug = plan_slug
+            sub = Subscription(
+                org_id=org_id, provider="whop", external_membership_id=membership_id, external_plan_id=plan_id,
+                plan_slug=plan_slug, status="active", current_period_start=window[0] if window else stamp(data.get("paid_at")),
+                current_period_end=window[1] if window else None, metadata_json={},
+            )
+            db.add(sub)
+        elif window and (not sub.current_period_start or sub.current_period_start <= window[0]):
+            sub.current_period_start, sub.current_period_end = window
+            sub.metadata_json = {**(sub.metadata_json or {}), "payment_followup": "settled"}
+        await drain_pending(db, merchant, sub)
+    if source == "whop_api" and row.transition_json:
+        from sqlalchemy import update
+        await db.execute(update(BillingWebhookEvent).where(
+            BillingWebhookEvent.provider == "whop",
+            BillingWebhookEvent.event_type == "payment.succeeded",
+            BillingWebhookEvent.payment_id == payment_id,
+            BillingWebhookEvent.transition_json == row.transition_json,
+            BillingWebhookEvent.status == "pending_reconciliation",
+            BillingWebhookEvent.org_id.is_(None) | (BillingWebhookEvent.org_id == org_id),
+        ).values(status="reconciled_from_receipt", org_id=org_id))
+    return finish("processed")

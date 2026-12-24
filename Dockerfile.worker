@@ -1,31 +1,41 @@
-FROM mcr.microsoft.com/playwright/python:v1.58.0-noble
+FROM docker.io/library/node:22-bookworm-slim AS engines
+WORKDIR /engine
+COPY packages/node-engines/package.json packages/node-engines/package-lock.json ./
+RUN npm ci --omit=dev
+
+FROM docker.io/library/python:3.13-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    NODE_ENV=production
+    NODE_ENV=production \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 
 WORKDIR /app
 
-# Install Node.js 22 LTS + Grafana k6 for axe-core, Lighthouse, and authorized load testing
-RUN apt-get update && apt-get install -y --no-install-recommends curl gnupg ca-certificates \
-    && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
-    && apt-get install -y --no-install-recommends nodejs \
+# Runtime tools. Browser versions are installed by the exact same Python package used at runtime.
+RUN apt-get update && apt-get install -y --no-install-recommends curl gnupg ca-certificates bubblewrap libatomic1 \
     && curl -fsSL https://dl.k6.io/key.gpg | gpg --dearmor -o /usr/share/keyrings/k6-archive-keyring.gpg \
     && echo "deb [signed-by=/usr/share/keyrings/k6-archive-keyring.gpg] https://dl.k6.io/deb stable main" > /etc/apt/sources.list.d/k6.list \
     && apt-get update && apt-get install -y --no-install-recommends k6 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY pyproject.toml README.md alembic.ini ./
+RUN python -c 'import tomllib; data = tomllib.load(open("pyproject.toml", "rb")); print("\n".join(data["project"]["dependencies"]))' > /tmp/crowdlens-requirements.txt \
+    && pip install --requirement /tmp/crowdlens-requirements.txt \
+    && python -m playwright install --with-deps chromium firefox webkit \
+    && rm -f /tmp/crowdlens-requirements.txt \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 crowdlens && useradd --uid 10001 --gid crowdlens --create-home crowdlens \
+    && install -d -m 0750 -o crowdlens -g crowdlens /app/artifacts
+
 COPY backend ./backend
 COPY packages/node-engines ./packages/node-engines
+COPY --from=engines /usr/local/bin/node /usr/local/bin/node
+COPY --from=engines /engine/node_modules ./packages/node-engines/node_modules
 
-RUN pip install --upgrade pip && pip install . \
-    && cd packages/node-engines && npm ci --omit=dev
+RUN pip install --no-deps .
 
-RUN groupadd --system cw && useradd --system --gid cw --create-home cw \
-    && chown -R cw:cw /app
+USER crowdlens
 
-USER cw
-
-CMD ["python", "-m", "backend.app.orchestrator.runner"]
+CMD ["python", "-m", "backend.app.orchestrator.worker"]

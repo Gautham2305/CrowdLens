@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
-import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -46,29 +45,29 @@ async def resolve_locator(page: Page, bundle: dict[str, Any]) -> Locator | None:
     """Resolve an element deterministically across 4 locator tiers."""
     test_id = str(bundle.get("test_id") or "").strip()
     if test_id:
-        loc = page.get_by_test_id(test_id).first
-        if await loc.count() > 0:
+        loc = page.get_by_test_id(test_id)
+        if await loc.count() == 1:
             return loc
 
     role = str(bundle.get("role") or "").strip()
     name = str(bundle.get("name") or "").strip()
     if role in {"button", "link", "textbox", "checkbox", "radio", "combobox", "tab", "menuitem"} and name:
         with contextlib.suppress(Exception):
-            loc = page.get_by_role(role, name=re.compile(re.escape(name[:40]), re.IGNORECASE)).first  # type: ignore[arg-type]
-            if await loc.count() > 0:
+            loc = page.get_by_role(role, name=name, exact=True)  # type: ignore[arg-type]
+            if await loc.count() == 1:
                 return loc
 
     if name:
         with contextlib.suppress(Exception):
-            loc = page.get_by_text(name[:40], exact=False).first
-            if await loc.count() > 0:
+            loc = page.get_by_text(name, exact=True)
+            if await loc.count() == 1:
                 return loc
 
     css = str(bundle.get("css") or "").strip()
     if css:
         with contextlib.suppress(Exception):
-            loc = page.locator(css).first
-            if await loc.count() > 0:
+            loc = page.locator(css)
+            if await loc.count() == 1:
                 return loc
 
     return None
@@ -88,6 +87,8 @@ async def replay_recorded_steps(
     entry_url: str,
     steps: list[RecordedStepAction],
     *,
+    authorized_click=None,
+    before_last_step=None,
     crash_recovery_mode: bool = False,
     in_flight_mutation_flag: bool = False,
 ) -> ReplayOutcome:
@@ -104,7 +105,9 @@ async def replay_recorded_steps(
 
     await page.goto(entry_url, wait_until="domcontentloaded", timeout=20000)
     executed = 0
-    for step in steps:
+    for index, step in enumerate(steps):
+        if before_last_step and index == len(steps) - 1:
+            before_last_step()
         if crash_recovery_mode and step.is_mutating and not step.mutation_completed:
             raise AmbiguousMutationError(
                 f"Step {step.step_index} ({step.action_type}) has unconfirmed mutation state; halting safely."
@@ -113,6 +116,9 @@ async def replay_recorded_steps(
         atype = step.action_type
         if atype == "navigate" and step.input_value:
             await page.goto(step.input_value, wait_until="domcontentloaded", timeout=20000)
+        elif atype == "click" and authorized_click is not None:
+            if not await authorized_click(step):
+                return ReplayOutcome(False, executed, "Observed click could not be reauthorized", page.url, "")
         elif atype == "click":
             loc = await resolve_locator(page, step.locator_bundle)
             if loc is None:

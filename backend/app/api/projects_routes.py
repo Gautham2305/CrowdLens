@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
+from urllib.parse import urlsplit
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.app.auth.service import AuthContext, get_current_auth, get_tenant_db_for_auth
+from backend.app.auth.service import AuthContext, get_current_auth, get_tenant_db_for_auth, require_workspace_manager
+from backend.app.billing.entitlements import require_access
+from backend.app.config import get_settings
 from backend.app.db.models import (
-    AuditLog,
     CredentialSet,
     DomainVerification,
     Environment,
@@ -23,7 +26,9 @@ from backend.app.db.models import (
     Project,
     ScheduledRun,
 )
+from backend.app.orchestrator.admission import get_run_environment
 from backend.app.orchestrator.queue import parse_simple_cron_next
+from backend.app.security.apg_diagnostic import APG_DISCOVERY, configured_apg_stages
 from backend.app.security.ssrf import SSRFBlockedError, validate_and_pin_url
 from backend.app.security.vault import compute_auth_context_hash, encrypt_extra_fields, encrypt_secret
 from backend.app.verification.service import (
@@ -31,7 +36,7 @@ from backend.app.verification.service import (
     normalize_target_host,
     sign_load_authorization,
     verify_domain_dns_txt,
-    verify_domain_meta_tag,
+    has_current_authority,
     verify_domain_well_known,
 )
 
@@ -45,14 +50,15 @@ class ProjectCreate(BaseModel):
 
 
 class EnvironmentCreate(BaseModel):
+    observe_read_paths: list[str] = Field(default_factory=list, max_length=256)
     name: str = Field(min_length=1, max_length=100)
     base_url: str
     mode: Literal["observe", "standard", "sandbox", "load"] = "observe"
-    allowed_third_party_origins: list[str] = Field(default_factory=list)
+    allowed_third_party_origins: list[str] = Field(default_factory=list, max_length=0)
 
 
 class VerifyInitRequest(BaseModel):
-    method: Literal["dns_txt", "well_known", "meta_tag"]
+    method: Literal["dns_txt", "well_known"]
 
 
 class SandboxAttestRequest(BaseModel):
@@ -91,6 +97,22 @@ class OrgSettingsUpdate(BaseModel):
     retention_days: int = Field(ge=7, le=365)
 
 
+async def _effective_access(db: AsyncSession, env: Environment) -> dict[str, Any]:
+    verified = await has_current_authority(db, env)
+    return {"mode": env.mode if verified else "observe", "is_verified": verified,
+            "is_sandbox_attested": verified and env.is_sandbox_attested}
+
+
+async def _retire_grants(db: AsyncSession, env: Environment) -> None:
+    env.mode = "observe"
+    env.is_sandbox_attested = False
+    env.sandbox_attestation_at = None
+    for grant in await db.scalars(select(LoadAuthorization).where(
+        LoadAuthorization.environment_id == env.id, LoadAuthorization.revoked_at.is_(None)).with_for_update()
+    ):
+        grant.revoked_at = datetime.now(UTC)
+
+
 @router.get("/projects")
 async def list_projects(
     auth: AuthContext = Depends(get_current_auth),
@@ -106,9 +128,7 @@ async def list_projects(
                 "name": e.name,
                 "base_url": e.base_url,
                 "origin_host": e.origin_host,
-                "mode": e.mode,
-                "is_verified": e.is_verified,
-                "is_sandbox_attested": e.is_sandbox_attested,
+                **await _effective_access(db, e),
             }
         )
     return [
@@ -127,11 +147,17 @@ async def list_projects(
 @router.post("/projects")
 async def create_project(
     body: ProjectCreate,
-    auth: AuthContext = Depends(get_current_auth),
+    auth: AuthContext = Depends(require_workspace_manager),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, Any]:
     try:
-        validate_and_pin_url(body.primary_url)
+        settings = get_settings()
+        if not (settings.live_validation_admission and settings.validation_apg_profile
+                and ((settings.validation_apg_switch_holdout or settings.validation_apg_layout_holdout
+                      or settings.validation_apg_wiki_workload or settings.validation_apg_playground_workload)
+                     and body.primary_url == APG_DISCOVERY
+                     or any(body.primary_url == entry for entry, _ in configured_apg_stages(settings)))):
+            await asyncio.to_thread(validate_and_pin_url, body.primary_url)
         host = normalize_target_host(body.primary_url)
     except (SSRFBlockedError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -184,10 +210,9 @@ async def get_project(
                 "name": e.name,
                 "base_url": e.base_url,
                 "origin_host": e.origin_host,
-                "mode": e.mode,
-                "is_verified": e.is_verified,
-                "is_sandbox_attested": e.is_sandbox_attested,
+                **await _effective_access(db, e),
                 "allowed_third_party_origins": e.allowed_third_party_origins,
+                "observe_read_paths": e.observe_read_paths,
             }
             for e in envs
         ],
@@ -198,15 +223,20 @@ async def get_project(
 async def create_environment(
     project_id: uuid.UUID,
     body: EnvironmentCreate,
-    auth: AuthContext = Depends(get_current_auth),
+    auth: AuthContext = Depends(require_workspace_manager),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, Any]:
     proj = (await db.execute(select(Project).where(Project.id == project_id))).scalar_one_or_none()
     if not proj:
         raise HTTPException(status_code=404, detail="Project not found")
     try:
-        validate_and_pin_url(body.base_url)
+        settings = get_settings()
+        if not (settings.live_validation_admission and settings.validation_apg_profile
+                and body.mode == "observe" and any(body.base_url == entry for entry, _ in configured_apg_stages(settings))):
+            await asyncio.to_thread(validate_and_pin_url, body.base_url)
         host = normalize_target_host(body.base_url)
+        from backend.app.browser.capabilities import approved_reads
+        approved_reads(body.base_url.strip(), body.observe_read_paths)
     except (SSRFBlockedError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -218,6 +248,7 @@ async def create_environment(
         origin_host=host,
         mode="observe",  # Always starts in observe until verified/attested
         allowed_third_party_origins=body.allowed_third_party_origins,
+        observe_read_paths=body.observe_read_paths,
     )
     db.add(env)
     await db.flush()
@@ -228,7 +259,7 @@ async def create_environment(
 async def init_domain_verification(
     env_id: uuid.UUID,
     body: VerifyInitRequest,
-    auth: AuthContext = Depends(get_current_auth),
+    auth: AuthContext = Depends(require_workspace_manager),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, Any]:
     env = (await db.execute(select(Environment).where(Environment.id == env_id))).scalar_one_or_none()
@@ -248,10 +279,10 @@ async def init_domain_verification(
     await db.flush()
 
     hostname_only = env.origin_host.split(":", 1)[0]
+    origin = urlsplit(env.base_url)
     instructions = {
         "dns_txt": f"Add TXT record at _crowdlens-verify.{hostname_only} with value: {token}",
-        "well_known": f"Serve plain text at {env.base_url.rstrip('/')}/.well-known/crowdlens-verification.txt containing: {token}",
-        "meta_tag": f'Add <meta name="crowdlens-verification" content="{token}"> in <head> of {env.base_url}',
+        "well_known": f"Serve plain text at {origin.scheme}://{origin.netloc}/.well-known/crowdlens-verification.txt containing: {token}",
     }[body.method]
     return {"verification_id": str(ver.id), "method": body.method, "token": token, "instructions": instructions}
 
@@ -260,52 +291,76 @@ async def init_domain_verification(
 async def check_domain_verification(
     env_id: uuid.UUID,
     verification_id: uuid.UUID,
-    auth: AuthContext = Depends(get_current_auth),
+    auth: AuthContext = Depends(require_workspace_manager),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, Any]:
-    env = (await db.execute(select(Environment).where(Environment.id == env_id))).scalar_one_or_none()
+    env = await db.get(Environment, env_id, with_for_update=True)
     ver = (
         await db.execute(
             select(DomainVerification).where(
                 DomainVerification.id == verification_id, DomainVerification.environment_id == env_id
-            )
+            ).with_for_update()
         )
     ).scalar_one_or_none()
     if not env or not ver:
         raise HTTPException(status_code=404, detail="Verification record not found")
 
+    if (ver.target_host != env.origin_host or ver.status != "pending"
+            or ver.created_at <= datetime.now(UTC) - timedelta(hours=24)):
+        raise HTTPException(status_code=409, detail="Request a fresh ownership challenge.")
     if ver.method == "dns_txt":
         ok, detail = await verify_domain_dns_txt(ver.target_host, ver.token)
     elif ver.method == "well_known":
         ok, detail = await verify_domain_well_known(env.base_url, ver.token)
     else:
-        ok, detail = await verify_domain_meta_tag(env.base_url, ver.token)
+        raise HTTPException(status_code=403, detail="Use DNS or the well-known origin file.")
 
     if ok:
+        # A lapse in ownership must not revive an old sandbox or load grant.
+        if not await has_current_authority(db, env):
+            await _retire_grants(db, env)
         ver.status = "verified"
         ver.verified_at = datetime.now(UTC)
         ver.last_error = None
         env.is_verified = True
-        if env.mode == "observe":
-            env.mode = "standard"
     else:
         ver.status = "failed"
         ver.last_error = detail
 
-    return {"verified": ok, "status": ver.status, "detail": detail, "environment_mode": env.mode}
+    return {"verified": ok, "status": ver.status, "detail": detail,
+            "environment_mode": (await _effective_access(db, env))["mode"]}
+
+
+@router.delete("/environments/{env_id}/verification")
+async def revoke_verification(
+    env_id: uuid.UUID, auth: AuthContext = Depends(require_workspace_manager),
+    db: AsyncSession = Depends(get_tenant_db_for_auth),
+) -> dict[str, bool]:
+    env = await db.get(Environment, env_id, with_for_update=True)
+    if not env or env.org_id != auth.org.id:
+        raise HTTPException(status_code=404, detail="Environment not found")
+    env.is_verified = False
+    await _retire_grants(db, env)
+    for proof in await db.scalars(select(DomainVerification).where(
+        DomainVerification.environment_id == env_id).with_for_update()
+    ):
+        proof.status = "revoked"
+    await db.execute(text("SELECT public.cl_authority_event(:session, :env, NULL)"),
+                     {"session": auth.session_id, "env": env_id})
+    return {"revoked": True}
 
 
 @router.post("/environments/{env_id}/sandbox-attest")
 async def attest_sandbox_environment(
     env_id: uuid.UUID,
     body: SandboxAttestRequest,
-    auth: AuthContext = Depends(get_current_auth),
+    auth: AuthContext = Depends(require_workspace_manager),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, Any]:
-    env = (await db.execute(select(Environment).where(Environment.id == env_id))).scalar_one_or_none()
+    env = await db.get(Environment, env_id, with_for_update=True)
     if not env:
         raise HTTPException(status_code=404, detail="Environment not found")
-    if not env.is_verified:
+    if not await has_current_authority(db, env):
         raise HTTPException(status_code=403, detail="Domain ownership verification required before Sandbox Attestation.")
     if not body.confirmed_non_production:
         raise HTTPException(status_code=400, detail="Must explicitly confirm environment is non-production.")
@@ -313,16 +368,8 @@ async def attest_sandbox_environment(
     env.is_sandbox_attested = True
     env.sandbox_attestation_at = datetime.now(UTC)
     env.mode = "sandbox"
-    db.add(
-        AuditLog(
-            org_id=auth.org.id,
-            user_id=auth.user.id,
-            action="environment.sandbox_attested",
-            resource_type="environment",
-            resource_id=str(env.id),
-            details_json={"statement": body.attestation_statement},
-        )
-    )
+    await db.execute(text("SELECT public.cl_authority_event(:session, :env, :statement)"),
+                     {"session": auth.session_id, "env": env_id, "statement": body.attestation_statement})
     return {"is_sandbox_attested": True, "mode": env.mode}
 
 
@@ -330,13 +377,13 @@ async def attest_sandbox_environment(
 async def create_load_authorization(
     env_id: uuid.UUID,
     body: LoadAuthCreateRequest,
-    auth: AuthContext = Depends(get_current_auth),
+    auth: AuthContext = Depends(require_workspace_manager),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, Any]:
     env = (await db.execute(select(Environment).where(Environment.id == env_id))).scalar_one_or_none()
     if not env:
         raise HTTPException(status_code=404, detail="Environment not found")
-    if not env.is_verified or not env.is_sandbox_attested:
+    if not await has_current_authority(db, env) or not env.is_sandbox_attested:
         raise HTTPException(
             status_code=403,
             detail="Load testing requires both Domain Ownership Verification and Sandbox Attestation.",
@@ -403,13 +450,13 @@ async def list_credentials(
 async def create_credential(
     env_id: uuid.UUID,
     body: CredentialCreateRequest,
-    auth: AuthContext = Depends(get_current_auth),
+    auth: AuthContext = Depends(require_workspace_manager),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, Any]:
     env = (await db.execute(select(Environment).where(Environment.id == env_id))).scalar_one_or_none()
     if not env:
         raise HTTPException(status_code=404, detail="Environment not found")
-    if not env.is_verified:
+    if not await has_current_authority(db, env):
         raise HTTPException(status_code=403, detail="Verify domain ownership before storing authenticated credentials.")
 
     cred = CredentialSet(
@@ -431,7 +478,7 @@ async def create_credential(
 async def delete_credential(
     env_id: uuid.UUID,
     cred_id: uuid.UUID,
-    auth: AuthContext = Depends(get_current_auth),
+    auth: AuthContext = Depends(require_workspace_manager),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, bool]:
     await db.execute(
@@ -464,16 +511,22 @@ async def list_schedules(
 async def create_schedule(
     project_id: uuid.UUID,
     body: ScheduleCreateRequest,
-    auth: AuthContext = Depends(get_current_auth),
+    auth: AuthContext = Depends(require_workspace_manager),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, Any]:
+    await get_run_environment(db, org_id=auth.org.id, environment_id=body.environment_id, project_id=project_id)
+    await require_access(db, auth.org.id, body.agent_count, scheduled=True)
+    try:
+        next_run = parse_simple_cron_next(body.cron_expr)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     sched = ScheduledRun(
         org_id=auth.org.id,
         project_id=project_id,
         environment_id=body.environment_id,
         cron_expr=body.cron_expr,
         agent_count=body.agent_count,
-        next_run_at=parse_simple_cron_next(body.cron_expr),
+        next_run_at=next_run,
     )
     db.add(sched)
     await db.flush()
@@ -486,7 +539,7 @@ async def list_webhooks(
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> list[dict[str, Any]]:
-    rows = (await db.execute(select(OutboundWebhook))).scalars().all()
+    rows = (await db.execute(select(OutboundWebhook).where(OutboundWebhook.project_id == project_id))).scalars().all()
     return [{"id": str(w.id), "url": w.url, "events": w.events, "enabled": w.enabled} for w in rows]
 
 
@@ -494,14 +547,20 @@ async def list_webhooks(
 async def create_webhook(
     project_id: uuid.UUID,
     body: WebhookCreateRequest,
-    auth: AuthContext = Depends(get_current_auth),
+    auth: AuthContext = Depends(require_workspace_manager),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, Any]:
+    project = await db.get(Project, project_id)
+    if project is None or project.org_id != auth.org.id:
+        raise HTTPException(status_code=404, detail="Project not found")
+    if urlsplit(body.url).scheme != "https":
+        raise HTTPException(status_code=422, detail="An HTTPS destination is required.")
     try:
-        validate_and_pin_url(body.url)
+        await asyncio.to_thread(validate_and_pin_url, body.url)
     except SSRFBlockedError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     wh = OutboundWebhook(
+        project_id=project_id,
         org_id=auth.org.id,
         url=body.url,
         secret_hmac=encrypt_secret(auth.org.id, body.secret_hmac),
@@ -512,14 +571,24 @@ async def create_webhook(
     return {"id": str(wh.id), "url": wh.url}
 
 
+@router.delete("/projects/{project_id}/webhooks/{hook_id}")
+async def revoke_webhook(
+    project_id: uuid.UUID, hook_id: uuid.UUID, auth: AuthContext = Depends(require_workspace_manager),
+    db: AsyncSession = Depends(get_tenant_db_for_auth),
+) -> dict[str, bool]:
+    hook = await db.get(OutboundWebhook, hook_id, with_for_update=True)
+    if not hook or hook.org_id != auth.org.id or hook.project_id != project_id:
+        raise HTTPException(status_code=404, detail="Webhook not found")
+    hook.enabled = False
+    return {"revoked": True}
+
+
 @router.patch("/settings/organization")
 async def update_org_settings(
     body: OrgSettingsUpdate,
-    auth: AuthContext = Depends(get_current_auth),
+    auth: AuthContext = Depends(require_workspace_manager),
+    db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, int]:
-    from backend.app.db.session import get_admin_session
-
-    async with get_admin_session() as db:
-        org = (await db.execute(select(Organization).where(Organization.id == auth.org.id))).scalar_one()
-        org.retention_days = body.retention_days
+    org = (await db.execute(select(Organization).where(Organization.id == auth.org.id))).scalar_one()
+    org.retention_days = body.retention_days
     return {"retention_days": body.retention_days}

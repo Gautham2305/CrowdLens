@@ -1,11 +1,26 @@
-# CrowdLens Commercial VPS Production Stack (Hetzner / DigitalOcean / Linode + Caddy Auto-HTTPS + Cloudflare R2)
+# CrowdLens production packaging. Supply an explicit environment file when staging.
+x-runtime-environment: &runtime-environment
+  INFERENCE_MICROS_PER_CREDIT: ${INFERENCE_MICROS_PER_CREDIT:-0}
+  MAX_RUN_COST_USD: ${MAX_RUN_COST_USD:-4.50}
+  MAX_EXPERIMENT_BUDGET_USD: ${MAX_EXPERIMENT_BUDGET_USD:-20.0}
+  MAX_WORKSPACE_COST_USD: ${MAX_WORKSPACE_COST_USD:-20.0}
+  APP_ENV: production
+  APP_BASE_URL: ${APP_BASE_URL:?Set APP_BASE_URL}
+  API_BASE_URL: ${API_BASE_URL:?Set API_BASE_URL}
+  DATABASE_URL: ${DATABASE_URL:?Set the tenant role DSN}
+  DATABASE_ADMIN_URL: ${DATABASE_ADMIN_URL:?Set the control role DSN}
+  VAULT_MASTER_KEY: ${VAULT_MASTER_KEY:?Set the vault key}
+  MANIFEST_SIGNING_KEY: ${MANIFEST_SIGNING_KEY:?Set the manifest key}
+  ARTIFACTS_DIR: /app/artifacts
+  STORAGE_BACKEND: local
+
 services:
   caddy:
-    image: caddy:2.9-alpine
+    image: docker.io/library/caddy:2.9-alpine
     restart: unless-stopped
     ports:
-      - "80:80"
-      - "443:443"
+      - "${CROWDLENS_BIND_IP:-127.0.0.1}:80:80"
+      - "${CROWDLENS_BIND_IP:-127.0.0.1}:443:443"
     environment:
       CROWDLENS_DOMAIN: ${CROWDLENS_DOMAIN}
     volumes:
@@ -17,32 +32,63 @@ services:
       - web
 
   postgres:
-    image: postgres:16-alpine
+    image: docker.io/library/postgres:16-alpine
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_ADMIN_USER:-crowdlens_admin}
-      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD}
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?Set the schema owner database password}
       POSTGRES_DB: ${POSTGRES_DB:-crowdlens}
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:?Set the tenant database password}
+      POSTGRES_CONTROL_PASSWORD: ${POSTGRES_CONTROL_PASSWORD:?Set the control database password}
     volumes:
       - pgdata_prod:/var/lib/postgresql/data
+      - ./deploy/postgres-roles.sql:/docker-entrypoint-initdb.d/10-crowdlens-roles.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_ADMIN_USER:-crowdlens_admin} -d ${POSTGRES_DB:-crowdlens}"]
       interval: 10s
       timeout: 5s
       retries: 10
 
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      DATABASE_ADMIN_URL: ${MIGRATION_DATABASE_URL:?Set the schema owner DSN}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+
   api:
     build:
       context: .
       dockerfile: Dockerfile.backend
     restart: unless-stopped
-    env_file: .env
     environment:
-      APP_ENV: production
-      STORAGE_BACKEND: ${STORAGE_BACKEND:-r2}
+      <<: *runtime-environment
+      SERVICE_ROLE: api
+      SESSION_SECRET: ${SESSION_SECRET:?Set the session key}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:?Set the Google client ID}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:?Set the Google client secret}
+      WHOP_API_KEY: ${WHOP_API_KEY:?Set the Whop API key}
+      WHOP_WEBHOOK_SECRET: ${WHOP_WEBHOOK_SECRET:?Set the Whop webhook secret}
+      WHOP_COMPANY_ID: ${WHOP_COMPANY_ID:?Set the Whop company ID}
+      WHOP_PLAN_MAP_JSON: ${WHOP_PLAN_MAP_JSON:?Set Whop plan mappings}
+      WHOP_ENV: ${WHOP_ENV:?Explicitly select sandbox for private fixtures or production for commercial use}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=3).close()"]
+      interval: 10s
+      timeout: 4s
+      retries: 3
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     read_only: true
     tmpfs:
       - /tmp:size=256m,noexec,nosuid
@@ -53,21 +99,37 @@ services:
     pids_limit: 256
     mem_limit: 1536m
     volumes:
-      - artifacts_prod:/app/artifacts
+      - artifacts_prod:/app/artifacts:ro
 
   browser-worker:
     build:
       context: .
       dockerfile: Dockerfile.worker
+    stop_grace_period: 140s
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,time,sys; sys.exit(int(time.time()-os.stat('/tmp/crowdlens-worker-alive').st_mtime > 30))"]
+      interval: 10s
+      timeout: 4s
+      retries: 3
+      start_period: 45s
     restart: unless-stopped
-    env_file: .env
+    init: true
     environment:
-      APP_ENV: production
-      MAX_CONCURRENT_BROWSERS: ${MAX_CONCURRENT_BROWSERS:-4}
-      STORAGE_BACKEND: ${STORAGE_BACKEND:-r2}
+      <<: *runtime-environment
+      SERVICE_ROLE: worker
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      LIVE_VALIDATION_ADMISSION: ${LIVE_VALIDATION_ADMISSION:-false}
+      VALIDATION_HISTORICAL_EXPOSURE_MICROS: ${VALIDATION_HISTORICAL_EXPOSURE_MICROS:-175713}
+      MAX_EXPERIMENT_BUDGET_USD: ${MAX_EXPERIMENT_BUDGET_USD:-20.0}
+      MAX_WORKSPACE_COST_USD: ${MAX_WORKSPACE_COST_USD:-20.0}
+      MAX_CONCURRENT_BROWSERS: ${MAX_CONCURRENT_BROWSERS:-1}
+      INFERENCE_LAYOUT_MAPS: ${INFERENCE_LAYOUT_MAPS:-false}
+      K6_BINARY_PATH: /usr/bin/k6
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     read_only: true
     tmpfs:
       - /tmp:size=1024m,nosuid
@@ -76,6 +138,7 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+      - "seccomp=${TARGET_SECCOMP_PROFILE:?Set the verified namespace-capable seccomp profile path}"
     pids_limit: 256
     mem_limit: 4g
     volumes:
@@ -88,7 +151,7 @@ services:
     restart: unless-stopped
     environment:
       NODE_ENV: production
-      API_PROXY_TARGET: http://api:8000
+      BACKEND_INTERNAL_URL: http://api:8000
     depends_on:
       - api
     read_only: true

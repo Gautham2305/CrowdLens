@@ -9,8 +9,10 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import func, select
 
 from backend.app.auth.service import AuthContext, require_admin
+from backend.app.billing.economics import recent_costs
 from backend.app.config import get_settings
 from backend.app.db.models import (
+    BillingWebhookEvent,
     DurableJob,
     LLMSpendLedger,
     Organization,
@@ -23,6 +25,19 @@ from backend.app.orchestrator.queue import get_job_queue
 from backend.app.security.egress_proxy import get_global_egress_proxy
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
+
+
+@router.get("/billing/pending")
+async def pending_events(_admin: AuthContext = Depends(require_admin), offset: int = 0) -> dict[str, Any]:
+    if not 0 <= offset <= 1_000_000:
+        raise HTTPException(422, "Invalid page offset")
+    async with get_admin_session() as db:
+        rows = list(await db.scalars(select(BillingWebhookEvent).where(
+            BillingWebhookEvent.status == "pending_reconciliation"
+        ).order_by(BillingWebhookEvent.received_at, BillingWebhookEvent.webhook_id).offset(offset).limit(51)))
+        return {"events": [{"type": r.event_type, "received": r.received_at.isoformat(),
+                            "payment_id": r.payment_id, "workspace": r.org_id} for r in rows[:50]],
+                "next_offset": offset + 50 if len(rows) > 50 else None}
 
 
 @router.get("/overview")
@@ -56,6 +71,7 @@ async def admin_overview(_admin: AuthContext = Depends(require_admin)) -> dict[s
         recent_runs = (
             await db.execute(select(Run).order_by(Run.created_at.desc()).limit(25))
         ).scalars().all()
+        economics = await recent_costs(db, recent_runs)
 
     return {
         "metrics": {
@@ -89,6 +105,7 @@ async def admin_overview(_admin: AuthContext = Depends(require_admin)) -> dict[s
                 "mode": r.mode,
                 "agent_count": r.agent_count,
                 "actual_cost_usd": float(r.actual_cost_usd),
+                "attempt_economics": economics.get(r.id),
                 "created_at": r.created_at.isoformat(),
             }
             for r in recent_runs
@@ -101,12 +118,18 @@ async def admin_retry_job(
     job_id: uuid.UUID, _admin: AuthContext = Depends(require_admin)
 ) -> dict[str, bool]:
     async with get_admin_session() as db:
-        job = (await db.execute(select(DurableJob).where(DurableJob.id == job_id))).scalar_one_or_none()
+        job = await db.get(DurableJob, job_id, with_for_update=True)
         if not job:
             raise HTTPException(status_code=404, detail="Job not found")
+        if job.status != "failed":
+            raise HTTPException(status_code=409, detail="Only a failed job can be retried.")
+        if job.job_type == "execute_run":
+            raise HTTPException(status_code=409, detail="Submit a new funded run for another execution.")
         job.status = "pending"
         job.attempts = 0
         job.last_error = None
+        job.locked_by = None
+        job.lease_expires_at = None
     return {"requeued": True}
 
 
@@ -114,7 +137,11 @@ async def admin_retry_job(
 async def admin_emergency_kill(
     run_id: uuid.UUID, _admin: AuthContext = Depends(require_admin)
 ) -> dict[str, bool]:
+    result = await get_job_queue().request_run_cancellation(run_id)
+    if result == "missing":
+        raise HTTPException(status_code=404, detail="Run not found")
+    if result == "terminal":
+        raise HTTPException(status_code=409, detail="Run already terminal")
     proxy = await get_global_egress_proxy()
     proxy.abort_run(str(run_id))
-    await get_job_queue().request_run_cancellation(run_id)
-    return {"killed": True}
+    return {"cancel_requested": True, "killed": result == "cancelled"}

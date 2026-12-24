@@ -6,11 +6,13 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import time
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import httpx
+import jwt
 from fastapi import HTTPException
 
 from backend.app.billing.provider import CheckoutSessionResult, VerifiedWebhookEvent
@@ -140,10 +142,10 @@ class WhopBillingProvider:
                 detail="WHOP_COMPANY_ID is not configured in .env.",
             )
 
-        body = {
-            "company_id": self.settings.whop_company_id,
-            "plan_id": whop_plan_id,
-            "redirect_url": return_url,
+        body: dict[str, Any] = {
+            "account_id": self.settings.whop_company_id,
+            "variant_id": whop_plan_id,
+            "mode": "payment",
             "metadata": {
                 "crowdlens_org_id": org_id,
                 "crowdlens_user_id": user_id,
@@ -152,6 +154,13 @@ class WhopBillingProvider:
                 "customer_email": customer_email,
             },
         }
+        redirect = urlsplit(return_url)
+        loopback = redirect.hostname in {"localhost", "127.0.0.1", "::1"}
+        # Whop rejects loopback redirect URLs even when they use HTTPS.
+        if self.settings.whop_env != "sandbox" or not loopback:
+            if redirect.scheme != "https" or not redirect.hostname or redirect.username or redirect.password:
+                raise HTTPException(status_code=503, detail="Whop checkout requires an HTTPS application return URL.")
+            body["redirect_url"] = return_url
         async with httpx.AsyncClient(timeout=15.0) as client:
             resp = await client.post(
                 f"{self.settings.whop_base_url}/checkout_configurations",
@@ -161,7 +170,7 @@ class WhopBillingProvider:
             if resp.status_code not in {200, 201}:
                 raise HTTPException(
                     status_code=502,
-                    detail=f"Whop checkout configuration failed ({resp.status_code}): {resp.text}",
+                    detail=f"Whop checkout configuration failed ({resp.status_code}).",
                 )
             data = resp.json()
 
@@ -174,30 +183,50 @@ class WhopBillingProvider:
         )
 
     async def cancel_subscription(self, external_membership_id: str) -> dict[str, Any]:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.post(
-                f"{self.settings.whop_base_url}/memberships/{external_membership_id}/cancel",
+        if not re.fullmatch(r"mem_[A-Za-z0-9]+", external_membership_id):
+            raise ValueError("Invalid Whop membership identity.")
+        async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
+            resp = await client.patch(
+                f"{self.settings.whop_base_url}/memberships/{external_membership_id}",
                 headers=self._headers(),
-                json={"cancellation_mode": "at_period_end"},
+                json={"cancel_at_period_end": True},
             )
             if resp.status_code not in {200, 201, 204}:
                 raise HTTPException(
                     status_code=502,
-                    detail=f"Whop membership cancel failed ({resp.status_code}): {resp.text}",
+                    detail=f"Whop membership cancel failed ({resp.status_code}).",
                 )
             return resp.json() if resp.content else {"status": "cancel_at_period_end"}
 
+    async def retrieve_payment(self, external_payment_id: str) -> dict[str, Any]:
+        if not re.fullmatch(r"pay_[A-Za-z0-9]+", external_payment_id):
+            raise ValueError("Invalid Whop payment identity.")
+        async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
+            response = await client.get(
+                f"{self.settings.whop_base_url}/payments/{external_payment_id}", headers=self._headers(),
+                params={"account_id": self.settings.whop_company_id},
+            )
+            if not response.is_success:
+                raise HTTPException(status_code=502, detail=f"Whop payment retrieval failed ({response.status_code}).")
+            receipt = response.json()
+        if not isinstance(receipt, dict) or receipt.get("id") != external_payment_id:
+            raise HTTPException(status_code=502, detail="Whop returned the wrong payment identity.")
+        return receipt
+
     async def refund_payment(self, external_payment_id: str, reason: str = "") -> dict[str, Any]:
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        if not re.fullmatch(r"pay_[A-Za-z0-9]+", external_payment_id):
+            raise ValueError("Invalid Whop payment identity.")
+        body = {"metadata": {"crowdlens_reason": reason[:200]}} if reason else {}
+        async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
             resp = await client.post(
                 f"{self.settings.whop_base_url}/payments/{external_payment_id}/refund",
                 headers=self._headers(),
-                json={"reason": reason or "Customer requested refund"},
+                json=body,
             )
             if resp.status_code not in {200, 201}:
                 raise HTTPException(
                     status_code=502,
-                    detail=f"Whop refund failed ({resp.status_code}): {resp.text}",
+                    detail=f"Whop refund failed ({resp.status_code}).",
                 )
             return resp.json()
 
@@ -228,7 +257,7 @@ class WhopBillingProvider:
                 },
             )
             if resp.status_code != 200:
-                raise HTTPException(status_code=401, detail=f"Whop OAuth exchange failed: {resp.text}")
+                raise HTTPException(status_code=401, detail="Whop OAuth exchange failed.")
             tok = resp.json()
             me_resp = await client.get(
                 f"{self.settings.whop_base_url}/me",
@@ -238,20 +267,25 @@ class WhopBillingProvider:
             return {"tokens": tok, "profile": me_resp.json()}
 
     async def verify_marketplace_user_token(self, whop_user_token: str) -> dict[str, Any]:
-        """Verify Whop Marketplace app-view JWT/token passed inside Whop iframe or header."""
-        if not self.settings.whop_app_id:
-            raise HTTPException(status_code=503, detail="WHOP_APP_ID not configured.")
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(
-                f"{self.settings.whop_base_url}/me",
-                headers={
-                    "Authorization": f"Bearer {whop_user_token}",
-                    "Api-Version-Date": self.settings.whop_api_version_date,
-                },
+        settings = self.settings
+        if not (settings.whop_app_id and settings.whop_token_issuer and settings.whop_token_public_key):
+            raise HTTPException(status_code=503, detail="Marketplace sign-in is unavailable.")
+        try:
+            claims = jwt.decode(
+                whop_user_token, settings.whop_token_public_key, algorithms=["ES256", "RS256"],
+                audience=settings.whop_app_id, issuer=settings.whop_token_issuer,
+                options={"require": ["exp", "iat", "iss", "aud", "sub"], "strict_aud": True},
             )
-            if resp.status_code != 200:
-                raise HTTPException(status_code=401, detail="Invalid Whop marketplace user token")
-            return resp.json()
+        except (jwt.PyJWTError, ValueError, TypeError) as exc:
+            raise HTTPException(status_code=401, detail="Invalid marketplace identity.") from exc
+        if (not isinstance(claims["sub"], str) or not claims["sub"].strip()
+                or claims["sub"].strip() != claims["sub"] or len(claims["sub"]) > 128
+                or not claims["sub"].isprintable()
+                or type(claims["iat"]) is not int or type(claims["exp"]) is not int
+                or claims["iat"] >= claims["exp"]
+                or claims.get("azp", settings.whop_app_id) != settings.whop_app_id):
+            raise HTTPException(status_code=401, detail="Missing marketplace identity.")
+        return {"id": claims["sub"]}
 
     def verify_and_parse_webhook(
         self,

@@ -8,10 +8,26 @@ from typing import Any
 from urllib.parse import urlparse
 
 from backend.app.agent.runtime import CandidateFinding
+from backend.app.browser.network import usable_document
 from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
+from backend.app.config import get_settings
+from backend.app.security.http_client import http_origin
 from backend.app.security.policy_gate import EnvironmentMode
+from backend.app.security.ssrf import is_proving_ground_allowed
 
 PRICE_REGEX = re.compile(r"\$\s*(\d+(?:\.\d{2})?)")
+
+
+def passive_offer_checks(states):
+    """Compare prices explicitly attached to the same SKU and currency on observed documents."""
+    observations = {}
+    for state in states:
+        for offer in state.get("offers", []):
+            identity = (offer["sku"], offer["currency"])
+            observations.setdefault(identity, set()).add((state["url"], offer["price"]))
+    return [{"sku": sku, "currency": currency, "observations": sorted(values),
+             "different_amounts": len({float(price) for _, price in values}) > 1}
+            for (sku, currency), values in observations.items()]
 
 
 async def run_payments_engine(
@@ -27,13 +43,20 @@ async def run_payments_engine(
     HARD GUARD: Strictly refuses card input if live payment mode is detected OR mode != 'sandbox'.
     """
     parsed = urlparse(entry_url)
+    origin = http_origin(entry_url)
+    controlled_fixture = (
+        mode == "sandbox" and get_settings().app_env == "test"
+        and is_proving_ground_allowed(origin[1], origin[2])
+        and not fingerprint.get("live_payment_detected")
+    )
     primary_host = (
         f"{parsed.hostname}:{parsed.port}" if parsed.port else (parsed.hostname or "")
     ).lower()
     pool = get_browser_pool()
     findings: list[CandidateFinding] = []
     meta: dict[str, Any] = {
-        "sandbox_verified": bool(fingerprint.get("payment_sandbox_verified")),
+        "sandbox_verified": controlled_fixture,
+        "active_workload_allowed": controlled_fixture,
         "live_payment_detected": bool(fingerprint.get("live_payment_detected")),
         "card_entry_executed": False,
         "displayed_prices": [],
@@ -47,6 +70,7 @@ async def run_payments_engine(
 
     spec = BrowserSessionSpec(
         run_id=run_id,
+        read_only=not controlled_fixture,
         session_id=f"det_pay_{run_id[:6]}",
         allowed_primary_hosts={primary_host, (parsed.hostname or "").lower()},
         record_har=False,
@@ -59,29 +83,33 @@ async def run_payments_engine(
         # 1. Read-only price extraction from pricing pages
         for purl in pricing_urls[:3]:
             with contextlib.suppress(Exception):
-                await page.goto(purl, wait_until="domcontentloaded", timeout=15000)
-                txt = await page.inner_text("body")
-                meta["displayed_prices"].extend(PRICE_REGEX.findall(txt))
+                response = await page.goto(purl, wait_until="domcontentloaded", timeout=15000)
+                if usable_document(response, page.url, purl):
+                    txt = await page.inner_text("body")
+                    meta["displayed_prices"].extend(PRICE_REGEX.findall(txt))
 
         # 2. Check checkout pages (read-only first + live key detection on the actual page!)
         for curl in checkout_urls[:3]:
-            with contextlib.suppress(Exception):
-                await page.goto(curl, wait_until="domcontentloaded", timeout=15000)
+            try:
+                response = await page.goto(curl, wait_until="domcontentloaded", timeout=15000)
+            except Exception:
+                continue
+            if not usable_document(response, page.url, curl):
+                continue
             html = await page.content()
             live_key_on_page = bool(re.search(r"pk_live_[0-9A-Za-z]+", html))
             test_key_on_page = bool(re.search(r"pk_test_[0-9A-Za-z]+", html))
 
-            if live_key_on_page or fingerprint.get("live_payment_detected") or mode not in {"sandbox", "load"}:
+            txt = await page.inner_text("body")
+            checkout_prices = PRICE_REGEX.findall(txt)
+            meta["checkout_prices"].extend(checkout_prices)
+            if live_key_on_page or fingerprint.get("live_payment_detected") or not controlled_fixture:
                 meta["live_payment_detected"] = meta["live_payment_detected"] or live_key_on_page
                 # Hard stop: NEVER enter card numbers into live or un-attested checkouts!
                 continue
 
-            if not test_key_on_page and not fingerprint.get("payment_sandbox_verified"):
+            if not test_key_on_page or http_origin(page.url) != origin:
                 continue
-
-            txt = await page.inner_text("body")
-            checkout_prices = PRICE_REGEX.findall(txt)
-            meta["checkout_prices"].extend(checkout_prices)
 
             # Price consistency check
             if meta["displayed_prices"] and checkout_prices:
@@ -176,8 +204,10 @@ async def run_payments_engine(
                             )
 
         # 3. Cancellation-friction measurement (clicks to cancel vs subscribe)
-        for cancel_url in cancel_urls[:1]:
+        for cancel_url in (cancel_urls[:1] if controlled_fixture else []):
             with contextlib.suppress(Exception):
+                if http_origin(cancel_url) != origin:
+                    continue
                 await page.goto(cancel_url, wait_until="domcontentloaded", timeout=15000)
                 steps = 0
                 for _ in range(10):

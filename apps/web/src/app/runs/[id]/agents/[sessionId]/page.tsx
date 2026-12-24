@@ -9,6 +9,7 @@ import { ProvenanceBadge } from "@/components/ProvenanceBadge";
 import { apiFetch } from "@/lib/api";
 
 interface SessionReplayData {
+  interview_available?: boolean;
   session: {
     id: string;
     status: string;
@@ -189,7 +190,7 @@ export default function AgentReplayPage() {
                 />
               ) : (
                 <div className="flex h-48 items-center justify-center rounded border border-dashed border-[var(--border-subtle)] text-xs text-[var(--text-muted)]">
-                  No visual screenshot captured (e.g. AX-Tree-Only Perception Probe intentionally omits screenshots).
+                  No authorized screenshot is available for this step.
                 </div>
               )}
 
@@ -209,7 +210,7 @@ export default function AgentReplayPage() {
             </div>
           </div>
 
-          {/* Grounded Interview-the-Persona Chat */}
+          {data.interview_available ? (
           <section className="obs-panel p-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
@@ -253,6 +254,7 @@ export default function AgentReplayPage() {
               </button>
             </form>
           </section>
+          ) : <p>Persona interviews are unavailable without a funded interview allowance.</p>}
         </div>
       )}
     </AppShell>

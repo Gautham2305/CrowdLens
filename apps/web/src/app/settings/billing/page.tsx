@@ -20,7 +20,11 @@ interface BillingSummary {
   whop_env: string;
   whop_configured: boolean;
   plan_slug: string;
+  entitlements?: { max_agents: number; schedules: boolean };
   credit_balance: number;
+  dispute_hold: boolean;
+  spendable_credits: number;
+  credit_debt: number;
   reserved_credits: number;
   linked_whop_accounts: Array<{
     whop_user_id: string;
@@ -63,6 +67,9 @@ export default function BillingSettingsPage() {
 
   useEffect(() => {
     let active = true;
+    if (new URLSearchParams(window.location.search).get("checkout") === "returned") {
+      setMessage("Checkout returned. Check the credit ledger for a settled grant. A redirect alone cannot confirm payment.");
+    }
     Promise.all([
       apiFetch<{ plans: Record<string, BillingPlan> }>("/api/billing/plans"),
       apiFetch<BillingSummary>("/api/billing/summary"),
@@ -87,7 +94,7 @@ export default function BillingSettingsPage() {
     try {
       const res = await apiFetch<{ checkout_url: string; sandbox: boolean }>("/api/billing/checkout", {
         method: "POST",
-        body: JSON.stringify({ plan_slug: planSlug, return_path: "/settings/billing" }),
+        body: JSON.stringify({ plan_slug: planSlug, return_path: "/settings/billing?checkout=returned" }),
       });
       if (res.checkout_url) {
         window.location.assign(res.checkout_url);
@@ -140,7 +147,9 @@ export default function BillingSettingsPage() {
         <div className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
           <div className="text-xs text-[var(--text-secondary)]">Available simulation credits</div>
           <div className="mt-1 font-mono text-2xl font-semibold text-[var(--text-primary)]">
-            {summary?.credit_balance ?? 0}
+            {summary?.spendable_credits ?? "—"}
+            {summary?.dispute_hold && <p role="status">Credits are on hold during payment dispute review. Ledger balance {summary.credit_balance}.</p>}
+            {!!summary?.credit_debt && <p>Outstanding credits owed {summary.credit_debt}</p>}
           </div>
           <div className="mt-1 font-mono text-xs text-[var(--text-muted)]">
             {summary?.reserved_credits ?? 0} reserved for active runs
@@ -152,10 +161,15 @@ export default function BillingSettingsPage() {
           <div className="mt-1 text-base font-semibold capitalize text-[var(--text-primary)]">
             {(summary?.plan_slug || "starter").replace(/_/g, " ")} · Whop ({summary?.whop_env || "sandbox"})
           </div>
+          {summary?.entitlements && (
+            <div className="mt-1 text-xs text-[var(--text-muted)]">
+              Up to {summary.entitlements.max_agents} personas per run · Scheduled runs {summary.entitlements.schedules ? "enabled" : "unavailable"}
+            </div>
+          )}
           <div className="mt-1 text-xs text-[var(--text-muted)]">
             {summary?.whop_configured
-              ? "Whop API & signed webhooks configured"
-              : "Configure WHOP_API_KEY & WHOP_WEBHOOK_SECRET in .env to process live/sandbox checkouts"}
+              ? "Checkout available. Credits appear after settlement."
+              : "Checkout unavailable."}
           </div>
         </div>
 
@@ -208,7 +222,7 @@ export default function BillingSettingsPage() {
               </div>
               <button
                 type="button"
-                disabled={busyPlan === slug}
+                disabled={!!busyPlan || !summary?.whop_configured}
                 onClick={() => startCheckout(slug)}
                 className="mt-4 inline-flex w-full items-center justify-center gap-1.5 rounded bg-[var(--accent)] px-3 py-2 text-xs font-medium text-[var(--accent-foreground)] hover:opacity-95 disabled:opacity-60"
               >
@@ -238,7 +252,7 @@ export default function BillingSettingsPage() {
                     {sub.plan_slug}
                   </span>
                   <span className="ml-2 font-mono text-[var(--text-muted)]">
-                    {sub.external_membership_id}
+                    {sub.cancel_at_period_end ? "Ends at period close" : "Subscription"}
                   </span>
                 </div>
                 <div className="flex items-center gap-3">

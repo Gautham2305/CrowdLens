@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { AppShell } from "@/components/AppShell";
 import { apiFetch } from "@/lib/api";
@@ -14,7 +14,9 @@ interface ProjectDetail {
 interface CostEstimate {
   agent_count: number;
   credits_required: number;
-  estimated_variable_cost_usd: number;
+  available_credits: number;
+  max_concurrency: number;
+  blocking_reason: string | null;
   max_budget_cap_usd: number;
 }
 
@@ -36,11 +38,12 @@ export default function NewRunConfiguratorPage() {
   const [project, setProject] = useState<ProjectDetail | null>(null);
   const [envId, setEnvId] = useState("");
   const [agentCount, setAgentCount] = useState(20);
-  const [concurrency, setConcurrency] = useState(2);
+  const [concurrency, setConcurrency] = useState(1);
   const [selectedEngines, setSelectedEngines] = useState<string[]>(ALL_ENGINES);
   const [estimate, setEstimate] = useState<CostEstimate | null>(null);
   const [launching, setLaunching] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const pendingLaunch = useRef<{ key: string; body: string } | null>(null);
 
   useEffect(() => {
     if (!params?.id) return;
@@ -49,16 +52,23 @@ export default function NewRunConfiguratorPage() {
         setProject(p);
         if (p.environments[0]) setEnvId(p.environments[0].id);
       })
-      .catch(() => {});
+      .catch(() => setError("Unable to load this project."));
   }, [params?.id]);
 
   useEffect(() => {
+    let active = true;
     apiFetch<CostEstimate>("/api/runs/estimate", {
       method: "POST",
       body: JSON.stringify({ agent_count: agentCount }),
     })
-      .then(setEstimate)
-      .catch(() => {});
+      .then((quote) => {
+        if (active) {
+          setConcurrency((value) => Math.min(value, quote.max_concurrency));
+          setEstimate(quote);
+        }
+      })
+      .catch(() => { if (active) setError("Unable to verify funding and permissions."); });
+    return () => { active = false; };
   }, [agentCount]);
 
   const toggleEngine = (eng: string) => {
@@ -69,18 +79,23 @@ export default function NewRunConfiguratorPage() {
 
   const handleLaunch = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!envId) return;
+    if (!envId || estimate?.agent_count !== agentCount || estimate.blocking_reason) return;
     setError(null);
     setLaunching(true);
     try {
+      const body = JSON.stringify({
+        environment_id: envId,
+        agent_count: agentCount,
+        concurrency,
+        focus_areas: selectedEngines,
+      });
+      if (pendingLaunch.current?.body !== body) {
+        pendingLaunch.current = { key: crypto.randomUUID(), body };
+      }
       const res = await apiFetch<{ id: string }>("/api/runs", {
         method: "POST",
-        body: JSON.stringify({
-          environment_id: envId,
-          agent_count: agentCount,
-          concurrency,
-          focus_areas: selectedEngines,
-        }),
+        headers: { "Idempotency-Key": pendingLaunch.current.key },
+        body,
       });
       router.push(`/runs/${res.id}/live`);
     } catch (err) {
@@ -144,13 +159,14 @@ export default function NewRunConfiguratorPage() {
                 id="conc-slider"
                 type="range"
                 min={1}
-                max={4}
+                max={estimate?.max_concurrency ?? 1}
+                disabled={!estimate || estimate.max_concurrency === 1}
                 value={concurrency}
                 onChange={(e) => setConcurrency(Number(e.target.value))}
                 className="mt-2 w-full accent-[var(--accent)]"
               />
               <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-                Recommended 2–3 on 16 GB RAM hosts so 20 independent sessions execute cleanly in batches.
+                Scheduled personas may run sequentially. The worker enforces the available concurrency.
               </p>
             </div>
           </div>
@@ -195,17 +211,16 @@ export default function NewRunConfiguratorPage() {
                 <dd className="font-mono font-semibold">{estimate?.credits_required ?? agentCount}</dd>
               </div>
               <div className="flex justify-between border-b border-[var(--border-subtle)] pb-2">
-                <dt className="text-[var(--text-secondary)]">Est. AI variable cost</dt>
-                <dd className="font-mono">${estimate?.estimated_variable_cost_usd.toFixed(2) ?? "—"}</dd>
+                <dt className="text-[var(--text-secondary)]">Available credits</dt>
+                <dd className="font-mono">{estimate?.available_credits ?? "—"}</dd>
               </div>
               <div className="flex justify-between border-b border-[var(--border-subtle)] pb-2">
                 <dt className="text-[var(--text-secondary)]">Hard spend ceiling</dt>
-                <dd className="font-mono">${estimate?.max_budget_cap_usd.toFixed(2) ?? "4.50"}</dd>
+                <dd className="font-mono">{estimate ? "$" + estimate.max_budget_cap_usd.toFixed(6) : "—"}</dd>
               </div>
             </dl>
             <p className="mt-3 text-[11px] text-[var(--text-muted)]">
-              Unused reserved credits are automatically refunded to your ledger if a run completes
-              early or is cancelled.
+              {estimate?.blocking_reason || "The worker checks scope and remaining budget again at admission. Final credits depend on settlement."}
             </p>
             {error && (
               <p role="alert" className="mt-3 text-xs text-[var(--prov-reproduced)]">
@@ -216,7 +231,7 @@ export default function NewRunConfiguratorPage() {
 
           <button
             type="submit"
-            disabled={launching || !envId}
+            disabled={launching || !envId || estimate?.agent_count !== agentCount || !!estimate.blocking_reason}
             className="mt-6 w-full rounded bg-[var(--accent)] px-4 py-2.5 text-sm font-medium text-[var(--accent-foreground)] hover:bg-[var(--accent-hover)] disabled:opacity-50"
           >
             {launching ? "Starting simulation..." : "Launch autonomous simulation"}

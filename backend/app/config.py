@@ -74,6 +74,8 @@ class Settings(BaseSettings):
     )
 
     app_env: Literal["development", "test", "production"] = "development"
+    service_role: Literal["all", "api", "worker"] = "all"
+    isolate_target_processes: bool = False
     app_base_url: str = "http://localhost:3000"
     api_base_url: str = "http://localhost:8000"
 
@@ -88,6 +90,7 @@ class Settings(BaseSettings):
         default_factory=lambda: secrets.token_hex(32),
         description="HMAC key for session tokens. Must be explicitly set in production.",
     )
+    rotation_keys_json: str = Field(default="", repr=False, exclude=True)
     vault_master_key: str = Field(
         default_factory=lambda: secrets.token_hex(32),
         description="Master key for HKDF/AES-256-GCM credential encryption.",
@@ -101,13 +104,35 @@ class Settings(BaseSettings):
     anthropic_api_key: str = ""
     anthropic_model_fast: str = "claude-haiku-5-5"
     anthropic_model_smart: str = "claude-sonnet-5-5"
+    enable_orchestration_adviser: bool = False
+    deterministic_observe_schedules: bool = False
+    application_intelligence: Literal["legacy", "observed", "sonnet", "opus"] = "legacy"
+    adaptive_persona_routing: bool = False
+    quality_first_personas: bool = False
+    inference_layout_maps: bool = True
     openai_api_key: str = ""
     gemini_api_key: str = ""
 
     # Strict spending limits
     max_experiment_budget_usd: float = 20.0
+    max_workspace_cost_usd: float = 20.0
     max_run_cost_usd: float = 4.50
+    # Explicit commercial cost policy. No purchased-credit valuation is implied by a plan's sticker price.
+    inference_micros_per_credit: int = 0
     max_instant_audit_cost_usd: float = 0.12
+    # Opt-in on a fresh, private validation database only. The global cap then includes historical exposure.
+    live_validation_admission: bool = False
+    live_validation_stop_file: str = ""
+    validation_apg_resource_monitor: bool = False
+    validation_apg_continuation: bool = False
+    validation_apg_heldout_documents: bool = False
+    validation_apg_switch_holdout: bool = False
+    validation_apg_layout_holdout: bool = False
+    validation_apg_wiki_workload: bool = False
+    validation_apg_playground_workload: bool = False
+    validation_heldout_profile: bool = False
+    validation_apg_profile: bool = False
+    validation_historical_exposure_micros: int = Field(default=175713, ge=175713)
 
     # Google OAuth 2.0
     google_client_id: str = ""
@@ -120,6 +145,8 @@ class Settings(BaseSettings):
     whop_webhook_secret: str = ""
     whop_company_id: str = ""
     whop_app_id: str = ""
+    whop_token_public_key: str = ""
+    whop_token_issuer: str = ""
     whop_client_id: str = ""
     whop_client_secret: str = ""
     whop_api_version_date: str = "2026-07-01"
@@ -127,6 +154,7 @@ class Settings(BaseSettings):
 
     # Execution & hardware caps
     max_concurrent_browsers: int = 2
+    max_workspace_open_runs: int = Field(default=4, ge=1, le=100)
     browser_recycle_after_sessions: int = 5
     local_proving_ground_allowlist: str = "127.0.0.1:8765,localhost:8765"
 
@@ -146,7 +174,7 @@ class Settings(BaseSettings):
     node_engines_dir: str = "packages/node-engines"
 
     # Admin bootstrap emails (comma-separated)
-    admin_emails: str = "gauthamsangaraju@gmail.com"
+    admin_emails: str = ""
 
     @field_validator("max_concurrent_browsers")
     @classmethod
@@ -190,20 +218,40 @@ class Settings(BaseSettings):
     def artifacts_path(self) -> Path:
         return Path(self.artifacts_dir).resolve()
 
+    @property
+    def unified_intelligence(self) -> bool:
+        return self.app_env == "production"
+
     def validate_production_readiness(self) -> list[str]:
         """Return missing or unsafe settings; raises in production if critical secrets missing."""
+        if self.rotation_keys_json:
+            from backend.app.security.keyring import select_key
+            select_key(self, "vault")
         warnings: list[str] = []
         if self.app_env == "production":
+            if self.storage_backend != "local":
+                raise RuntimeError("Production artifacts require the implemented local filesystem store.")
+            if self.service_role == "all":
+                raise RuntimeError("Production requires an explicit API or worker service role.")
             required_non_default = [
-                ("SESSION_SECRET", self.session_secret),
                 ("VAULT_MASTER_KEY", self.vault_master_key),
                 ("MANIFEST_SIGNING_KEY", self.manifest_signing_key),
-                ("GOOGLE_CLIENT_ID", self.google_client_id),
-                ("GOOGLE_CLIENT_SECRET", self.google_client_secret),
-                ("WHOP_API_KEY", self.whop_api_key),
-                ("WHOP_WEBHOOK_SECRET", self.whop_webhook_secret),
             ]
+            durable_fields = ["vault_master_key", "manifest_signing_key"]
+            if self.service_role == "api":
+                required_non_default.extend((
+                    ("SESSION_SECRET", self.session_secret),
+                    ("GOOGLE_CLIENT_ID", self.google_client_id),
+                    ("GOOGLE_CLIENT_SECRET", self.google_client_secret),
+                    ("WHOP_API_KEY", self.whop_api_key),
+                    ("WHOP_WEBHOOK_SECRET", self.whop_webhook_secret),
+                ))
+                durable_fields.append("session_secret")
             missing = [k for k, v in required_non_default if not v or "replace_with" in v]
+            for field in durable_fields:
+                if field not in self.model_fields_set or len(getattr(self, field)) < 32:
+                    if field.upper() not in missing:
+                        missing.append(field.upper())
             if missing:
                 raise RuntimeError(f"Production requires configured secrets: {', '.join(missing)}")
         else:

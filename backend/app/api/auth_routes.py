@@ -2,36 +2,56 @@
 
 from __future__ import annotations
 
-import secrets
-import uuid
+from urllib.parse import urlsplit
+from uuid import UUID
 
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
-from pydantic import BaseModel
-from sqlalchemy import select
+from pydantic import BaseModel, Field
+from sqlalchemy import func, select
 
+from backend.app.auth.challenges import CHALLENGE_AGE_SECONDS, consume_oauth_challenge, issue_oauth_challenge
+from backend.app.auth import run_grant
 from backend.app.auth.service import (
     OAUTH_STATE_COOKIE,
     SESSION_COOKIE_NAME,
     AuthContext,
     build_google_authorize_url,
-    delete_user_account_gdpr,
     exchange_google_code,
     generate_pkce_pair,
     get_current_auth,
+    hash_session_token,
+    require_workspace_manager,
     revoke_session,
     set_session_cookie,
-    sign_oauth_state_blob,
+    start_linked_whop_session,
     upsert_google_user_and_create_session,
-    verify_oauth_state_blob,
 )
 from backend.app.billing.whop import WhopBillingProvider
+from backend.app.billing.entitlements import dispute_hold, resolve_access
 from backend.app.config import get_settings
-from backend.app.db.models import WhopAccountLink
-from backend.app.db.session import get_admin_session
+from backend.app.db.models import Environment, WhopAccountLink
+from backend.app.db.session import get_admin_session, get_tenant_session
 from backend.app.security.vault import encrypt_secret
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
+WHOP_STATE_COOKIE = "crowdlens_whop_state"
+
+
+def _set_challenge_cookie(response: Response, key: str, nonce: str) -> None:
+    response.set_cookie(
+        key, nonce, httponly=True, secure=get_settings().app_env == "production",
+        samesite="lax", max_age=CHALLENGE_AGE_SECONDS, path="/",
+    )
+
+
+def _safe_redirect(path: str) -> str:
+    if (
+        len(path) > 512 or not path.startswith("/") or path.startswith("//")
+        or chr(92) in path or any(ord(char) < 32 for char in path)
+    ):
+        return "/dashboard"
+    return path if not urlsplit(path).netloc else "/dashboard"
 
 
 class TestSessionRequest(BaseModel):
@@ -56,20 +76,15 @@ async def auth_provider_status() -> dict[str, object]:
 
 @router.get("/google/start")
 async def google_oauth_start(response: Response, redirect_to: str = "/dashboard") -> dict[str, str]:
+    settings = get_settings()
+    if not settings.google_client_id or not settings.google_client_secret:
+        raise HTTPException(status_code=503, detail="Google OAuth is not configured.")
     verifier, challenge = generate_pkce_pair()
-    nonce = secrets.token_hex(12)
-    state_jwt = sign_oauth_state_blob(
-        {"verifier": verifier, "nonce": nonce, "redirect_to": redirect_to}
+    state, nonce = await issue_oauth_challenge(
+        "google", verifier=verifier, redirect_to=_safe_redirect(redirect_to),
     )
-    auth_url = build_google_authorize_url(state_jwt, challenge)
-    response.set_cookie(
-        key=OAUTH_STATE_COOKIE,
-        value=nonce,
-        httponly=True,
-        samesite="lax",
-        max_age=600,
-        path="/",
-    )
+    auth_url = build_google_authorize_url(state, challenge)
+    _set_challenge_cookie(response, OAUTH_STATE_COOKIE, nonce)
     return {"authorize_url": auth_url}
 
 
@@ -80,11 +95,10 @@ async def google_oauth_callback(
     state: str,
     oauth_nonce: str | None = Cookie(default=None, alias=OAUTH_STATE_COOKIE),
 ) -> RedirectResponse:
-    blob = verify_oauth_state_blob(state)
-    if oauth_nonce and blob.get("nonce") != oauth_nonce:
-        raise HTTPException(status_code=400, detail="OAuth CSRF nonce mismatch")
-
-    claims = await exchange_google_code(code, str(blob["verifier"]))
+    challenge = await consume_oauth_challenge("google", state=state, nonce=oauth_nonce)
+    if not challenge.verifier:
+        raise HTTPException(status_code=400, detail="OAuth verifier is missing.")
+    claims = await exchange_google_code(code, challenge.verifier)
     _user, _org, raw_token = await upsert_google_user_and_create_session(
         email=str(claims["email"]),
         name=str(claims.get("name") or claims["email"]),
@@ -95,9 +109,7 @@ async def google_oauth_callback(
     )
 
     settings = get_settings()
-    redirect_to = str(blob.get("redirect_to") or "/dashboard")
-    if not redirect_to.startswith("/"):
-        redirect_to = "/dashboard"
+    redirect_to = challenge.redirect_to or "/dashboard"
     resp = RedirectResponse(url=f"{settings.app_base_url}{redirect_to}", status_code=302)
     set_session_cookie(resp, raw_token)
     resp.delete_cookie(OAUTH_STATE_COOKIE, path="/")
@@ -105,25 +117,25 @@ async def google_oauth_callback(
 
 
 @router.post("/whop/connect")
-async def whop_connect_start(auth: AuthContext = Depends(get_current_auth)) -> dict[str, str]:
+async def whop_connect_start(response: Response, auth: AuthContext = Depends(get_current_auth)) -> dict[str, str]:
     settings = get_settings()
     provider = WhopBillingProvider()
-    state = sign_oauth_state_blob(
-        {"org_id": str(auth.org.id), "user_id": str(auth.user.id), "kind": "whop_link"}
+    state, nonce = await issue_oauth_challenge(
+        "whop_link", session_id=auth.session_id, org_id=auth.org.id,
     )
     redirect_uri = f"{settings.api_base_url}/api/auth/whop/callback"
+    _set_challenge_cookie(response, WHOP_STATE_COOKIE, nonce)
     return {"authorize_url": provider.build_whop_oauth_url(state=state, redirect_uri=redirect_uri)}
 
 
 @router.get("/whop/callback")
-async def whop_connect_callback(code: str, state: str) -> RedirectResponse:
+async def whop_connect_callback(
+    code: str, state: str, auth: AuthContext = Depends(get_current_auth),
+    nonce: str | None = Cookie(default=None, alias=WHOP_STATE_COOKIE),
+) -> RedirectResponse:
     settings = get_settings()
-    blob = verify_oauth_state_blob(state)
-    if blob.get("kind") != "whop_link":
-        raise HTTPException(status_code=400, detail="Invalid Whop link state")
-
-    org_id = uuid.UUID(str(blob["org_id"]))
-    user_id = uuid.UUID(str(blob["user_id"]))
+    await consume_oauth_challenge("whop_link", state=state, nonce=nonce, session_id=auth.session_id, org_id=auth.org.id)
+    org_id, user_id = auth.org.id, auth.user.id
     provider = WhopBillingProvider()
     redirect_uri = f"{settings.api_base_url}/api/auth/whop/callback"
     res = await provider.exchange_whop_oauth_code(code=code, redirect_uri=redirect_uri)
@@ -134,12 +146,14 @@ async def whop_connect_callback(code: str, state: str) -> RedirectResponse:
 
     enc_token = encrypt_secret(org_id, str(res["tokens"].get("access_token", "")))
     async with get_admin_session() as db:
-        existing = (
+        await db.execute(select(func.pg_advisory_xact_lock(8234511, func.hashtext(whop_uid))))
+        links = (
             await db.execute(select(WhopAccountLink).where(WhopAccountLink.whop_user_id == whop_uid))
-        ).scalar_one_or_none()
-        if existing:
-            existing.org_id = org_id
-            existing.user_id = user_id
+        ).scalars().all()
+        if links:
+            if len(links) != 1 or links[0].org_id != org_id or links[0].user_id != user_id:
+                raise HTTPException(status_code=409, detail="Whop identity is already linked.")
+            existing = links[0]
             existing.whop_username = profile.get("username")
             existing.whop_email = profile.get("email")
             existing.access_token_encrypted = enc_token
@@ -154,44 +168,26 @@ async def whop_connect_callback(code: str, state: str) -> RedirectResponse:
                     access_token_encrypted=enc_token,
                 )
             )
-    return RedirectResponse(url=f"{settings.app_base_url}/settings/billing?whop_linked=1", status_code=302)
+    response = RedirectResponse(url=f"{settings.app_base_url}/settings/billing?whop_linked=1", status_code=302)
+    response.delete_cookie(WHOP_STATE_COOKIE, path="/")
+    return response
 
 
 @router.post("/whop/marketplace-session")
 async def whop_marketplace_session(
     body: WhopMarketplaceExchangeRequest, request: Request, response: Response
 ) -> dict[str, object]:
-    """Authenticate/link a user launching CrowdLens from Whop Marketplace App view."""
+    """Authenticate an explicitly linked user from the Whop Marketplace."""
     provider = WhopBillingProvider()
     profile = await provider.verify_marketplace_user_token(body.whop_user_token)
     whop_uid = str(profile.get("id") or "")
-    email = str(profile.get("email") or "").strip().lower()
-    if not whop_uid or not email:
-        raise HTTPException(status_code=400, detail="Whop profile missing id or verified email")
-
-    # Link to existing Google/CrowdLens account by email or create workspace, then attach WhopAccountLink
-    user, org, raw_token = await upsert_google_user_and_create_session(
-        email=email,
-        name=str(profile.get("name") or profile.get("username") or email),
-        google_sub=None,
-        avatar_url=profile.get("profile_pic_url"),
+    if not whop_uid:
+        raise HTTPException(status_code=400, detail="Whop profile missing identity.")
+    user, org, raw_token = await start_linked_whop_session(
+        whop_uid,
         user_agent=request.headers.get("user-agent"),
         ip_address=request.client.host if request.client else None,
     )
-    async with get_admin_session() as db:
-        existing = (
-            await db.execute(select(WhopAccountLink).where(WhopAccountLink.whop_user_id == whop_uid))
-        ).scalar_one_or_none()
-        if not existing:
-            db.add(
-                WhopAccountLink(
-                    org_id=org.id,
-                    user_id=user.id,
-                    whop_user_id=whop_uid,
-                    whop_username=profile.get("username"),
-                    whop_email=email,
-                )
-            )
     set_session_cookie(response, raw_token)
     return {"user_id": str(user.id), "org_id": str(org.id), "whop_user_id": whop_uid}
 
@@ -204,6 +200,8 @@ async def create_test_session(
     settings = get_settings()
     if settings.app_env != "test":
         raise HTTPException(status_code=404, detail="Not found")
+    if body.role == "admin" and body.email.strip().lower() not in settings.admin_email_set:
+        raise HTTPException(status_code=403, detail="Test administrator must be explicitly allowed.")
     user, org, raw_token = await upsert_google_user_and_create_session(
         email=body.email,
         name=body.name,
@@ -212,18 +210,15 @@ async def create_test_session(
         user_agent=request.headers.get("user-agent"),
         ip_address=request.client.host if request.client else None,
     )
-    if body.role == "admin":
-        async with get_admin_session() as db:
-            from backend.app.db.models import User
-
-            db_u = (await db.execute(select(User).where(User.id == user.id))).scalar_one()
-            db_u.role = "admin"
     set_session_cookie(response, raw_token)
     return {"user_id": str(user.id), "org_id": str(org.id), "email": user.email, "token": raw_token}
 
 
 @router.get("/me")
 async def get_me(auth: AuthContext = Depends(get_current_auth)) -> dict[str, object]:
+    async with get_tenant_session(auth.org.id) as tenant:
+        access = await resolve_access(tenant, auth.org.id)
+        held = await dispute_hold(tenant, auth.org.id)
     return {
         "user": {
             "id": str(auth.user.id),
@@ -236,8 +231,12 @@ async def get_me(auth: AuthContext = Depends(get_current_auth)) -> dict[str, obj
             "id": str(auth.org.id),
             "name": auth.org.name,
             "slug": auth.org.slug,
-            "plan_slug": auth.org.plan_slug,
+            "plan_slug": access.plan_slug,
             "credit_balance": auth.org.credit_balance,
+            "dispute_hold": held,
+            "spendable_credits": 0 if held else auth.org.credit_balance,
+            "membership_role": auth.role,
+            "credit_debt": auth.org.credit_debt,
             "reserved_credits": auth.org.reserved_credits,
             "retention_days": auth.org.retention_days,
         },
@@ -245,15 +244,45 @@ async def get_me(auth: AuthContext = Depends(get_current_auth)) -> dict[str, obj
     }
 
 
+class RunTokenRequest(BaseModel):
+    environment_id: UUID
+    agent_count: int = Field(ge=1, le=20)
+
+
+@router.post("/run-token")
+async def create_run_token(
+    body: RunTokenRequest,
+    auth: AuthContext = Depends(require_workspace_manager),
+    session: str | None = Cookie(default=None, alias=SESSION_COOKIE_NAME),
+) -> dict[str, object]:
+    if not session or get_settings().live_validation_admission:
+        raise HTTPException(403, "Interactive workspace sign-in required outside sealed evaluation.")
+    async with get_tenant_session(auth.org.id) as db:
+        env = await db.get(Environment, body.environment_id)
+        if env is None:
+            raise HTTPException(404, "Environment not found")
+        if env.mode != "observe":
+            raise HTTPException(403, "Token scope requires Observe mode.")
+    token = run_grant.issue(hash_session_token(session), auth.org.id, body.environment_id, body.agent_count)
+    return {"token": token, "expires_in": run_grant.TTL_SECONDS, "scope": "observe:create-one,read-own"}
+
+
 @router.post("/logout")
 async def logout(
+    request: Request,
     response: Response,
     all_devices: bool = False,
     crowdlens_session: str | None = Cookie(default=None, alias=SESSION_COOKIE_NAME),
 ) -> dict[str, bool]:
-    if crowdlens_session:
-        await revoke_session(crowdlens_session, all_devices=all_devices)
-    response.delete_cookie(SESSION_COOKIE_NAME, path="/")
+    token = crowdlens_session
+    header = request.headers.get("authorization", "")
+    if not token and header and get_settings().app_env != "test":
+        raise HTTPException(401, "Logout requires the parent session cookie.")
+    if not token and header.lower().startswith("bearer "):
+        token = header[7:].strip()
+    if token:
+        await revoke_session(token, all_devices=all_devices)
+    response.delete_cookie(SESSION_COOKIE_NAME, path="/", secure=get_settings().app_env == "production")
     return {"logged_out": True}
 
 
@@ -262,6 +291,4 @@ async def delete_account(
     response: Response,
     auth: AuthContext = Depends(get_current_auth),
 ) -> dict[str, bool]:
-    await delete_user_account_gdpr(auth.user.id)
-    response.delete_cookie(SESSION_COOKIE_NAME, path="/")
-    return {"deleted": True}
+    raise HTTPException(status_code=409, detail="Deletion requires subscription and retention review.")

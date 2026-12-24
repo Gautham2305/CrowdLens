@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from backend.app.agent.runtime import compute_klm_step_ms, inject_seeded_typo
+from backend.app.agent.runtime import compute_klm_step_ms, inject_seeded_typo, verify_postconditions
 from backend.app.appintel.explorer import (
     AppBrief,
     AppCitation,
@@ -14,6 +15,7 @@ from backend.app.appintel.explorer import (
     DiscoveryResult,
     DomainDimension,
     InferredWorkflow,
+    _deterministic_fallback_brief,
     validate_and_filter_brief_citations,
 )
 from backend.app.personas.generator import build_coverage_map, generate_persona_population
@@ -132,6 +134,31 @@ def test_klm_modeled_time_and_seeded_typo() -> None:
     typo_val, changed = inject_seeded_typo("alex@inbox.crowdlens.local", "seed-1", 0.18)
     assert isinstance(changed, bool)
     assert isinstance(typo_val, str)
+
+
+@pytest.mark.asyncio
+async def test_navigation_mission_requires_the_observed_destination_and_heading():
+    origin = "https://synthetic.test"
+    states = [
+        {"state_signature": "entry", "url": f"{origin}/", "title": "Sample hub", "headings": ["Sample hub"],
+         "link_labels": ["Manual"], "understanding": {"page_type": "view"}},
+        {"state_signature": "destination", "url": f"{origin}/manual", "title": "Machine manual",
+         "headings": ["Machine manual"], "understanding": {"page_type": "view"}},
+    ]
+    discovery = DiscoveryResult(entry_url=f"{origin}/", app_brief=_deterministic_fallback_brief(states, f"{origin}/"),
+                                app_model={"states": states, "edges": [{"from": "entry", "to": "destination", "label": "Manual"}]},
+                                fingerprint={})
+    persona, = await generate_persona_population(discovery=discovery, agent_count=1)
+    assert persona.mission.entry_url == f"{origin}/"
+    assert "Machine manual" not in persona.mission.goal_description
+    session = SimpleNamespace(page_errors=[], response_events=[])
+    rules = persona.mission.postconditions
+    entry = SimpleNamespace(url=f"{origin}/", headings=["Machine manual"], visible_text="Machine manual")
+    wrong_heading = SimpleNamespace(url=f"{origin}/manual", headings=["Service unavailable"], visible_text="Machine manual")
+    reached = SimpleNamespace(url=f"{origin}/manual", headings=["Machine manual"], visible_text="Machine manual")
+    assert not verify_postconditions(rules, entry, session, require_task_evidence=True)[0]
+    assert not verify_postconditions(rules, wrong_heading, session, require_task_evidence=True)[0]
+    assert verify_postconditions(rules, reached, session, require_task_evidence=True)[0]
 
 
 def test_proving_ground_manifest_completeness() -> None:

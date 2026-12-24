@@ -2,76 +2,148 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import uuid
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlsplit
 
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from sqlalchemy import func, select, text
+from sqlalchemy.exc import SQLAlchemyError
 
 from backend.app.api.admin_routes import router as admin_router
 from backend.app.api.auth_routes import router as auth_router
 from backend.app.api.billing_routes import router as billing_router
 from backend.app.api.projects_routes import router as projects_router
 from backend.app.api.runs_routes import router as runs_router
+from backend.app.auth.service import SESSION_COOKIE_NAME
 from backend.app.browser.pool import get_browser_pool
+from backend.app.billing.entitlements import require_access
 from backend.app.config import get_settings
 from backend.app.db.models import DurableJob, ScheduledRun
+from backend.app.db.session import UnsafeDatabaseRole, get_app_engine, get_tenant_session
 from backend.app.inbox.service import get_inbox_service
+from backend.app.orchestrator.admission import (
+    admit_funded_run,
+    get_run_environment,
+    has_execution_reservation,
+    lock_job_run,
+    release_run,
+)
 from backend.app.orchestrator.queue import get_job_queue
 from backend.app.orchestrator.runner import execute_full_run
+from backend.app.orchestrator.recovery import KEY as UNITS_KEY, active_claim
 from backend.app.security.egress_proxy import get_global_egress_proxy
 
 
 async def _handle_execute_run(job: DurableJob) -> None:
-    run_id_str = str(job.payload_json.get("run_id") or job.run_id)
-    await execute_full_run(uuid.UUID(run_id_str))
+    async with get_tenant_session(job.org_id) as db:
+        current = await db.get(DurableJob, job.id, with_for_update=True)
+        if (
+            current is None or current.job_type != "execute_run" or current.status != "running"
+            or current.locked_by != job.locked_by or not current.locked_by or current.attempts != job.attempts
+            or current.org_id != job.org_id or current.run_id != job.run_id
+            or current.lease_expires_at is None or current.lease_expires_at <= await db.scalar(select(func.clock_timestamp()))
+        ):
+            return
+        run = await lock_job_run(db, current)
+        if run is None or run.status in {"completed", "failed", "cancelled"}:
+            return
+        if run.cancel_requested:
+            current.payload_json = {k: v for k, v in current.payload_json.items() if k != UNITS_KEY}
+            await release_run(db, run, status="cancelled")
+            return
+        try:
+            # Only the authenticated Observe handoff may continue a previously dispatched run.
+            resume = (run.status == "running" and current.attempts > 1 and run.mode == "observe"
+                      and not run.is_instant_audit and bool(current.payload_json.get(UNITS_KEY)))
+            if ((run.status != "queued" and not resume) or (not resume and UNITS_KEY in current.payload_json)
+                    or not await has_execution_reservation(db, run)):
+                raise HTTPException(status_code=409, detail="Run has no unstarted execution reservation.")
+            env = await get_run_environment(db, org_id=run.org_id, environment_id=run.environment_id, project_id=run.project_id)
+            await require_access(db, run.org_id, run.agent_count, scheduled=bool(current.payload_json.get("scheduled")))
+            if env.mode != run.mode:
+                raise HTTPException(status_code=409, detail="The environment changed after admission.")
+            coordination = current.payload_json.get("coordination", "legacy")
+            if coordination not in ("legacy", "deterministic", "sonnet") or (coordination != "legacy" and env.mode != "observe"):
+                raise HTTPException(status_code=409, detail="The job coordination mode is no longer eligible.")
+            settings = get_settings()
+            if coordination == "sonnet" and (settings.unified_intelligence or not settings.enable_orchestration_adviser):
+                raise HTTPException(status_code=403, detail="The orchestration adviser is disabled.")
+            if settings.unified_intelligence and env.mode == "observe":
+                coordination = "deterministic"
+        except HTTPException as exc:
+            current.status = "failed"
+            current.payload_json = {k: v for k, v in current.payload_json.items() if k != UNITS_KEY}
+            current.last_error = str(exc.detail)
+            current.lease_expires_at = None
+            run.cancel_requested = True
+            await release_run(db, run, status="failed")
+            return
+        run.status = "running"
+        if not resume:
+            run.started_at = datetime.now(UTC)
+        run_id = run.id
+    from backend.app.browser.capabilities import approved_reads, authorized_reads
+    grants = (approved_reads(env.base_url, env.observe_read_paths)
+              if run.mode == "observe" and settings.app_env == "production"
+              and not settings.live_validation_admission else None)
+    with active_claim(current), authorized_reads(grants):
+        if coordination == "legacy":
+            await execute_full_run(run_id, org_id=job.org_id)
+        else:
+            await execute_full_run(run_id, org_id=job.org_id, coordination_mode=coordination)
 
 
 async def _handle_scheduled_trigger(job: DurableJob) -> None:
-    from sqlalchemy import select
-
-    from backend.app.db.models import Environment, Run
-    from backend.app.db.session import get_admin_session
-
     sched_id = uuid.UUID(str(job.payload_json["scheduled_run_id"]))
-    async with get_admin_session() as db:
-        sched = (await db.execute(select(ScheduledRun).where(ScheduledRun.id == sched_id))).scalar_one_or_none()
-        if not sched or not sched.enabled:
+    async with get_tenant_session(job.org_id) as db:
+        current = await db.get(DurableJob, job.id, with_for_update=True)
+        if (
+            current is None or current.job_type != "trigger_scheduled_run" or current.status != "running"
+            or not current.locked_by or current.locked_by != job.locked_by or current.attempts != job.attempts
+            or current.org_id != job.org_id or current.payload_json.get("scheduled_run_id") != str(sched_id)
+            or current.lease_expires_at is None or current.lease_expires_at <= await db.scalar(select(func.clock_timestamp()))
+        ):
             return
-        env = (await db.execute(select(Environment).where(Environment.id == sched.environment_id))).scalar_one()
-        run = Run(
-            org_id=sched.org_id,
-            project_id=sched.project_id,
-            environment_id=sched.environment_id,
-            status="queued",
-            mode=env.mode,
-            agent_count=sched.agent_count,
-            concurrency=get_settings().max_concurrent_browsers,
+        sched = await db.scalar(select(ScheduledRun).where(
+            ScheduledRun.id == sched_id, ScheduledRun.org_id == job.org_id, ScheduledRun.enabled.is_(True),
+        ).with_for_update())
+        if sched is None:
+            return
+        settings = get_settings()
+        coordination = "legacy"
+        if settings.deterministic_observe_schedules:
+            environment = await get_run_environment(
+                db, org_id=sched.org_id, environment_id=sched.environment_id, project_id=sched.project_id,
+            )
+            if environment.mode == "observe":
+                coordination = "deterministic"
+        await admit_funded_run(
+            db, org_id=sched.org_id, project_id=sched.project_id, environment_id=sched.environment_id,
+            agent_count=sched.agent_count, concurrency=settings.max_concurrent_browsers,
+            request_key=str(job.id), schedule_id=sched.id, coordination=coordination,
         )
-        db.add(run)
-        await db.flush()
-        new_run_id = run.id
-    await get_job_queue().enqueue(
-        org_id=sched.org_id,
-        run_id=new_run_id,
-        job_type="execute_run",
-        payload={"run_id": str(new_run_id)},
-    )
 
 
 @contextlib.asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
     settings.validate_production_readiness()
+    if settings.service_role == "worker":
+        raise RuntimeError("The worker uses its dedicated entry point.")
     await get_global_egress_proxy()
     if settings.app_env != "test":
         get_inbox_service().start_smtp()
     q = get_job_queue()
     q.register_handler("execute_run", _handle_execute_run)
     q.register_handler("trigger_scheduled_run", _handle_scheduled_trigger)
-    if settings.app_env != "test":
+    if settings.app_env != "test" and settings.service_role == "all":
         q.start_background()
     yield
     await q.stop_background()
@@ -90,9 +162,12 @@ def create_app() -> FastAPI:
     )
     app.openapi_version = "3.1.0"
 
+    trusted_origins = {settings.app_base_url.rstrip("/"), settings.api_base_url.rstrip("/")}
+    if settings.app_env != "production":
+        trusted_origins.update({"http://localhost:3000", "http://127.0.0.1:3000"})
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=[settings.app_base_url, "http://localhost:3000", "http://127.0.0.1:3000"],
+        allow_origins=sorted(trusted_origins),
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -100,7 +175,25 @@ def create_app() -> FastAPI:
 
     @app.middleware("http")
     async def _security_headers(request: Request, call_next: Any) -> Response:
-        resp: Response = await call_next(request)
+        if request.method not in {"GET", "HEAD", "OPTIONS"}:
+            origins = request.headers.getlist("origin")
+            referers = request.headers.getlist("referer")
+            # Also protect session creation. CORS alone cannot stop a simple POST.
+            trusted = len(origins) == 1 and origins[0] in trusted_origins
+            if not origins and len(referers) == 1:
+                try:
+                    source = urlsplit(referers[0])
+                    trusted = f"{source.scheme}://{source.netloc}" in trusted_origins
+                except ValueError:
+                    trusted = False
+            if not trusted and (origins or referers or SESSION_COOKIE_NAME in request.cookies
+                                or request.headers.get("sec-fetch-site") == "cross-site"):
+                return _headers(JSONResponse(status_code=403, content={"detail": "Untrusted request origin."}))
+        return _headers(await call_next(request))
+
+    def _headers(resp: Response) -> Response:
+        resp.headers["Cache-Control"] = "private, no-store"
+        resp.headers.setdefault("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'")
         resp.headers["X-Content-Type-Options"] = "nosniff"
         resp.headers["X-Frame-Options"] = "DENY"
         resp.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
@@ -111,6 +204,32 @@ def create_app() -> FastAPI:
     app.include_router(billing_router)
     app.include_router(runs_router)
     app.include_router(admin_router)
+
+    @app.get("/readyz")
+    async def ready() -> Response:
+        try:
+            async with asyncio.timeout(2):
+                async with get_app_engine().connect() as conn:
+                    role_ok = await conn.scalar(text(
+                        "SELECT NOT rolsuper AND NOT rolbypassrls FROM pg_roles WHERE rolname = current_user"
+                    ))
+                    if not role_ok:
+                        return Response(status_code=503)
+                    await conn.execute(text("SELECT inference_ceiling_micros FROM runs LIMIT 0"))
+                    await conn.execute(text("SELECT position FROM public.run_progress LIMIT 0"))
+                    await conn.execute(text("SELECT status FROM public.billing_dispute_holds LIMIT 0"))
+                    await conn.execute(text("SELECT session_id FROM public.cl_session(NULL)"))
+                    if not await conn.scalar(text(
+                        "SELECT has_function_privilege(current_user,'public.cl_logout(text,boolean)','EXECUTE')"
+                    )):
+                        return Response(status_code=503)
+        except (SQLAlchemyError, OSError, TimeoutError, UnsafeDatabaseRole):
+            return Response(status_code=503)
+        return Response(status_code=204)
+
+    @app.get("/livez")
+    async def live() -> Response:
+        return Response(status_code=204)
 
     @app.get("/health")
     async def health() -> dict[str, str]:

@@ -6,10 +6,12 @@ import { useParams } from "next/navigation";
 import { CheckCircle2, Copy, Download, ShieldCheck, ShieldX, Users } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
 import { RunSubnav } from "@/components/RunSubnav";
-import { ConfidenceMeter, ProvenanceBadge, SeverityBadge } from "@/components/ProvenanceBadge";
+import { ProvenanceBadge, SeverityBadge } from "@/components/ProvenanceBadge";
+import { findingDisplay } from "@/lib/findingDisplay";
 import { apiFetch } from "@/lib/api";
 
 interface RunDetail {
+  contract_version?: number;
   id: string;
   status: string;
   mode: string;
@@ -19,7 +21,9 @@ interface RunDetail {
   credits_settled: number;
   manifest_verified: boolean;
   manifest_status: string;
+  manifest_scope?: "complete" | "partial" | null;
   app_brief?: {
+    purpose?: string;
     summary?: string;
     app_type?: string;
     primary_audiences?: string[];
@@ -33,18 +37,17 @@ interface RunDetail {
     summary: string;
     provenance: string;
     severity: string;
-    confidence: number;
+    confidence: number | null;
+    independent_verification?: string;
     status: string;
     regression_state: string;
-    affected?: { url?: string };
+    disposition?: string;
+    affected?: { url?: string; selector?: string };
   }>;
 }
 
 const EXPORT_FORMATS = [
-  { fmt: "pdf", label: "Executive PDF" },
   { fmt: "html", label: "Standalone HTML" },
-  { fmt: "playwright", label: "Playwright (.spec.ts)" },
-  { fmt: "k6", label: "k6 Load (.js)" },
   { fmt: "sarif", label: "SARIF (GitHub)" },
   { fmt: "junit", label: "JUnit XML" },
   { fmt: "csv", label: "CSV Matrix" },
@@ -57,7 +60,10 @@ export default function RunReportPage() {
   const [run, setRun] = useState<RunDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [engineFilter, setEngineFilter] = useState("all");
+  const [disposition, setDisposition] = useState("all");
   const [severityFilter, setSeverityFilter] = useState("all");
+  const [page, setPage] = useState(0);
+  const pageSize = 40;
   const [taskTitle, setTaskTitle] = useState("Validate primary checkout or signup flow");
   const [taskInstructions, setTaskInstructions] = useState(
     "Complete the primary task on the application as a first-time user and report any step where you hesitated or could not proceed."
@@ -67,9 +73,16 @@ export default function RunReportPage() {
 
   useEffect(() => {
     if (!runId) return;
+    let active = true;
+    setRun(null);
+    setError(null);
+    setPage(0);
     apiFetch<RunDetail>(`/api/runs/${runId}`)
-      .then(setRun)
-      .catch((e: Error) => setError(e.message));
+      .then(data => {
+        if (active) setRun({ ...data, findings: (data.findings || []).map(row => findingDisplay(data, row)) });
+      })
+      .catch((e: Error) => { if (active) setError(e.message); });
+    return () => { active = false; };
   }, [runId]);
 
   const handleCreateCompanion = async (e: React.FormEvent) => {
@@ -94,6 +107,7 @@ export default function RunReportPage() {
 
   const findings = run?.findings || [];
   const filteredFindings = findings.filter((f) => {
+    if (disposition !== "all" && (f.disposition || "unconfirmed_candidate") !== disposition) return false;
     if (engineFilter !== "all" && f.engine !== engineFilter) return false;
     if (severityFilter !== "all" && f.severity.toLowerCase() !== severityFilter) return false;
     return true;
@@ -124,14 +138,14 @@ export default function RunReportPage() {
             </span>
           </div>
           <p className="mt-2 text-sm text-[var(--text-secondary)]">
-            {run?.app_brief?.summary ||
+            {run?.app_brief?.purpose || run?.app_brief?.summary ||
               "Automated application intelligence brief will populate once discovery finishes."}
           </p>
           <div className="mt-4 flex flex-wrap items-center gap-2">
             {run?.manifest_verified ? (
               <span className="inline-flex items-center gap-1.5 rounded border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-xs font-medium text-emerald-400">
                 <ShieldCheck className="h-3.5 w-3.5" />
-                Signed evidence manifest verified
+                {run.manifest_scope === "partial" ? "Signed partial evidence verified" : "Signed evidence manifest verified"}
               </span>
             ) : (
               <span className="inline-flex items-center gap-1.5 rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-xs font-medium text-amber-300">
@@ -148,7 +162,7 @@ export default function RunReportPage() {
         {/* All 8 Exports */}
         <div className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5">
           <h2 className="mb-3 text-sm font-semibold text-[var(--text-primary)]">
-            Download signed exports
+            Download report exports
           </h2>
           <div className="grid grid-cols-2 gap-2">
             {EXPORT_FORMATS.map((item) => (
@@ -189,9 +203,9 @@ export default function RunReportPage() {
                 </span>
                 <span
                   className={`rounded px-2 py-0.5 font-mono text-[10px] ${
-                    c.status === "executed"
+                    ["completed", "executed"].includes(c.status)
                       ? "bg-emerald-500/15 text-emerald-400"
-                      : c.status === "gated"
+                      : ["gated", "blocked", "unauthorized", "partial", "inconclusive"].includes(c.status)
                         ? "bg-amber-500/15 text-amber-300"
                         : "bg-slate-500/20 text-slate-300"
                   }`}
@@ -212,13 +226,17 @@ export default function RunReportPage() {
       <section className="mb-6 overflow-hidden rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-4 py-3">
           <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-            Verified & observed findings ({filteredFindings.length})
+            Assessment findings ({filteredFindings.length})
           </h2>
           <div className="flex flex-wrap items-center gap-2">
+            <p>Repeatable candidates still require independent verification. The signed manifest covers stored evidence.</p>
+            <select aria-label="Filter by evidence disposition" value={disposition} onChange={(e) => { setPage(0); setDisposition(e.target.value); }}>
+              {["confirmed_defect", "reproduced_candidate", "advisory", "unconfirmed_candidate", "qualitative_observation", "measurement", "testing_limitation", "all"].map((key) => <option key={key} value={key}>{key.replace(/_/g, " ")}</option>)}
+            </select>
             <select
               aria-label="Filter by engine"
               value={engineFilter}
-              onChange={(e) => setEngineFilter(e.target.value)}
+              onChange={(e) => { setPage(0); setEngineFilter(e.target.value); }}
               className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-xs text-[var(--text-primary)]"
             >
               <option value="all">All engines</option>
@@ -231,7 +249,7 @@ export default function RunReportPage() {
             <select
               aria-label="Filter by severity"
               value={severityFilter}
-              onChange={(e) => setSeverityFilter(e.target.value)}
+              onChange={(e) => { setPage(0); setSeverityFilter(e.target.value); }}
               className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-xs text-[var(--text-primary)]"
             >
               <option value="all">All severities</option>
@@ -245,7 +263,15 @@ export default function RunReportPage() {
         </div>
 
         <div className="divide-y divide-[var(--border-subtle)]">
-          {filteredFindings.map((f) => (
+          {filteredFindings.length > pageSize && (
+            <nav aria-label="Finding pages" className="flex items-center gap-4 px-4 py-2 text-xs">
+              <button type="button" disabled={!page} onClick={() => setPage(page - 1)}>Previous</button>
+              <span>Page {page + 1} of {Math.ceil(filteredFindings.length / pageSize)}</span>
+              <button type="button" disabled={(page + 1) * pageSize >= filteredFindings.length}
+                onClick={() => setPage(page + 1)}>Next</button>
+            </nav>
+          )}
+          {filteredFindings.slice(page * pageSize, (page + 1) * pageSize).map((f) => (
             <Link
               key={f.id}
               href={`/runs/${runId}/findings/${f.id}`}
@@ -253,7 +279,8 @@ export default function RunReportPage() {
             >
               <div className="min-w-0 flex-1 space-y-1">
                 <div className="flex flex-wrap items-center gap-2">
-                  <SeverityBadge severity={f.severity} />
+                  {f.disposition === "confirmed_defect" && <SeverityBadge severity={f.severity} />}
+                  <span>{(f.disposition || "unconfirmed_candidate").replaceAll("_", " ")}</span>
                   <ProvenanceBadge provenance={f.provenance} />
                   <span className="font-mono text-[11px] text-[var(--text-muted)]">{f.engine}</span>
                   <span className="truncate text-sm font-medium text-[var(--text-primary)]">
@@ -263,7 +290,7 @@ export default function RunReportPage() {
                 <p className="truncate text-xs text-[var(--text-secondary)]">{f.summary}</p>
               </div>
               <div className="flex items-center gap-4">
-                <ConfidenceMeter confidence={f.confidence} />
+                <span>{f.independent_verification?.replaceAll("_", " ")}</span>
                 <span className="font-mono text-xs text-[var(--text-muted)]">{f.status}</span>
                 <span className="text-xs font-medium text-[var(--accent)]">Open workbench</span>
               </div>
@@ -323,7 +350,7 @@ export default function RunReportPage() {
                 </a>
                 <button
                   type="button"
-                  onClick={() => navigator.clipboard.writeText(shareUrl).catch(() => {})}
+                  onClick={() => navigator.clipboard.writeText(shareUrl).catch(() => setError("Copy failed. Select the link to copy it manually."))}
                   aria-label="Copy volunteer share URL"
                   className="ml-1 text-emerald-200 hover:text-white"
                 >

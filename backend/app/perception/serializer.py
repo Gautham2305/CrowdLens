@@ -14,7 +14,7 @@ from PIL import Image, ImageDraw
 from playwright.async_api import Error as BrowserError
 from playwright.async_api import Page
 
-from backend.app.security.redactor import mask_screenshot_boxes, redact_text
+from backend.app.security.redactor import mask_screenshot_boxes, observed_secrets, redact_text
 
 PROMPT_INJECTION_PATTERNS = [
     re.compile(r"ignore\s+(?:all\s+)?previous\s+instructions", re.IGNORECASE),
@@ -235,6 +235,21 @@ EXTRACT_ELEMENTS_JS = """
     viewport_blocks: textBlocks.filter(b => b.viewport).slice(0, 35),
     scroll: [Math.round(scrollY), innerHeight, document.documentElement.scrollHeight],
     hidden_texts: hiddenInjectionTexts.slice(0, 10),
+    page_tokens: (() => {
+      const named = /csrf|xsrf|token|nonce|auth|session|secret|jwt/i, found = [];
+      for (const el of document.querySelectorAll('input[type=hidden],meta[name][content]')) {
+        const name = el.name || el.id || '';
+        if (named.test(name)) found.push([name, (el.value ?? el.content ?? '').slice(0, 4096)]);
+      }
+      for (const kind of ['localStorage', 'sessionStorage']) {
+        try {
+          for (const [name, value] of Object.entries(window[kind])) {
+            if (named.test(name)) found.push([name, String(value).slice(0, 4096)]);
+          }
+        } catch { /* Storage is unavailable in an opaque origin. */ }
+      }
+      return found.slice(0, 60);
+    })(),
     headings,
     viewport_headings: viewportHeadings,
     content_sections: contentSections,
@@ -389,6 +404,8 @@ async def capture_observation(
 ) -> PageObservation:
     """Capture DOM, AX-tree, Set-of-Mark screenshot, and apply mechanical persona filters."""
     raw = await page.evaluate(EXTRACT_ELEMENTS_JS, PENDING_UPDATE_SELECTOR)
+    for name, value in raw.get("page_tokens", []):
+        observed_secrets().add(name, value)
     elements = [InteractiveElement(**e) for e in raw["elements"]]
     for element in elements:
         element.name = redact_text(element.name, extra_secrets)

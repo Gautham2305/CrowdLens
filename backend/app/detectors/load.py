@@ -115,6 +115,7 @@ async def run_authorized_load_test(
 
     policy = EgressScopePolicy(
         run_id=run_id, primary_hosts=set(allowed_primary_hosts), max_requests_per_second=max(250, target_vus * 25),
+        download_budget=8 * 2**30, connection_budget=2**30,
     )
     async with contextlib.AsyncExitStack() as stack:
         if target_process_isolation_required():

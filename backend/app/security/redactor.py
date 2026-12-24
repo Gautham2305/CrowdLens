@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import io
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from PIL import Image, ImageDraw
 
@@ -31,11 +33,66 @@ TOKEN_PATTERNS = [
 ]
 
 
+_SECRET_NAME = re.compile(r"sess|sid\b|auth|token|csrf|xsrf|jwt|secret|remember|connect\.|__host-|__secure-", re.IGNORECASE)
+_PUBLIC_COOKIE = re.compile(r"^(?:_ga|_gid|_gcl|_fbp|ajs_|optimizely|amplitude|locale|lang|theme|consent)", re.IGNORECASE)
+
+
+class ObservedSecrets:
+    """Values that the target issued during this run. No configuration can list them in advance."""
+
+    def __init__(self) -> None:
+        self.values: dict[str, None] = {}
+
+    def add(self, name: str, value: str | None) -> None:
+        """Keep a value that acts as a credential. Short values such as "true" would blank ordinary text."""
+        for item in {value or "", unquote(value or "")}:
+            named = bool(_SECRET_NAME.search(name))
+            if len(item) >= (8 if named else 20) and not item.isalpha() and not _PUBLIC_COOKIE.match(name) and len(self.values) < 400:
+                self.values[item] = None
+
+    def from_headers(self, request: dict[str, str], response: dict[str, str]) -> None:
+        for line in response.get("set-cookie", "").splitlines():
+            name, _, rest = line.partition("=")
+            self.add(name.strip(), rest.split(";", 1)[0].strip('" '))
+        for pair in request.get("cookie", "").split(";"):
+            name, _, value = pair.partition("=")
+            self.add(name.strip(), value.strip('" '))
+        for headers in (request, response):
+            for name, value in headers.items():
+                if name in SENSITIVE_HEADER_NAMES - {"cookie", "set-cookie", "proxy-authorization"}:
+                    self.add("token", value.rpartition(" ")[2])
+
+
+_observed: ContextVar[ObservedSecrets | None] = ContextVar("observed_secrets", default=None)
+
+
+def observed_secrets() -> ObservedSecrets:
+    """Return the registry of the current run. Tasks that the run starts share it."""
+    current = _observed.get()
+    if current is None:
+        current = ObservedSecrets()
+        _observed.set(current)
+    return current
+
+
+@contextmanager
+def redact_observed_secrets() -> Iterator[ObservedSecrets]:
+    token = _observed.set(ObservedSecrets())
+    try:
+        yield observed_secrets()
+    finally:
+        _observed.reset(token)
+
+
 def redact_text(text: str, extra_secrets: Iterable[str] = ()) -> str:
     """Scrub known secret patterns and runtime decrypted credentials from text."""
     out = text
     for secret in extra_secrets:
         if secret and len(secret) >= 4:
+            out = out.replace(secret, "[REDACTED_SECRET]")
+    observed = _observed.get()
+    if observed is not None:
+        for secret in sorted(observed.values, key=len, reverse=True):
             out = out.replace(secret, "[REDACTED_SECRET]")
     for pat in TOKEN_PATTERNS:
         out = pat.sub("[REDACTED_TOKEN]", out)

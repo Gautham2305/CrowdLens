@@ -22,7 +22,7 @@ from backend.app.browser.resources import BrowserSlots
 from backend.app.config import get_settings
 from backend.app.security.egress_proxy import EgressScopePolicy, get_global_egress_proxy, isolated_egress_proxy
 from backend.app.security.process_sandbox import PROXY_PORT, target_process_isolation_required
-from backend.app.security.redactor import redact_evidence_url, redact_text
+from backend.app.security.redactor import observed_secrets, redact_evidence_url, redact_text
 
 
 @dataclass
@@ -302,6 +302,8 @@ class BoundedBrowserPool:
 
             context = await browser.new_context(**ctx_kwargs)
             resources = ResourceJournal(spec.extra_secrets)
+            origin = f"https://{next(iter(sorted(spec.allowed_primary_hosts)), 'target')}/"
+            policy.on_limit = lambda limit: resources.add(origin, "session", "policy_rejected", reason=f"limit_{limit}")
             guard = ReadGuard(scope, policy.primary_hosts | policy.third_party_allowlist, resources)
             denied: dict[Any, str] = {}
             if guarded:
@@ -389,6 +391,13 @@ class BoundedBrowserPool:
                     else document.addEventListener('DOMContentLoaded', zoom, {{once: true}});
                 }})();""")
 
+            learned = observed_secrets()
+
+            async def learn(response: Any) -> None:
+                with contextlib.suppress(BrowserError):
+                    learned.from_headers(await response.request.all_headers(), await response.all_headers())
+
+            context.on("response", learn)
             session = ManagedBrowserSession(
                 spec=spec,
                 context=context,

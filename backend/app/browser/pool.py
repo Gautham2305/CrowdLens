@@ -454,6 +454,10 @@ class BoundedBrowserPool:
         if self._pw is not None:
             await self._pw.stop()
             self._pw = None
+        # A closed pool holds locks of the loop that used it, so the next caller gets a new one.
+        global _pool
+        if _pool is self:
+            _pool = None
 
 
 _pool: BoundedBrowserPool | None = None

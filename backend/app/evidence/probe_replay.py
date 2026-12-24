@@ -8,12 +8,11 @@ from urllib.parse import urlsplit
 from playwright.async_api import Error as BrowserError
 
 from backend.app.agent.runtime import CandidateFinding
-from backend.app.browser.network import usable_document
 from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
 from backend.app.browser.resources import BrowserCapacityError
 from backend.app.detectors.accessibility import _find_axe_script, install_axe, reproduce_focus_drop
 from backend.app.detectors.responsive import RESPONSIVE_AUDIT_JS, VIEWPORTS
-from backend.app.detectors.semantic_states import open_native_disclosure
+from backend.app.detectors.states import located, open_state, state_key
 from backend.app.security.http_client import http_origin
 from backend.app.security.policy_gate import PolicyContext, ProposedAction, evaluate_action
 from backend.app.security.redactor import redact_text
@@ -44,8 +43,8 @@ def exact_probe_kind(candidate: CandidateFinding) -> str | None:
 
 
 async def replay_exact_probes(run_id: str, entry_url: str, hosts: set[str],
-                              candidates: list[CandidateFinding]) -> tuple[dict[int, str], set[int]]:
-    """Return proven candidate indexes and layout checks limited by blocked style assets."""
+                              candidates: list[CandidateFinding]) -> tuple[dict[int, str], set[int], set[int]]:
+    """Return proven candidate indexes, layout checks limited by blocked style assets, and every index that was tried."""
     scope = PolicyContext(mode="observe", allowed_origins=hosts, test_inbox_domains=set(),
                           payment_sandbox_verified=False, live_payment_detected=False)
     routes = defaultdict(lambda: defaultdict(list))
@@ -62,22 +61,23 @@ async def replay_exact_probes(run_id: str, entry_url: str, hosts: set[str],
         except (ValueError, SSRFBlockedError):
             continue
         detail = candidate.evidence_detail
-        routes[url][detail.get("viewport", "desktop_1440"), detail.get("disclosure")].append((index, kind, detail))
+        state = {"url": url, **located(detail)}
+        routes[url][detail.get("viewport", "desktop_1440"), state_key(state)].append((state, (index, kind, detail)))
     if not routes:
-        return {}, set()
+        return {}, set(), set()
     try:
         axe_source = _find_axe_script()
     except OSError:
         axe_source = None
     proved = {}
-    restricted_layout = set()
+    restricted_layout, attempted = set(), set()
     sessions = (group for round_ in zip_longest(*(
-        [(url, viewport, disclosure, probes) for (viewport, disclosure), probes in variants.items()]
+        [(url, viewport, rows[0][0], [row[1] for row in rows]) for (viewport, _), rows in variants.items()]
         for url, variants in routes.items()
     )) for group in round_ if group is not None)
     try:
         async with asyncio.timeout(90):
-            for number, (url, viewport, disclosure, probes) in enumerate(islice(sessions, 36)):
+            for number, (url, viewport, state, probes) in enumerate(islice(sessions, 36)):
                 width, height, mobile = _VIEWPORTS[viewport]
                 spec = BrowserSessionSpec(run_id=run_id, session_id=f"probe_replay_{number}",
                                           allowed_primary_hosts=hosts, read_only=True, record_har=False,
@@ -86,11 +86,9 @@ async def replay_exact_probes(run_id: str, entry_url: str, hosts: set[str],
                 try:
                     async with get_browser_pool().open_session(spec) as session:
                         page = session.page
-                        response = await page.goto(url, wait_until="load", timeout=5000)
-                        if not usable_document(response, page.url, url):
+                        if await open_state(session, state, limit_ms=6000):
                             continue
-                        if disclosure and not await open_native_disclosure(page, disclosure, url, spec):
-                            continue
+                        attempted.update(index for index, _, _ in probes)
                         fonts_ready = await page.evaluate(_FONT_READY)
                         if any(event.resource_type in {"stylesheet", "font"}
                                and event.outcome in {"policy_rejected", "third_party_restricted"}
@@ -107,7 +105,7 @@ async def replay_exact_probes(run_id: str, entry_url: str, hosts: set[str],
                     continue
     except TimeoutError:
         pass
-    return proved, restricted_layout
+    return proved, restricted_layout, attempted
 
 
 async def _match_probes(page, url, probes, width, axe_source, fonts_ready):
@@ -121,9 +119,11 @@ async def _match_probes(page, url, probes, width, axe_source, fonts_ready):
             violations = []
     except BrowserError:
         violations = []
-    overflow = False
+    overflowing: set[str | None] = set()
     if any(kind == "css_viewport_overflow_replay" for _, kind, _ in probes):
-        overflow = (await page.evaluate(RESPONSIVE_AUDIT_JS, width))["overflowX"]
+        # The same element must cause it. Another element on the same page is another defect.
+        audit = await page.evaluate(RESPONSIVE_AUDIT_JS, width)
+        overflowing = {row["selector"] for row in audit["culprits"]} | ({None} if audit["overflowX"] else set())
     focus = await reproduce_focus_drop(page, selectors) if selectors else set()
     if page.url != url:
         return {}
@@ -150,6 +150,6 @@ async def _match_probes(page, url, probes, width, axe_source, fonts_ready):
             elif match in fallback:
                 result[index] = "target_size_layout_replay"
         elif (kind == "keyboard_focus_drop_replay" and detail.get("selector") in focus
-              or kind == "css_viewport_overflow_replay" and overflow):
+              or kind == "css_viewport_overflow_replay" and detail.get("selector") in overflowing):
             result[index] = kind
     return result

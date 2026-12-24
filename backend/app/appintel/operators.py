@@ -85,7 +85,8 @@ def _rank(reveal: str) -> tuple[int, int]:
     return order.get(kind, 3), len(name)
 
 
-def _candidates(observation: PageObservation, policy: PolicyContext, *, contained: bool, tried: set[tuple[str, str]]) -> list:
+def offered(observation: PageObservation, policy: PolicyContext, *, contained: bool, tried: set[tuple[str, str]], limit: int = PRESSES_PER_PAGE) -> list:
+    """The controls that policy allows us to press, the most promising first."""
     chosen = []
     for element in observation.elements:
         name = " ".join(element.name.split())
@@ -98,7 +99,7 @@ def _candidates(observation: PageObservation, policy: PolicyContext, *, containe
             chosen.append(element)
     # Controls that announce hidden content come first, then the main region, then the rest.
     return sorted(chosen, key=lambda e: (not (e.expanded == "false" or e.role in {"tab", "summary", "menuitem"}),
-                                         e.landmark != "main", not e.in_viewport))[:PRESSES_PER_PAGE]
+                                         e.landmark != "main", not e.in_viewport))[:limit]
 
 
 async def replay(session, page, url: str, steps: list[OperatorStep], *, contained: bool, limit_ms: float = 8000) -> bool:
@@ -159,7 +160,7 @@ async def explore_operators(
             stable = {normalize_visible_text(h) for h in again.headings}
             state["stable_headings"] = [h for h in before.headings if normalize_visible_text(h) in stable]
         baseline = reveal_items(before) | reveal_items(again)
-        for element in _candidates(before, policy, contained=contained, tried=tried):
+        for element in offered(before, policy, contained=contained, tried=tried):
             if presses >= MAX_PRESSES or time.monotonic() >= deadline:
                 break
             name = " ".join(element.name.split())

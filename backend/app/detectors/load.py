@@ -1,4 +1,7 @@
-"""Engine 8: Authorized Load, HAR-to-k6 Compiler, Concurrent UX Probe & Emergency Kill Switch."""
+"""Run a short, authorized smoke load against addresses that the run already read.
+
+It answers whether the site stays healthy under a small number of simultaneous visitors. It is not a capacity test.
+"""
 
 from __future__ import annotations
 
@@ -13,7 +16,7 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from backend.app.agent.runtime import CandidateFinding
-from backend.app.browser.network import usable_document
+from backend.app.browser.network import route_template, usable_document
 from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
 from backend.app.config import get_settings
 from backend.app.security.egress_proxy import (
@@ -63,7 +66,7 @@ def compile_har_to_k6(
             endpoints.setdefault(endpoint, None)
 
     req_lines = [
-        f"  {{ const r = http.get({json.dumps(url)}, params); check(r, {{ 'status < 500': (res) => res.status < 500 }}); }}"
+        f"  {{ const r = http.get({json.dumps(url)}, {{ ...params, tags: {{ name: {json.dumps(route_template(urlsplit(url).path))} }} }}); check(r, {{ 'status < 500': (res) => res.status < 500 }}); }}"
         for url in list(endpoints)[:12]
     ]
 
@@ -242,10 +245,10 @@ async def _execute_profile(
             CandidateFinding(
                 category="load",
                 engine="load",
-                title=f"Capacity degradation at {target_vus} VUs (p95={round(p95_ms)}ms, errors={fail_rate*100:.1f}%)",
+                title=f"The site slows down or fails with {target_vus} simultaneous visitors",
                 summary=(
-                    f"Authorized k6 load run ({target_vus} VUs, {total_reqs} requests) measured p95={p95_ms:.1f}ms "
-                    f"and failure rate={fail_rate*100:.2f}%. Concurrent browser latencies: {ux_probe_latencies}ms."
+                    f"In a {duration_seconds}-second smoke load with {total_reqs} requests, 95% finished within {p95_ms:.0f} ms and "
+                    f"{fail_rate*100:.1f}% failed. This does not measure the capacity of the site."
                 ),
                 provenance="measured",
                 severity_hint="critical" if fail_rate > 0.1 else "high",
@@ -257,6 +260,7 @@ async def _execute_profile(
                 device_name="protocol+browser",
                 modality="protocol",
                 evidence_detail={
+                    "root_cause": "degrades_under_smoke_load", "profile": "smoke_load",
                     "target_vus": target_vus,
                     "total_reqs": total_reqs,
                     "p95_ms": round(p95_ms, 2),
@@ -270,6 +274,7 @@ async def _execute_profile(
     return findings, {
         "status": "aborted" if aborted_reason else ("completed" if proc.returncode == 0 and total_reqs else "failed"),
         "aborted_reason": aborted_reason,
+        "profile": "smoke_load",
         "target_vus": target_vus,
         "total_requests": total_reqs,
         "p95_ms": round(p95_ms, 2),

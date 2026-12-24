@@ -1,4 +1,4 @@
-"""Engine 1: Functional Reliability & Bug Detection (JS errors, HTTP 4xx/5xx, dead clicks, stuck spinners, form probes)."""
+"""Find what is broken: failed requests, uncaught errors, missing images and controls that do not work when pressed."""
 
 from __future__ import annotations
 
@@ -12,8 +12,9 @@ from backend.app.agent.journey import fingerprint, page_context
 from backend.app.agent.runtime import AgentSessionOutcome, CandidateFinding
 from backend.app.browser.network import resource_identity, usable_document
 from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
+from backend.app.detectors.interactions import probe_interactions
 from backend.app.perception.serializer import capture_observation
-from backend.app.security.policy_gate import EnvironmentMode
+from backend.app.security.policy_gate import EnvironmentMode, PolicyContext
 
 
 def _fingerprint_error(text: str) -> str:
@@ -28,8 +29,10 @@ async def run_functional_engine(
     agent_outcomes: list[AgentSessionOutcome],
     mode: EnvironmentMode,
     stats: dict[str, Any] | None = None,
+    policy: PolicyContext | None = None,
+    recipes: list[dict[str, Any]] | None = None,
 ) -> list[CandidateFinding]:
-    """Consolidate runtime agent functional telemetry + run active boundary & double-submit probes."""
+    """Collect the failures that personas met, load each page once, then press each safe control once."""
     findings: list[CandidateFinding] = []
     seen_fingerprints: set[str] = set()
     coverage_limits: Counter[str] = Counter()
@@ -116,13 +119,6 @@ async def run_functional_engine(
                         )
                     )
 
-            # Check stuck spinners / aria-busy
-            stuck = await page.evaluate(
-                """() => Array.from(document.querySelectorAll('[aria-busy="true"], .spinner, .loading')).length"""
-            ) if document_loaded else 0
-            if stuck:
-                await page.wait_for_timeout(1200)
-
             # Check interactive toggles / checkboxes for JS uncaught errors
             if document_loaded and mode != "observe":
                 toggles = await page.locator("input[type='checkbox'], input[type='radio']").all()
@@ -174,7 +170,7 @@ async def run_functional_engine(
                             device_name="desktop_1440",
                             modality="pointer",
                             screenshot_png=shot,
-                            evidence_detail={"pageerror": pe},
+                            evidence_detail={"pageerror": pe, "root_cause": "uncaught_exception"},
                         )
                     )
 
@@ -203,9 +199,14 @@ async def run_functional_engine(
                                 device_name="desktop_1440",
                                 modality="pointer",
                                 screenshot_png=shot,
-                                evidence_detail=rv,
+                                evidence_detail={**rv, "root_cause": "failed_request"},
                             )
                         )
+    interactions: dict[str, Any] = {}
+    if policy is not None and mode == "observe":
+        pressed, interactions = await probe_interactions(
+            run_id=run_id, hosts={primary_host}, states=[*discovered_states, *(recipes or [])], policy=policy)
+        findings.extend(pressed)
     if stats is not None:
-        stats.update(resource_observations=dict(coverage_limits), examples=examples)
+        stats.update(resource_observations=dict(coverage_limits), examples=examples, interactions=interactions)
     return findings

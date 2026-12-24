@@ -38,7 +38,7 @@ from backend.app.db.models import (
 )
 from backend.app.db.session import get_db_dependency, get_tenant_session
 from backend.app.detectors.load import compile_har_to_k6, run_authorized_load_test
-from backend.app.evidence.confirmation import publication_v2, summary_v2
+from backend.app.evidence.confirmation import certify, publication_v2, summary_v2
 from backend.app.evidence.native_review import apply_review
 from backend.app.evidence.store import UNVERIFIED_MEDIA_KINDS, EvidenceStore, manifest_public_key, verify_run_manifest
 from backend.app.llm.allocation import INTERVIEW_QUESTIONS, Allocation
@@ -67,6 +67,7 @@ def _finding_labels(finding: Finding, signed_digests: set[tuple[str, str]]) -> d
             if (ref.get("kind"), ref.get("sha256")) in signed_digests]
     labels = publication_v2(finding.provenance, finding.category, metrics, refs)
     apply_review(labels, finding, signed_digests)
+    certify(labels, finding, signed_digests)
     return labels
 
 
@@ -232,7 +233,7 @@ async def get_run_detail(
     summary = summary_v2(run.summary_json)
     summary["finding_counts"] = {"total": len(labels), **{
         severity: sum(row["severity"] == severity for row in labels.values())
-        for severity in ("critical", "high", "medium", "low", "unrated")
+        for severity in ("critical", "high", "medium", "low", "info", "unrated")
     }}
     for disposition in ("confirmed_defect", "reproduced_candidate", "unconfirmed_candidate", "testing_limitation",
                         "qualitative_observation", "advisory", "measurement"):

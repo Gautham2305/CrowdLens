@@ -51,6 +51,7 @@ from backend.app.detectors.payments import passive_offer_checks, run_payments_en
 from backend.app.detectors.performance import run_performance_engine
 from backend.app.detectors.responsive import run_responsive_engine
 from backend.app.detectors.security_hygiene import run_security_hygiene_engine
+from backend.app.detectors.states import recipe_states
 from backend.app.detectors.usability import run_usability_engine
 from backend.app.evidence.pipeline import verify_and_assemble_findings
 from backend.app.evidence.store import EvidenceStore, StoredArtifact, index_artifact, sign_run_manifest
@@ -687,6 +688,7 @@ async def execute_full_run(
     all_candidates: list[CandidateFinding] = []
     discovery_states = discovery.app_model["states"]
     states_list = specialist_states(entry_url, discovery_states, agent_outcomes) if mode == "observe" else discovery_states
+    recipes = recipe_states(discovery.app_model.get("operators") or []) if mode == "observe" and not extra_secrets else []
 
     functional_meta: dict[str, Any] = {}
     if cov_by_engine["functional"].status == "scheduled":
@@ -699,6 +701,8 @@ async def execute_full_run(
                 agent_outcomes=agent_outcomes,
                 mode=mode,
                 stats=stats,
+                policy=objective_policy if unified and not extra_secrets else None,
+                recipes=recipes,
             )
             return findings, stats
 
@@ -709,13 +713,14 @@ async def execute_full_run(
     if cov_by_engine["usability"].status == "scheduled":
         usability_findings, journey_analytics = await measured_unit("usability", lambda: run_usability_engine(
             run_id=run_id_str, org_id=str(org_id), app_model=discovery.app_model, agent_outcomes=agent_outcomes,
+            llm_gateway=gw if grounded_intelligence and not extra_secrets else None,
         ))
         all_candidates.extend(usability_findings)
 
     a11y_meta: dict[str, Any] = {}
     if cov_by_engine["accessibility"].status == "scheduled":
         a11y_findings, a11y_meta = await measured_unit("accessibility", lambda: run_accessibility_engine(
-            run_id=run_id_str, entry_url=entry_url, discovered_states=states_list, agent_outcomes=agent_outcomes,
+            run_id=run_id_str, entry_url=entry_url, discovered_states=states_list + recipes, agent_outcomes=agent_outcomes,
         ))
         all_candidates.extend(a11y_findings)
 
@@ -726,7 +731,7 @@ async def execute_full_run(
             urls: set[str] = set()
             limits: list[dict[str, Any]] = []
             findings = await run_responsive_engine(
-                run_id=run_id_str, entry_url=entry_url, discovered_states=states_list, completed_urls=urls,
+                run_id=run_id_str, entry_url=entry_url, discovered_states=states_list + recipes, completed_urls=urls,
                 coverage_limits=limits,
             )
             return findings, {"urls": sorted(urls), "limits": limits}
@@ -739,7 +744,7 @@ async def execute_full_run(
     xbr_meta: dict[str, Any] = {}
     if cov_by_engine["cross_browser"].status == "scheduled" and do_cross_browser and not is_instant:
         xbr_findings, xbr_meta = await measured_unit("cross_browser", lambda: run_cross_browser_engine(
-            run_id=run_id_str, entry_url=entry_url, discovered_states=states_list
+            run_id=run_id_str, entry_url=entry_url, discovered_states=states_list + recipes,
         ))
         all_candidates.extend(xbr_findings)
 
@@ -747,21 +752,17 @@ async def execute_full_run(
     if cov_by_engine["performance"].status == "scheduled":
         perf_findings, perf_meta = await measured_unit("performance", lambda: run_performance_engine(
             run_id=run_id_str, entry_url=entry_url, discovered_states=states_list,
-            include_external_checks=do_lighthouse,
+            include_external_checks=do_lighthouse, recipes=recipes,
         ))
         all_candidates.extend(perf_findings)
 
     pay_meta: dict[str, Any] = {}
-    if cov_by_engine["payments"].status == "scheduled":
-        pay_findings, pay_meta = await run_payments_engine(
-            run_id=run_id_str,
-            entry_url=entry_url,
-            discovered_states=states_list,
-            fingerprint=discovery.fingerprint,
-            mode=mode,
-        )
-        all_candidates.extend(pay_findings)
     if cov_by_engine["payments"].reason != "Excluded by run configuration":
+        # Comparing advertised prices only reads pages. The engine itself refuses card entry without an attested sandbox.
+        pay_findings, pay_meta = await measured_unit("payments", lambda: run_payments_engine(
+            run_id=run_id_str, entry_url=entry_url, discovered_states=states_list, fingerprint=discovery.fingerprint, mode=mode,
+        ))
+        all_candidates.extend(pay_findings)
         pay_meta["passive_offers"] = passive_offer_checks(discovery_states)
 
     sec_meta: dict[str, Any] = {}
@@ -835,6 +836,9 @@ async def execute_full_run(
         item.engine: {"status": "completed" if item.status == "scheduled" else item.status, "reason": item.reason}
         for item in coverage_items
     }
+    if (pay_meta.get("prices") or {}).get("plans_read") and pay_meta["active_checks"] == "not_authorized":
+        engine_execution["payments"] = {"status": "partial", "reason":
+            f"Compared {pay_meta['prices']['plans_read']} priced plans on {pay_meta['prices']['pages_read']} pages. Active checkout checks were not authorized."}
     if pay_meta.get("passive_offers"):
         engine_execution["payments"]["passive_read_only"] = "measured"
     incomplete_resources = sum(functional_meta.get("resource_observations", {}).values())
@@ -853,7 +857,7 @@ async def execute_full_run(
     if cov_by_engine["cross_browser"].status == "scheduled":
         if not do_cross_browser or is_instant:
             engine_execution["cross_browser"] = {"status": "skipped", "reason": "Cross-browser execution was disabled for this run."}
-        elif xbr_meta.get("unavailable_engines") or any(result.get("failed_routes") for result in xbr_meta.get("results", {}).values()):
+        elif xbr_meta.get("unavailable_engines") or any(result.get("failed_routes") or result.get("limited_routes") for result in xbr_meta.get("results", {}).values()):
             engine_execution["cross_browser"] = {"status": "partial", "reason": "At least one browser or requested document was unavailable."}
     if cov_by_engine["load"].status == "scheduled":
         engine_execution["load"] = {"status": load_meta.get("status", "inconclusive"),
@@ -941,6 +945,10 @@ async def execute_full_run(
             verify_browser_controls=unified and mode == "observe" and do_live_replay,
             extra_secrets=extra_secrets,
             stats=stats,
+            routes_inspected=len({row["url"] for row in states_list}),
+            journey_contexts=frozenset({page_context(entry_url)} | {
+                persona.mission.objective_contract.destination_context for persona in personas
+                if persona.mission.objective_contract and persona.mission.objective_contract.destination_context}),
         )
         return findings, artifacts, stats
 

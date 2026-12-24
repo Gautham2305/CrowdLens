@@ -100,6 +100,6 @@ async def inspect_section_links(*, run_id: str, url: str, task_id: str) -> tuple
         modality="pointer", canonical_defect=fingerprint("missing_fragment_target", url, entry["control"], entry["target"]),
         evidence_detail={"root_cause": "missing_fragment_target", "control": entry["control"],
                          "target": entry["target"], "observations_agreed": 2, "route_check": "unchanged",
-                         "distinct_fragment_transition": True, "independent_samples": [1, 2]},
+                         "distinct_fragment_transition": True},
     ) for entry in broken if entry in second)
     return tuple(observations), findings

@@ -14,6 +14,11 @@ def resource_identity(url: str) -> str:
     return sha256(urldefrag(url).url.encode()).hexdigest()
 
 
+def route_template(path: str) -> str:
+    """Give /orders/18 and /orders/42 one name, so that a list of records counts as one endpoint."""
+    return re.sub(r"/(?:\d+|[0-9a-fA-F-]{16,}|(?=[\w-]*\d)[\w-]{20,})(?=/|$)", "/:id", path or "/")
+
+
 @dataclass(frozen=True)
 class ResourceEvent:
     sequence: int
@@ -51,6 +56,19 @@ class ResourceJournal:
                     and event.status == 200 and event.identity == resource_identity(event.url)
                     and not urlsplit(event.url).query and not urlsplit(event.url).username
                     and (urlsplit(event.url).scheme, urlsplit(event.url).netloc) == (root.scheme, root.netloc)))[:12]
+
+    def read_endpoints(self, origin: str) -> list[str]:
+        """Same-origin documents and data that were read with GET and answered, one address for each route template."""
+        root = urlsplit(origin)
+        chosen: dict[tuple[bool, str], str] = {}
+        for event in self._events:
+            parts = urlsplit(event.url)
+            # A redacted address no longer matches its own identity, and it must not be replayed.
+            if (event.method == "GET" and event.outcome == "response_ok" and event.status == 200 and event.resource_type in {"document", "fetch", "xhr"}
+                    and (parts.scheme, parts.netloc) == (root.scheme, root.netloc) and not parts.query and not parts.username
+                    and event.identity == resource_identity(event.url)):
+                chosen.setdefault((event.resource_type == "document", route_template(parts.path)), event.url)
+        return list(chosen.values())[:12]
 
     def layout_limitation(self, after: int) -> dict:
         events = self.since(after)

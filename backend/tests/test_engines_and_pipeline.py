@@ -18,7 +18,7 @@ from backend.app.detectors.accessibility import run_accessibility_engine
 from backend.app.detectors.cross_browser import run_cross_browser_engine
 from backend.app.detectors.functional import run_functional_engine
 from backend.app.detectors.load import compile_har_to_k6, run_authorized_load_test
-from backend.app.detectors.payments import run_payments_engine
+from backend.app.detectors.payments import SandboxCheckout, run_payments_engine
 from backend.app.detectors.performance import run_performance_engine
 from backend.app.detectors.responsive import run_responsive_engine
 from backend.app.detectors.security_hygiene import run_security_hygiene_engine
@@ -105,7 +105,7 @@ async def test_all_nine_engines_against_proving_ground_and_exporters(proving_gro
             discovered_states=states + [{"url": f"{proving_ground_server}/shop/cart?defects=all"}],
         )
         assert any("overflow" in f.title.lower() for f in resp_f)
-        assert any("occluded" in f.title.lower() for f in resp_f)
+        assert any(f.evidence_detail.get("root_cause") == "control_occluded" for f in resp_f)
 
         # 5. Cross-Browser Engine (Chromium, Firefox, WebKit)
         xbr_f, xbr_meta = await run_cross_browser_engine(
@@ -144,11 +144,11 @@ async def test_all_nine_engines_against_proving_ground_and_exporters(proving_gro
             discovered_states=states,
             fingerprint=disc_saas.fingerprint,
             mode="sandbox",
+            checkout=SandboxCheckout(paid_text="Pro Plan Active"),
         )
         assert pay_meta["card_entry_executed"] is True
         assert pay_meta["cancellation_steps"] >= 5
-        assert any("price mismatch" in f.title.lower() for f in pay_f)
-        assert any("entitlement" in f.title.lower() for f in pay_f)
+        assert {f.evidence_detail["root_cause"] for f in pay_f} >= {"silent_decline", "entitlement_not_granted", "cancellation_friction"}
 
         # 7b. Live-payment hard refusal check (pk_live_ MUST block card input 100%)
         live_pay_f, live_pay_meta = await run_payments_engine(

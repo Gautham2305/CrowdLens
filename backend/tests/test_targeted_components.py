@@ -223,7 +223,9 @@ async def test_new_browser_controls_cover_exact_targets_dynamic_state_and_negati
         mismatched_target = replace(images[0], canonical_defect=None,
                                     evidence_detail={"rule_id": "image-alt", "selector": "#absent", "target_path": ["#absent"]})
         restricted_url = root + "/restricted-layout"
-        restricted = [replace(item, url=restricted_url, canonical_defect=None) for item in (
+        # These stand for other components, so they must not join the defects above.
+        restricted = [replace(item, url=restricted_url, canonical_defect=None, evidence_detail={
+            key: value for key, value in item.evidence_detail.items() if key != "component"}) for item in (
             next(item for item in responsive if item.evidence_detail.get("root_cause") == "horizontal_overflow"),
             next(item for item in responsive if item.evidence_detail.get("rule_id") == "target-size"),
             images[1],
@@ -233,7 +235,10 @@ async def test_new_browser_controls_cover_exact_targets_dynamic_state_and_negati
             candidates=a11y + responsive + [mismatched_target] + restricted, total_personas=1,
             allowed_primary_hosts=hosts, store=EvidenceStore(tmp_path),
             verify_browser_controls=True, allow_media=False, stats=stats)
-        proofs = {item.metrics.get("selector"): item.metrics.get(VERIFICATION_KEY, {}).get("kind") for item in findings}
+        # Marks 4 and 5 are the same component without a name, so they are one defect that lists both places.
+        proofs = {place.get("selector"): item.metrics.get(VERIFICATION_KEY, {}).get("kind")
+                  for item in findings for place in item.affected["occurrences"] if place["url"] in {affected, item.metrics.get("url")}
+                  or item.affected["occurrence_count"] == 1}
         assert proofs["#early"] == "keyboard_focus_drop_replay"
         assert proofs["#mark-5"] == proofs["#detail-action"] == "exact_axe_target_replay"
         assert "#semantic" in proofs and proofs["#semantic"] is None

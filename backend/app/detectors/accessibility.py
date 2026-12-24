@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import re
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -20,6 +22,14 @@ from backend.app.detectors.semantic_states import (
     FOCUS_PROBE_JS,
     VISUAL_HEADING_JS,
     open_native_disclosure,
+)
+from backend.app.detectors.states import (
+    blocked_inputs,
+    components,
+    depends_on,
+    located,
+    open_state,
+    state_key,
 )
 from backend.app.perception.serializer import EXTRACT_ELEMENTS_JS
 
@@ -70,17 +80,21 @@ async def install_axe(page, source: str) -> None:
     await page.evaluate(source)
 
 
-async def exact_axe_findings(page, url, violations, *, disclosure=None, limited=None):
+async def exact_axe_findings(page, url, violations, *, disclosure=None, limited=None, state=None, viewport="desktop_1440", blocked=None):
+    where = located(state) if state else {"disclosure": disclosure} if disclosure else {}
     findings = []
     for violation in violations:
         rule = violation["id"]
         nodes = violation.get("nodes", [])
         if len(nodes) > MAX_NODES_PER_RULE and limited is not None:
-            limited.append({"url": url, "rule_id": rule, "disclosure": disclosure,
+            limited.append({"url": url, "rule_id": rule, **where,
                             "reason": "node_evidence_limit", "remaining": len(nodes) - MAX_NODES_PER_RULE})
         selected = nodes[:MAX_NODES_PER_RULE]
         canonical = await _canonical_name_targets(page, selected, rule)
-        standards = [tag for tag in violation.get("tags", []) if tag.startswith("wcag")]
+        single = [node["target"][0] if len(node.get("target") or []) == 1 and isinstance(node["target"][0], str) else None
+                  for node in selected]
+        parts = await components(page, single)
+        standards = [tag for tag in violation.get("tags", []) if re.fullmatch(r"wcag\d{3,4}|wcag2\d?a{1,2}", tag)]
         criticality = violation.get("impact")
         severity = "critical" if criticality == "critical" else "high" if criticality == "serious" else "medium"
         for index, node in enumerate(selected):
@@ -90,25 +104,57 @@ async def exact_axe_findings(page, url, violations, *, disclosure=None, limited=
                     limited.append({"url": url, "rule_id": rule, "reason": "missing_exact_target"})
                 continue
             named = canonical[index] if canonical else None
-            selector = target_path[0] if len(target_path) == 1 and isinstance(target_path[0], str) else None
-            identity = fingerprint(page_context(url), rule, target_path, disclosure)
-            if named and disclosure is None:
+            selector = single[index]
+            identity = fingerprint(page_context(url), rule, target_path, where or None)
+            if named and not where:
                 selector, role = named
                 identity = defect_identity("unnamed_control", element_identity(page_context(url), selector, role))
-            detail = {"advisory": not standards, "rule_id": rule, "selector": selector, "target_path": target_path}
-            if rule == "target-size":
-                detail["viewport"] = "desktop_1440"
-            if disclosure is not None:
-                detail["disclosure"] = disclosure
+            detail = {"advisory": not standards, "rule_id": rule, "selector": selector, "target_path": target_path,
+                      "component": parts[index], "help": violation.get("help"), "help_url": violation.get("helpUrl"),
+                      "failure_summary": (node.get("failureSummary") or "")[:400], **where}
+            if rule in {"color-contrast", "target-size"}:
+                detail.update(depends_on(blocked or {}, "stylesheet", "font", "image"))
+            if rule == "target-size" or viewport != "desktop_1440":
+                detail["viewport"] = viewport
             findings.append(CandidateFinding(
                 category="accessibility", engine="accessibility", title=("axe-core accessibility rule" if standards else "axe-core best practice") + f" · {violation.get('help', rule)}",
                 summary=f"[{rule}] {violation.get('description', '')}", provenance="measured",
                 severity_hint=severity, confidence=0.92, url=url, step_index=None, persona_id="detector:axe-core",
-                persona_name="Accessibility Engine (axe-core 4.14)", device_name="desktop_1440", modality="keyboard_only",
+                persona_name="Accessibility Engine (axe-core 4.14)", device_name=viewport,
+                modality="touch" if viewport.startswith("mobile") else "keyboard_only",
                 evidence_detail=detail, canonical_defect=identity,
                 standards=standards[:4],
             ))
     return findings
+
+
+async def _scan_states(run_id, hosts, states, axe_js, base, *, viewport, size, mobile, limits):
+    """Scan states that the desktop pass did not cover and return only what is new in them."""
+    findings, records = [], []
+    spec = BrowserSessionSpec(run_id=run_id, session_id=f"det_a11y_{viewport}_{run_id[:8]}", allowed_primary_hosts=set(hosts),
+                              viewport=size, is_mobile=mobile, has_touch=mobile, record_har=False, record_video=False)
+    async with get_browser_pool().open_session(spec) as session:
+        for state in states:
+            url = str(state["url"])
+            record = {"url": url, "state_id": state_key(state), "viewport": viewport, "status": "observed", **located(state)}
+            records.append(record)
+            cursor = session.resources.position
+            if reason := await open_state(session, state):
+                record["status"] = reason
+                continue
+            try:
+                await install_axe(session.page, axe_js)
+                violations = (await session.page.evaluate(AXE_SCAN_JS)).get("violations", [])
+                fresh = [{**rule, "nodes": [node for node in rule.get("nodes", [])
+                                            if (rule["id"], repr(node.get("target"))) not in base.get(url, set())]} for rule in violations]
+                added = await exact_axe_findings(session.page, url, fresh, state=state, viewport=viewport, limited=limits,
+                                                 blocked=blocked_inputs(session, cursor))
+            except BrowserError:
+                record["status"] = "probe_unavailable"
+                continue
+            record["new_candidates"] = len(added)
+            findings.extend(added)
+    return findings, records
 
 
 def observed_semantic_candidate(url, kind, details):
@@ -211,11 +257,14 @@ async def run_accessibility_engine(
     axe_violations_total = 0
     coverage_limits: list[dict[str, Any]] = []
     interaction_states: list[dict[str, Any]] = []
+    plain_states = [state for state in discovered_states if not state.get("recipe")]
+    base_by_url: dict[str, set[tuple[str, str]]] = {}
 
     async with pool.open_session(spec) as sess:
         page = sess.page
-        for st in discovered_states[:15]:
+        for st in plain_states[:15]:
             url = str(st["url"])
+            cursor = sess.resources.position
             try:
                 if spec.action_documents is not None:
                     spec.action_documents = {url.split("#", 1)[0]}
@@ -257,7 +306,9 @@ async def run_accessibility_engine(
             violations = axe_res.get("violations", [])
             axe_violations_total += len(violations)
             base_nodes = {(rule["id"], repr(node.get("target"))) for rule in violations for node in rule.get("nodes", [])}
-            findings.extend(await exact_axe_findings(page, url, violations, limited=coverage_limits))
+            base_by_url[url] = base_nodes
+            findings.extend(await exact_axe_findings(page, url, violations, limited=coverage_limits,
+                                                     state={**st, "recipe": None, "disclosure": None}, blocked=blocked_inputs(sess, cursor)))
             findings.extend(observed_semantic_candidate(url, "visual_heading_no_role", row)
                             for row in await page.evaluate(VISUAL_HEADING_JS))
             pending_disclosures = await page.evaluate(DISCLOSURES_JS)
@@ -393,6 +444,30 @@ async def run_accessibility_engine(
                 except BrowserError:
                     continue
 
+    # Dialogs, tab panels and wizard steps have no address, and some controls exist only on a small screen.
+    recipes = [state for state in discovered_states if state.get("recipe")]
+    mobile = [state for state in plain_states if str(state["url"]) in base_by_url][:8]
+    hosts = {primary_host, (parsed.hostname or "").lower()}
+    passes = []
+    if recipes:
+        passes.append(_scan_states(run_id, hosts, recipes, axe_js, base_by_url, viewport="desktop_1440",
+                                   size={"width": 1440, "height": 900}, mobile=False, limits=coverage_limits))
+    if mobile or recipes:
+        passes.append(_scan_states(run_id, hosts, mobile + recipes, axe_js, base_by_url, viewport="mobile_390",
+                                   size={"width": 390, "height": 844}, mobile=True, limits=coverage_limits))
+    known = {(finding.evidence_detail.get("rule_id"), repr(finding.evidence_detail.get("target_path")), finding.url, None)
+             for finding in findings}
+    for added, records in await asyncio.gather(*passes):
+        interaction_states.extend(record for record in records if record.get("recipe"))
+        coverage_limits.extend({"url": record["url"], "viewport": record["viewport"], "reason": record["status"]}
+                               for record in records if record["status"] != "observed")
+        for finding in added:
+            detail = finding.evidence_detail
+            key = detail.get("rule_id"), repr(detail.get("target_path")), finding.url, (detail.get("recipe") or {}).get("id")
+            if key not in known:
+                known.add(key)
+                findings.append(finding)
+
     meta = {
         "states_scanned": states_scanned,
         "failed_states": failed_states,
@@ -400,6 +475,7 @@ async def run_accessibility_engine(
         "axe_violations_total": axe_violations_total,
         "coverage_limits": coverage_limits,
         "interaction_states": interaction_states,
+        "mobile_states_scanned": len(mobile),
         "coverage_disclosure": COVERAGE_DISCLOSURE,
     }
     return findings, meta

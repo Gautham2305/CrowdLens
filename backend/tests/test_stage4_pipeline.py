@@ -47,7 +47,7 @@ async def test_v2_static_control_pipeline(tmp_path):
             await get_browser_pool().shutdown()
             server.shutdown()
             worker.join(timeout=2)
-    assert stats.get("native_independently_verified") == 1, stats
+    assert stats.get("verdict_independently_verified") == 1, stats
     manifest = {"org_id": org, "run_id": run, "artifacts": [asdict(a) for a in artifacts]}
     valid, _ = verify_run_manifest(manifest, sign_run_manifest(manifest), store)
     assert valid

@@ -1,5 +1,7 @@
+import os
 from uuid import uuid4
 import pytest
+from playwright.async_api import async_playwright
 from backend.app.browser.pool import get_browser_pool, BrowserSessionSpec
 from backend.app.security.egress_proxy import EgressProxyServer
 from backend.tests.test_engines_and_pipeline import proving_ground_server  # noqa: F401
@@ -7,6 +9,10 @@ from backend.tests.test_engines_and_pipeline import proving_ground_server  # noq
 
 @pytest.mark.asyncio
 async def test_firefox_uses_an_authenticated_scope(monkeypatch, proving_ground_server):
+    async with async_playwright() as playwright:
+        installed = os.path.exists(playwright.firefox.executable_path)
+    if not installed and not os.environ.get("CROWDLENS_REQUIRE_ALL_BROWSERS"):
+        pytest.skip("Firefox binary is not installed on this machine")
     seen = []
     original = EgressProxyServer._extract_run_id
 

@@ -170,7 +170,8 @@ class Settings(BaseSettings):
     inbound_smtp_host: str = "127.0.0.1"
     inbound_smtp_port: int = 2525
     inbound_email_domain: str = "inbox.crowdlens.local"
-    k6_binary_path: str = ".local/bin/k6.exe"
+    # An explicit path, or a command name resolved from PATH.
+    k6_binary_path: str = "k6"
     node_engines_dir: str = "packages/node-engines"
 
     # Admin bootstrap emails (comma-separated)

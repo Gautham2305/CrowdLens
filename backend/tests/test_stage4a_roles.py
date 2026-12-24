@@ -142,5 +142,7 @@ async def test_admit_credit_partitions_and_reject_before_queue(workspaces, monke
             wallet = Allocation(count, run.inference_ceiling_micros)
             run.status = "running"
             for bucket in ("discovery", "judge"):
-                with pytest.raises(ValueError):
-                    await check_wallet(db, run, bucket, wallet.limit(bucket, None) + 1)
+                # Provider attempts are readable only by the control role, exactly as the gateway uses it.
+                async with get_admin_session() as control:
+                    with pytest.raises(ValueError):
+                        await check_wallet(control, run, bucket, wallet.limit(bucket, None) + 1)

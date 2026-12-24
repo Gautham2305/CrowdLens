@@ -63,5 +63,7 @@ def isolated_command(
             raise ValueError("Sandbox environment field is not allowed.")
         args.extend(("--setenv", name, value))
     mode = "load" if load_summary else "stream"
-    args.extend(("--", sys.executable, "-I", "/sandbox/relay.py", str(PROXY_PORT), *namespaces, mode, *command))
+    # A virtualenv launcher lives outside the mounted runtime; the relay only needs the base interpreter.
+    interpreter = os.path.realpath(sys.executable)
+    args.extend(("--", interpreter, "-I", "/sandbox/relay.py", str(PROXY_PORT), *namespaces, mode, *command))
     return tuple(args)

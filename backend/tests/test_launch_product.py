@@ -6,6 +6,7 @@ from contextlib import suppress
 import hashlib
 import json
 import os
+import sys
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -182,7 +183,7 @@ async def run_job(client, tenant, outsider, app, entry, queue, scheduled, agent_
 
 async def isolation_probe():
     async with isolated_egress_proxy(EgressScopePolicy(run_id="launch-proof", primary_hosts=set())) as (_, proxy):
-        command = isolated_command(("/usr/bin/python3", "-S", "-c", "import os; "
+        command = isolated_command((os.path.realpath(sys.executable), "-S", "-c", "import os; "
                                     "assert not os.path.exists('/test-broker.sock'); "
                                     "assert not os.path.exists('/launch-assets'); "
                                     "assert not any(key.startswith('ANTHROPIC') for key in os.environ)"), proxy_socket=proxy)

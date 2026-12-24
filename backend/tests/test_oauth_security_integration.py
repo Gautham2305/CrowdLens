@@ -117,7 +117,9 @@ async def test_whop_link_requires_initiating_session_and_existing_link_for_login
     assert logged_in.status_code == 200 and logged_in.json()["org_id"] == who_a.json()["org_id"]
 
 
-def test_production_requires_persisted_keys():
+def test_production_requires_persisted_keys(monkeypatch):
+    for name in ("SESSION_SECRET", "VAULT_MASTER_KEY", "MANIFEST_SIGNING_KEY"):
+        monkeypatch.delenv(name, raising=False)
     config = Settings(
         _env_file=None, app_env="production", service_role="api", google_client_id="synthetic", google_client_secret="synthetic",
         whop_api_key="synthetic", whop_webhook_secret="synthetic",

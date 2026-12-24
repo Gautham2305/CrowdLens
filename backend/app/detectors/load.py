@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import os
+import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -107,9 +108,10 @@ async def run_authorized_load_test(
         return [], {"status": "blocked", "aborted_reason": "Authorization window is too short."}
     await asyncio.wait_for(asyncio.to_thread(validate_and_pin_url, entry_url), 6)
     settings = get_settings()
-    k6_bin = Path(settings.k6_binary_path)
-    if not k6_bin.exists():
-        raise FileNotFoundError(f"k6 binary missing at {k6_bin}")
+    located = shutil.which(settings.k6_binary_path)
+    if located is None:
+        raise FileNotFoundError("The configured k6 binary is unavailable.")
+    k6_bin = Path(located)
 
     policy = EgressScopePolicy(
         run_id=run_id, primary_hosts=set(allowed_primary_hosts), max_requests_per_second=max(250, target_vus * 25),

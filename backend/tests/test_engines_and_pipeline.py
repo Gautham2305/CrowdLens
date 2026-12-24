@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import threading
 import time
 import uuid
@@ -121,7 +122,11 @@ async def test_all_nine_engines_against_proving_ground_and_exporters(proving_gro
                 RuntimeWarning,
                 stacklevel=1,
             )
-        assert any("Unsupported Safari/Firefox" in f.summary or "error" in f.title.lower() for f in xbr_f)
+        if len(xbr_meta["verified_engines"]) > 1:
+            assert any("Unsupported Safari/Firefox" in f.summary or "error" in f.title.lower() for f in xbr_f)
+        else:
+            assert not os.environ.get("CROWDLENS_REQUIRE_ALL_BROWSERS"), "every pinned browser must be installed"
+            assert xbr_f == [], "one engine cannot establish a cross-browser difference"
 
         # 6. Performance Engine (Web Vitals + Lighthouse)
         perf_f, perf_meta = await run_performance_engine(

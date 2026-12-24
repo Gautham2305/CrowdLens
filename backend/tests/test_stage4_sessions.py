@@ -128,17 +128,18 @@ async def test_every_admin_action_audited_and_revoked(workspaces, monkeypatch):
     headers = await login(client, email)
     routes = [key for key, gate in ROUTES.items() if gate == "require_admin"]
     from backend.app.api.admin_routes import router
-    paths = {route.path: route.name for route in router.routes}
+    names = {(method, route.path): route.name for route in router.routes for method in route.methods}
     async with get_admin_session() as db:
         current = await db.scalar(select(UserSession).filter_by(token_hash=hash_session_token(headers["Authorization"][7:])))
         user_id = current.user_id
+    needs_body = {"/api/admin/billing/reconcile", "/api/admin/billing/close-event", "/api/admin/credits/adjustments"}
     expected = []
     for route in routes:
         method, path = route.split()
-        url = path.format(job_id=uuid4(), run_id=uuid4())
+        url = path.format(job_id=uuid4(), run_id=uuid4(), adjustment_id=uuid4(), decision="approve")
         response = await client.request(method, url, headers=headers)
-        assert response.status_code == (200 if method == "GET" else 404), route
-        expected.append((paths[path], method))
+        assert response.status_code == (200 if method == "GET" else 422 if path in needs_body else 404), route
+        expected.append((names[method, path], method))
     run = (await client.post("/api/runs", headers=owner,
                              json={"environment_id": str(env), "agent_count": 1})).raise_for_status().json()
     stop = f"/api/admin/runs/{run['id']}/emergency-kill"
@@ -148,7 +149,7 @@ async def test_every_admin_action_audited_and_revoked(workspaces, monkeypatch):
     monkeypatch.setattr(get_settings(), "admin_emails", "")
     for route in routes:
         method, path = route.split()
-        url = path.format(job_id=uuid4(), run_id=uuid4())
+        url = path.format(job_id=uuid4(), run_id=uuid4(), adjustment_id=uuid4(), decision="approve")
         assert (await client.request(method, url, headers=headers)).status_code == 403
     async with get_admin_session() as db:
         logs = list(await db.scalars(select(AuditLog).filter_by(user_id=user_id, action="admin.authorized")))

@@ -25,7 +25,7 @@ from backend.app.db.models import (
     Run,
 )
 from backend.app.evidence.store import EvidenceStore, sign_run_manifest
-from backend.app.llm.allocation import Allocation
+from backend.app.llm.allocation import Allocation, workspace_cap
 from backend.app.llm.spending import SPEND_LOCK_ID, _cap_micros
 from backend.app.orchestrator.coordination import CoordinationMode
 from backend.app.verification.service import has_current_authority
@@ -147,7 +147,7 @@ async def admit_funded_run(
         await db.execute(select(func.pg_advisory_xact_lock(SPEND_LOCK_ID)))
         if not await db.scalar(select(func.public.cl_can_commit(
             org_id, ceiling, _cap_micros(settings.max_experiment_budget_usd),
-            _cap_micros(settings.max_workspace_cost_usd),
+            await workspace_cap(db, org_id, _cap_micros(settings.max_workspace_cost_usd), settings.inference_micros_per_credit),
         ))):
             raise HTTPException(status_code=402, detail="Insufficient period headroom to protect every seat.")
 

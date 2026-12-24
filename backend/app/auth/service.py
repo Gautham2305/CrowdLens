@@ -171,7 +171,6 @@ async def upsert_google_user_and_create_session(
                 name=f"{user.name}'s Workspace",
                 slug=f"{slug_base}-{secrets.token_hex(3)}",
                 plan_slug="instant_audit",
-                credit_balance=20 if settings.app_env == "test" else 0,
                 owner_user_id=user.id,
             )
             db.add(org)

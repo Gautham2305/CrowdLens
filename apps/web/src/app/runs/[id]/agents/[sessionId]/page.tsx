@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { Download, MessageSquare, Send } from "lucide-react";
@@ -44,6 +44,16 @@ interface SessionReplayData {
   }>;
 }
 
+interface Interview {
+  remaining: number;
+  messages: Array<{
+    id: string;
+    question: string;
+    status: "pending" | "answered" | "failed";
+    answer: { answer: string; cited_step_indices: number[] } | null;
+  }>;
+}
+
 export default function AgentReplayPage() {
   const params = useParams<{ id: string; sessionId: string }>();
   const runId = params?.id;
@@ -52,7 +62,8 @@ export default function AgentReplayPage() {
   const [selectedStep, setSelectedStep] = useState(0);
   const [showSom, setShowSom] = useState(true);
   const [question, setQuestion] = useState("");
-  const [messages, setMessages] = useState<Array<{ q: string; a: string; cited: number[] }>>([]);
+  const [interview, setInterview] = useState<Interview>({ remaining: 0, messages: [] });
+  const [interviewError, setInterviewError] = useState<string | null>(null);
   const [asking, setAsking] = useState(false);
 
   useEffect(() => {
@@ -62,18 +73,34 @@ export default function AgentReplayPage() {
       .catch(() => {});
   }, [runId, sessionId]);
 
+  const loadInterview = useCallback(async () => {
+    if (runId && sessionId) setInterview(await apiFetch<Interview>(`/api/runs/${runId}/agents/${sessionId}/interview`));
+  }, [runId, sessionId]);
+
+  const waiting = interview.messages.some((m) => m.status === "pending");
+  useEffect(() => {
+    loadInterview().catch(() => {});
+    if (!waiting) return;
+    const timer = setInterval(() => loadInterview().catch(() => {}), 2500);
+    return () => clearInterval(timer);
+  }, [loadInterview, waiting]);
+
   const handleInterview = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!question.trim() || !runId || !sessionId) return;
     const q = question.trim();
     setQuestion("");
     setAsking(true);
+    setInterviewError(null);
     try {
-      const res = await apiFetch<{ answer: string; cited_step_indices: number[] }>(
-        `/api/runs/${runId}/agents/${sessionId}/interview`,
-        { method: "POST", body: JSON.stringify({ question: q }) }
-      );
-      setMessages((prev) => [...prev, { q, a: res.answer, cited: res.cited_step_indices || [] }]);
+      await apiFetch(`/api/runs/${runId}/agents/${sessionId}/interview`, {
+        method: "POST",
+        body: JSON.stringify({ question: q }),
+      });
+      await loadInterview();
+    } catch (err) {
+      setQuestion(q);
+      setInterviewError(err instanceof Error ? err.message : "The question could not be sent.");
     } finally {
       setAsking(false);
     }
@@ -223,14 +250,17 @@ export default function AgentReplayPage() {
               Responses are constrained strictly to this session&apos;s recorded episodic memory and step trace.
             </p>
             <div className="mt-4 space-y-3">
-              {messages.map((m, i) => (
-                <div key={i} className="space-y-1.5 text-xs">
-                  <div className="font-medium text-[var(--text-primary)]">You: {m.q}</div>
-                  <div className="obs-subpanel p-3 text-[var(--text-secondary)]">
-                    <p>{m.a}</p>
-                    {m.cited.length > 0 && (
+              {interview.messages.map((m) => (
+                <div key={m.id} className="space-y-1.5 text-xs">
+                  <div className="font-medium text-[var(--text-primary)]">You: {m.question}</div>
+                  <div className="obs-subpanel p-3 text-[var(--text-secondary)]" aria-live="polite">
+                    <p>
+                      {m.answer?.answer ??
+                        (m.status === "pending" ? "Waiting for an answer…" : "No answer. This question was not counted.")}
+                    </p>
+                    {m.answer && m.answer.cited_step_indices.length > 0 && (
                       <div className="mt-1.5 font-mono text-[11px] text-[var(--accent)]">
-                        Cited steps: {m.cited.map((c) => `#${c}`).join(", ")}
+                        Cited steps: {m.answer.cited_step_indices.map((c) => `#${c}`).join(", ")}
                       </div>
                     )}
                   </div>
@@ -239,6 +269,8 @@ export default function AgentReplayPage() {
             </div>
             <form onSubmit={handleInterview} className="mt-4 flex gap-2">
               <input
+                aria-label="Question for this persona"
+                maxLength={600}
                 value={question}
                 onChange={(e) => setQuestion(e.target.value)}
                 placeholder="Ask why this persona hesitated, backtracked, or abandoned..."
@@ -246,15 +278,18 @@ export default function AgentReplayPage() {
               />
               <button
                 type="submit"
-                disabled={asking}
+                disabled={asking || interview.remaining === 0}
                 className="inline-flex items-center gap-1.5 rounded bg-[var(--accent)] px-4 py-2 text-xs font-medium text-[var(--accent-foreground)]"
               >
                 <Send className="h-3.5 w-3.5" />
-                {asking ? "Querying..." : "Ask"}
+                {asking ? "Sending…" : "Ask"}
               </button>
             </form>
+            <p className="mt-2 text-xs text-[var(--text-secondary)]" role={interviewError ? "alert" : undefined}>
+              {interviewError ?? `${interview.remaining} of this run's included questions left.`}
+            </p>
           </section>
-          ) : <p>Persona interviews are unavailable without a funded interview allowance.</p>}
+          ) : <p className="text-xs text-[var(--text-secondary)]">Interviews open when the run has finished.</p>}
         </div>
       )}
     </AppShell>

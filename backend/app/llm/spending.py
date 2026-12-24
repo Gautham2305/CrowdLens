@@ -3,18 +3,19 @@
 from __future__ import annotations
 
 import uuid
+from collections import defaultdict
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import ROUND_FLOOR, Decimal
 from typing import TYPE_CHECKING
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.config import get_settings
 from backend.app.db.models import LLMSpendAttempt, LLMSpendLedger, Run
 from backend.app.db.session import get_admin_session
-from backend.app.llm.allocation import check_wallet, month_start
+from backend.app.llm.allocation import INTERVIEWS, check_wallet, month_start, workspace_cap
 from backend.app.llm.pricing import MICROS_PER_DOLLAR, TARIFF_VERSION, RequestEstimate, usage_micros
 
 if TYPE_CHECKING:
@@ -43,21 +44,22 @@ class SpendingTotals:
 
 
 async def _exposure(db: AsyncSession, org_id: uuid.UUID, run_id: uuid.UUID) -> SpendingTotals:
-    actual = LLMSpendLedger.cost_usd
-    reserved = LLMSpendAttempt.reserved_micros
-    period = get_settings().unified_intelligence
-    spent = (await db.execute(select(
-        func.coalesce(func.sum(actual), 0),
-        func.coalesce(func.sum(actual).filter(LLMSpendLedger.org_id == org_id), 0),
-        func.coalesce(func.sum(actual).filter(LLMSpendLedger.run_id == run_id), 0),
-    ).where((LLMSpendLedger.created_at >= month_start(datetime.now(UTC))) |
-            (LLMSpendLedger.run_id == run_id) if period else True))).one()
-    open_attempts = (await db.execute(select(
-        func.coalesce(func.sum(reserved), 0),
-        func.coalesce(func.sum(reserved).filter(LLMSpendAttempt.org_id == org_id), 0),
-        func.coalesce(func.sum(reserved).filter(LLMSpendAttempt.run_id == run_id), 0),
-    ).where(LLMSpendAttempt.status.in_(OPEN_STATUSES)))).one()
-    return SpendingTotals(*(int(value * MICROS_PER_DOLLAR) + waiting for value, waiting in zip(spent, open_attempts, strict=True)))
+    """Read the running totals that the ledger's own triggers maintain. Commercial caps count the calendar month."""
+    since = month_start(datetime.now(UTC)).date() if get_settings().unified_intelligence else date(1970, 1, 1)
+    rows = (await db.execute(text("""
+        SELECT scope, sum(micros) FILTER (WHERE period >= :since OR scope LIKE 'open%') AS current,
+               sum(micros) FILTER (WHERE period < :since AND scope LIKE 'settled%') AS earlier
+        FROM public.llm_spend_totals
+        WHERE (scope, key) IN (('settled_all', :all), ('open_all', :all), ('settled_org', :org), ('open_org', :org),
+                               ('settled_run', :run), ('open_run', :run))
+        GROUP BY scope"""), {"since": since, "all": uuid.UUID(int=0), "org": org_id, "run": run_id})).mappings()
+    now: dict[str, int] = defaultdict(int)
+    before = 0
+    for row in rows:
+        now[row["scope"].split("_")[1]] += int(row["current"] or 0)
+        if row["scope"] == "settled_run":
+            before = int(row["earlier"] or 0)  # A run that crosses midnight on the first keeps its whole cost.
+    return SpendingTotals(*(now[scope] + before for scope in ("all", "org", "run")))
 
 
 async def reserve_attempt(
@@ -77,16 +79,26 @@ async def reserve_attempt(
         overrun = select(LLMSpendAttempt.id).where(LLMSpendAttempt.status == "overrun")
         if commercial:
             overrun = overrun.where(LLMSpendAttempt.org_id == org_uuid)
+            # Several workspaces overrunning at once points at our estimator, not at one customer.
+            recent = await db.scalar(select(func.count(func.distinct(LLMSpendAttempt.org_id))).where(
+                LLMSpendAttempt.status == "overrun", LLMSpendAttempt.created_at > func.now() - text("interval '1 hour'")))
+            if recent and recent >= 3:
+                raise BudgetExceededError("Billed work is paused platform-wide while repeated overruns are reviewed.")
         if await db.scalar(overrun.limit(1)):
             raise BudgetExceededError("Provider usage exceeded its local reservation. Reconciliation is required.")
         run_cap = settings.max_instant_audit_cost_usd if run.is_instant_audit else settings.max_run_cost_usd
         run_cap_micros = _cap_micros(run_cap)
         if run_budget_override is not None:
             run_cap_micros = min(run_cap_micros, _cap_micros(run_budget_override))
+        if bucket == "interview":
+            run_cap_micros += INTERVIEWS
+        workspace = _cap_micros(settings.max_workspace_cost_usd)
+        if commercial:
+            workspace = await workspace_cap(db, org_uuid, workspace, settings.inference_micros_per_credit)
         totals = await _exposure(db, org_uuid, run_uuid)
         limits = (
             ("global", totals.global_micros, _cap_micros(settings.max_experiment_budget_usd)),
-            ("workspace", totals.workspace_micros, _cap_micros(settings.max_workspace_cost_usd)),
+            ("workspace", totals.workspace_micros, workspace),
             ("run", totals.run_micros, run_cap_micros),
         )
         for scope, used, cap in limits:

@@ -1,6 +1,6 @@
 """Resolve access independently of spendable credits and cached workspace labels."""
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from fastapi import HTTPException
@@ -29,16 +29,18 @@ async def resolve_access(db: AsyncSession, org_id: UUID, *, now: datetime | None
     settings = get_settings()
     plans = settings.billing_plans
     instant = now or datetime.now(UTC)
+    grace = timedelta(days=settings.billing_grace_days)
     subscriptions = await db.scalars(select(Subscription).where(
         Subscription.org_id == org_id, Subscription.provider == "whop",
-        Subscription.status == "active",
+        Subscription.status.in_(("active", "past_due")),
     ).order_by(Subscription.current_period_start.desc().nullslast(), Subscription.id))
     for sub in subscriptions:
         plan = plans.get(sub.plan_slug, {})
         if (not plan.get("whop_plan_id") or sub.external_plan_id != plan["whop_plan_id"]
                 or plan.get("billing_period") in {None, "free", "one_time"}
                 or not sub.current_period_start or sub.current_period_start > instant
-                or not sub.current_period_end or sub.current_period_end <= instant):
+                or not sub.current_period_end
+                or sub.current_period_end + (grace if sub.status == "past_due" else timedelta()) <= instant):
             continue
         limit = plan.get("max_agents")
         if type(limit) is int and 1 <= limit <= 20:

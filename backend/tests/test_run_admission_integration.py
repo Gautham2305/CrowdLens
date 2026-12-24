@@ -77,6 +77,8 @@ async def workspaces():
             async with get_admin_session() as db:
                 org = await db.get(Organization, org_id)
                 assert org is not None
+                # Tests that use this fixture count ledger rows, so its seed balance replaces the trial grant.
+                await db.execute(delete(CreditLedgerEntry).where(CreditLedgerEntry.org_id == org_id))
                 org.credit_balance = 3
                 url = "http://127.0.0.1:8765/saas"
                 project = Project(org_id=org_id, name="Synthetic test target", primary_url=url)

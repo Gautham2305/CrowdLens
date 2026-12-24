@@ -39,6 +39,18 @@ CHECKS: dict[str, str] = {
                || ' without a settled cost for more than an hour.'
         FROM public.llm_spend_attempts
         WHERE status IN ('reserved','ambiguous') AND created_at < CURRENT_TIMESTAMP - interval '1 hour' HAVING count(*) > 0""",
+    "spend_overrun": """
+        SELECT a.org_id::text, count(*) || ' model calls cost more than their reservation. This workspace is paused.'
+        FROM public.llm_spend_attempts a WHERE a.status = 'overrun' GROUP BY a.org_id ORDER BY 1 LIMIT 50""",
+    "spend_budget": """
+        SELECT '', 'Inference this month is at ' || round(100 * sum(micros) / :budget) || '% of the platform budget.'
+        FROM public.llm_spend_totals
+        WHERE scope = 'open_all' OR scope = 'settled_all' AND period = date_trunc('month', CURRENT_TIMESTAMP AT TIME ZONE 'UTC')::date
+        HAVING sum(micros) >= 0.8 * :budget""",
+    "payment_variance": """
+        SELECT '', count(*) || ' payments in the last week were granted at a price that differs from the list price.'
+        FROM public.billing_webhook_events
+        WHERE error_detail = 'amount_variance' AND received_at > CURRENT_TIMESTAMP - interval '7 days' HAVING count(*) > 0""",
     "queue_delayed": """
         SELECT '', count(*) || ' jobs have waited more than ten minutes for a worker.'
         FROM public.durable_jobs
@@ -62,9 +74,10 @@ CHECKS: dict[str, str] = {
 async def run_checks(*, notify: Callable[..., Any] = pinned_http_client) -> list[str]:
     """Open, refresh and resolve alerts, then announce each new one once."""
     current: list[str] = []
+    budget = max(1, round(get_settings().max_experiment_budget_usd * 1_000_000))
     for code, query in CHECKS.items():
         async with get_admin_session() as db:
-            rows = (await db.execute(text(query))).all()
+            rows = (await db.execute(text(query), {"budget": budget} if ":budget" in query else {})).all()
             await db.execute(text("""
                 UPDATE public.operational_alerts SET resolved_at = CURRENT_TIMESTAMP
                 WHERE code = :code AND resolved_at IS NULL AND NOT (scope = ANY(:open))

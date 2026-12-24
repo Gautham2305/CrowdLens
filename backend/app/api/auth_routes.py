@@ -30,9 +30,10 @@ from backend.app.auth.service import (
     upsert_google_user_and_create_session,
 )
 from backend.app.billing.entitlements import dispute_hold, resolve_access
+from backend.app.billing.ledger import grant_credits
 from backend.app.billing.whop import WhopBillingProvider
 from backend.app.config import get_settings
-from backend.app.db.models import Environment, WhopAccountLink
+from backend.app.db.models import CreditLedgerEntry, Environment, WhopAccountLink
 from backend.app.db.session import get_service_session, get_tenant_session
 from backend.app.security.vault import encrypt_secret
 
@@ -212,6 +213,12 @@ async def create_test_session(
         user_agent=request.headers.get("user-agent"),
         ip_address=request.client.host if request.client else None,
     )
+    # A test allowance is still money: it goes through the ledger, once per workspace.
+    async with get_service_session("billing") as db:
+        reference = f"trial:{org.id}"
+        if not await db.scalar(select(CreditLedgerEntry.id).where(CreditLedgerEntry.reference_id == reference)):
+            await grant_credits(db, org_id=org.id, delta=20, entry_type="grant_trial", reference_id=reference,
+                                description="Test workspace allowance.")
     set_session_cookie(response, raw_token)
     return {"user_id": str(user.id), "org_id": str(org.id), "email": user.email, "token": raw_token}
 

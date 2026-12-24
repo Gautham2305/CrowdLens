@@ -15,6 +15,7 @@ from pathlib import Path
 
 from sqlalchemy import text
 
+from backend.app.billing import sync
 from backend.app.config import get_settings
 from backend.app.db.session import get_admin_session
 from backend.app.evidence.store import EvidenceStore
@@ -38,6 +39,8 @@ def duties() -> list[Duty]:
     return [
         Duty("webhooks", 10, webhooks.deliver_due),
         Duty("closures", 60, lambda: lifecycle.advance_closures(store)),
+        Duty("payments", 3600, sync.recent_payments),
+        Duty("payments_month", 86400, lambda: sync.recent_payments(days=35)),
         Duty("health", 60, health.run_checks),
         Duty("expiry", 900, lambda: lifecycle.expire_evidence(store)),
         Duty("orphans", 6 * 3600, lambda: lifecycle.collect_orphans(store)),

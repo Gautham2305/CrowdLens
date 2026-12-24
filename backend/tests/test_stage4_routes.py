@@ -54,6 +54,7 @@ ROUTES = {
     "GET /api/runs/{run_id}/events": "get_current_auth",
     "GET /api/runs/{run_id}/agents/{session_id}": "get_current_auth",
     "POST /api/runs/{run_id}/agents/{session_id}/interview": "persona.interview",
+    "GET /api/runs/{run_id}/agents/{session_id}/interview": "get_current_auth",
     "PATCH /api/runs/{run_id}/findings/{finding_id}": "finding.triage",
     "GET /api/runs/{run_id}/artifacts/{sha256}": "get_current_auth",
     "GET /api/runs/{run_id}/export/{fmt}": "get_current_auth",
@@ -68,6 +69,11 @@ ROUTES = {
     "GET /api/admin/billing/pending": "require_admin",
     "GET /api/admin/overview": "require_admin",
     "GET /api/admin/alerts": "require_admin",
+    "POST /api/admin/billing/reconcile": "require_admin",
+    "POST /api/admin/billing/close-event": "require_admin",
+    "GET /api/admin/credits/adjustments": "require_admin",
+    "POST /api/admin/credits/adjustments": "require_admin",
+    "POST /api/admin/credits/adjustments/{adjustment_id}/{decision}": "require_admin",
     "POST /api/admin/jobs/{job_id}/retry": "require_admin",
     "POST /api/admin/runs/{run_id}/emergency-kill": "require_admin"
 }

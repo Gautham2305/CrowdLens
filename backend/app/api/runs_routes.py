@@ -17,7 +17,6 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select, text, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.app.agent.runtime import interview_persona
 from backend.app.auth.capabilities import require_capability
 from backend.app.auth.service import AuthContext, get_current_auth, get_tenant_db_for_auth
 from backend.app.billing.entitlements import dispute_hold, resolve_access
@@ -28,6 +27,7 @@ from backend.app.db.models import (
     AppModel,
     Artifact,
     CoverageItem,
+    DurableJob,
     Environment,
     Finding,
     HumanCompanionTask,
@@ -41,10 +41,9 @@ from backend.app.detectors.load import compile_har_to_k6, run_authorized_load_te
 from backend.app.evidence.confirmation import publication_v2, summary_v2
 from backend.app.evidence.native_review import apply_review
 from backend.app.evidence.store import UNVERIFIED_MEDIA_KINDS, EvidenceStore, verify_run_manifest
-from backend.app.llm.allocation import Allocation
-from backend.app.llm.gateway import LLMGateway
+from backend.app.llm.allocation import INTERVIEW_QUESTIONS, Allocation
 from backend.app.llm.spending import _cap_micros
-from backend.app.orchestrator import progress
+from backend.app.orchestrator import interviews, progress
 from backend.app.orchestrator.admission import admit_funded_run
 from backend.app.orchestrator.coordination import CoordinationMode
 from backend.app.orchestrator.queue import get_job_queue
@@ -384,7 +383,7 @@ async def get_agent_session_detail(
         )
     ).scalars().all()
     return {
-        "interview_available": get_settings().app_env != "production",
+        "interview_available": await db.scalar(select(Run.status).where(Run.id == run_id)) == "completed",
         "session": {
             "id": str(sess.id),
             "status": sess.status,
@@ -427,7 +426,7 @@ async def get_agent_session_detail(
     }
 
 
-@router.post("/api/runs/{run_id}/agents/{session_id}/interview")
+@router.post("/api/runs/{run_id}/agents/{session_id}/interview", status_code=202)
 async def interview_run_persona(
     run_id: uuid.UUID,
     session_id: uuid.UUID,
@@ -435,28 +434,36 @@ async def interview_run_persona(
     auth: AuthContext = Depends(require_capability("persona.interview")),
     db: AsyncSession = Depends(get_tenant_db_for_auth),
 ) -> dict[str, Any]:
-    if get_settings().app_env == "production":
-        raise HTTPException(409, "Interviews require a dedicated funded allowance.")
-    sess = (
-        await db.execute(select(AgentSession).where(AgentSession.id == session_id, AgentSession.run_id == run_id))
-    ).scalar_one_or_none()
-    if not sess:
+    """Queue one question. Each finished run includes a fixed number of them."""
+    run = await db.scalar(select(Run).where(Run.id == run_id, Run.org_id == auth.org.id).with_for_update())
+    session = await db.scalar(select(AgentSession.id).where(AgentSession.id == session_id, AgentSession.run_id == run_id))
+    if run is None or session is None:
         raise HTTPException(status_code=404, detail="Session not found")
-    persona = (await db.execute(select(Persona).where(Persona.id == sess.persona_id))).scalar_one()
-    steps = (
-        await db.execute(select(AgentStep).where(AgentStep.session_id == session_id).order_by(AgentStep.step_index.asc()))
-    ).scalars().all()
-    reply = await interview_persona(
-        persona_name=persona.name,
-        background=str(persona.narrative_json.get("background", "")),
-        episodic_memory=list(sess.memory_json.get("episodic", [])),
-        steps_summary=[{"step_index": s.step_index, "url": s.url, "action": s.action_type, "think_aloud": s.think_aloud} for s in steps],
-        question=body.question,
-        llm_gateway=LLMGateway(),
-        org_id=str(auth.org.id),
-        run_id=str(run_id),
-    )
-    return reply.model_dump()
+    if run.status != "completed":
+        raise HTTPException(status_code=409, detail="Interviews open when the run has finished.")
+    used = await db.scalar(text("SELECT count(*) FROM public.persona_interviews WHERE run_id = :run AND status <> 'failed'"),
+                           {"run": run_id})
+    if used >= INTERVIEW_QUESTIONS:
+        raise HTTPException(status_code=402, detail=f"This run's {INTERVIEW_QUESTIONS} included questions have been used.")
+    identity = uuid.uuid4()
+    await db.execute(text("""INSERT INTO public.persona_interviews(id, org_id, run_id, session_id, question)
+        VALUES (:id, :org, :run, :session, :question)"""),
+        {"id": identity, "org": auth.org.id, "run": run_id, "session": session_id, "question": body.question})
+    db.add(DurableJob(org_id=auth.org.id, run_id=run_id, job_type=interviews.JOB, max_attempts=1,
+                      payload_json={"interview_id": str(identity)}))
+    return {"id": str(identity), "status": "pending", "remaining": INTERVIEW_QUESTIONS - used - 1}
+
+
+@router.get("/api/runs/{run_id}/agents/{session_id}/interview")
+async def list_interview_answers(
+    run_id: uuid.UUID, session_id: uuid.UUID, auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_tenant_db_for_auth),
+) -> dict[str, Any]:
+    rows = (await db.execute(text("""SELECT id, session_id, question, status, answer_json FROM public.persona_interviews
+        WHERE run_id = :run ORDER BY created_at"""), {"run": run_id})).all()
+    return {"remaining": max(0, INTERVIEW_QUESTIONS - sum(row.status != "failed" for row in rows)),
+            "messages": [{"id": str(row.id), "question": row.question, "status": row.status, "answer": row.answer_json}
+                         for row in rows if row.session_id == session_id]}
 
 
 @router.patch("/api/runs/{run_id}/findings/{finding_id}")

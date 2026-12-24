@@ -29,6 +29,7 @@ from backend.app.config import get_settings
 from backend.app.db.models import DurableJob, ScheduledRun
 from backend.app.db.session import UnsafeDatabaseRole, get_app_engine, get_service_session, get_tenant_session
 from backend.app.inbox.service import get_inbox_service
+from backend.app.orchestrator import interviews
 from backend.app.orchestrator.admission import (
     admit_funded_run,
     get_run_environment,
@@ -155,6 +156,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     q = get_job_queue()
     q.register_handler("execute_run", _handle_execute_run)
     q.register_handler("trigger_scheduled_run", _handle_scheduled_trigger)
+    q.register_handler(interviews.JOB, interviews.answer)
     if settings.app_env != "test" and settings.service_role == "all":
         q.start_background()
         upkeep = asyncio.create_task(run_forever(halt))

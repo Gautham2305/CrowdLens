@@ -173,6 +173,13 @@ class Settings(BaseSettings):
     k6_binary_path: str = "k6"
     node_engines_dir: str = "packages/node-engines"
 
+    # A coupon up to this share of the list price is granted without review. Deeper discounts wait for an operator.
+    billing_max_discount_percent: int = Field(default=50, ge=0, le=100)
+    # Paid features continue this long after a failed renewal while the provider retries the charge.
+    billing_grace_days: int = Field(default=5, ge=0, le=30)
+    # One administrator may apply corrections up to this size. A larger one needs a second administrator.
+    admin_adjustment_solo_limit: int = Field(default=100, ge=0, le=10000)
+
     # Pseudonymised billing records outlive a closed workspace. The period needs the owner's legal confirmation.
     financial_retention_days: int = Field(default=2555, ge=365, le=3650)
     # Optional HTTPS endpoint (Slack-compatible JSON) that receives each new operational alert once.

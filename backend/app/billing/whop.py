@@ -213,6 +213,29 @@ class WhopBillingProvider:
             raise HTTPException(status_code=502, detail="Whop returned the wrong payment identity.")
         return receipt
 
+    async def list_payments(self, *, created_after: str, max_pages: int = 20) -> list[dict[str, Any]]:
+        """Newest first. Used to find settlements whose webhook never arrived."""
+        found: list[dict[str, Any]] = []
+        cursor = None
+        async with httpx.AsyncClient(timeout=20.0, trust_env=False) as client:
+            for _ in range(max_pages):
+                params: dict[str, Any] = {"account_id": self.settings.whop_company_id, "mode": "account_sales",
+                                          "created_after": created_after, "first": 50}
+                if cursor:
+                    params["after"] = cursor
+                response = await client.get(f"{self.settings.whop_base_url}/payments", headers=self._headers(), params=params)
+                if not response.is_success:
+                    raise HTTPException(status_code=502, detail=f"Whop payment listing failed ({response.status_code}).")
+                page = response.json()
+                if not isinstance(page, dict) or not isinstance(page.get("data"), list):
+                    raise HTTPException(status_code=502, detail="Whop returned an unexpected payment listing.")
+                found += [item for item in page["data"] if isinstance(item, dict)]
+                info = page.get("page_info") or {}
+                cursor = info.get("end_cursor")
+                if not info.get("has_next_page") or not cursor:
+                    return found
+        raise HTTPException(status_code=502, detail="Whop payment listing exceeded the page limit.")
+
     async def refund_payment(self, external_payment_id: str, reason: str = "") -> dict[str, Any]:
         if not re.fullmatch(r"pay_[A-Za-z0-9]+", external_payment_id):
             raise ValueError("Invalid Whop payment identity.")

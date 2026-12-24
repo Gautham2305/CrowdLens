@@ -13,6 +13,7 @@ from backend.app.browser.pool import get_browser_pool
 from backend.app.config import get_settings
 from backend.app.inbox.service import get_inbox_service
 from backend.app.main import _handle_execute_run, _handle_scheduled_trigger
+from backend.app.orchestrator import interviews
 from backend.app.orchestrator.queue import get_job_queue
 from backend.app.security.egress_proxy import EgressScopePolicy, isolated_egress_proxy
 
@@ -41,6 +42,7 @@ async def main() -> None:
     queue = get_job_queue()
     queue.register_handler("execute_run", _handle_execute_run)
     queue.register_handler("trigger_scheduled_run", _handle_scheduled_trigger)
+    queue.register_handler(interviews.JOB, interviews.answer)
     shutdown = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):

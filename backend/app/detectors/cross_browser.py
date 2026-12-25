@@ -43,7 +43,7 @@ def names(engines: list[str]) -> str:
 def error_class(text: str) -> str:
     """Browsers word the same error differently. Keep its class and the identifiers that it names."""
     first = str(text).strip().splitlines()[0] if str(text).strip() else ""
-    if unknown := re.search(r"([\w$]+) is not defined|[Cc]an't find variable: ([\w$]+)", first):
+    if unknown := re.search(r"(?<![\w$])([\w$]+) is not defined|[Cc]an't find variable: ([\w$]+)", first):
         return f"ReferenceError|{unknown[1] or unknown[2]}"
     kind = re.match(r"(?:Uncaught )?(?:\(in promise\) )?(\w*Error)\b", first)
     names = re.findall(r"(?<![\w$])[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+|(?<=['\"`])[^'\"`]{1,60}(?=['\"`])", first)

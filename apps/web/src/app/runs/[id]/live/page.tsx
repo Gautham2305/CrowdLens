@@ -1,14 +1,14 @@
 "use client";
 
 import React, { useEffect, useMemo, useState } from "react";
-import Link from "next/link";
 import { useParams } from "next/navigation";
 import { AppShell } from "@/components/AppShell";
+import { RunBoard } from "@/components/RunBoard";
 import { RunTabs, StoppedNotice } from "@/components/RunFrame";
 import { type GraphEdgeData, StateGraphCanvas, type StateNodeData } from "@/components/StateGraphCanvas";
-import { Badge, ButtonLink, Confirm, Empty, Notice, Panel, Ready } from "@/components/ui";
+import { ButtonLink, Confirm, Empty, Notice, Panel, Ready } from "@/components/ui";
 import { post } from "@/lib/api";
-import { plural, words } from "@/lib/format";
+import { plural } from "@/lib/format";
 import { useAction, useResource } from "@/lib/hooks";
 import { type RunDetail, runStatus } from "@/lib/runs";
 import { useSession } from "@/lib/session";
@@ -89,33 +89,17 @@ function Live({ runId }: { runId: string }) {
               {data.status !== "failed" && <Panel title={status.label} description={data.status === "queued" ? "The run starts when a worker is free. You can leave this page." : finished ? undefined : "You can leave this page. The run goes on."}>
                 <ol className="grid gap-2 sm:grid-cols-4">
                   {order.map((key, index) => (
-                    <li key={key} aria-current={index === reached ? "step" : undefined} className={`border-t-2 pt-2 text-sm ${index < reached ? "border-[var(--good)]" : index === reached ? "border-[var(--accent)] font-medium" : "border-[var(--border-strong)] text-[var(--text-muted)]"}`}>
+                    <li key={key} aria-current={index === reached ? "step" : undefined} className={`border-t-[6px] pt-2 text-sm ${index < reached ? "border-[var(--good)]" : index === reached ? "border-[var(--accent)] font-bold" : "border-[var(--border-subtle)] text-[var(--text-muted)]"}`}>
                       {PHASES[key]}<span className="sr-only">{index < reached ? ", done" : index === reached ? ", now" : ", not yet"}</span>
                     </li>
                   ))}
                 </ol>
               </Panel>}
+              <Panel title="Personas" description={data.personas?.length ? undefined : `${plural(data.agent_count, "persona")} planned`}>
+                <RunBoard run={data} now={latest} />
+              </Panel>
               <Panel title="Pages found">
                 {data.app_graph?.states?.length ? <StateGraphCanvas states={data.app_graph.states} edges={data.app_graph.edges ?? []} activeAgents={places} /> : <Empty title={finished ? "No page was recorded" : "No page yet"} />}
-              </Panel>
-              <Panel title="Personas" description={data.personas?.length ? undefined : `${plural(data.agent_count, "persona")} planned`}>
-                {!data.personas?.length ? <Empty title={finished ? "No persona took part" : "They start after the site has been read"} /> : (
-                  <ul className="grid gap-2 sm:grid-cols-2">
-                    {data.personas.map((persona) => {
-                      const session = data.sessions?.find((item) => item.persona_id === persona.id);
-                      const step = latest.get(persona.id);
-                      return (
-                        <li key={persona.id} className="obs-subpanel flex items-start justify-between gap-3 p-3 text-sm">
-                          <span className="min-w-0">
-                            {session && finished ? <Link className="font-medium hover:underline" href={`/runs/${runId}/agents/${session.id}`}>{persona.name}</Link> : <span className="font-medium">{persona.name}</span>}
-                            <span className="block text-xs text-[var(--text-muted)]">{step && !finished ? `Step ${step.step_index}: ${words(step.action_type)}` : persona.mission?.title ?? ""}</span>
-                          </span>
-                          <Badge tone={session?.outcome_verified ? "good" : "neutral"}>{session?.outcome_verified ? "Reached the goal" : session ? words(session.status) : "Waiting"}</Badge>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                )}
               </Panel>
             </div>
           );

@@ -128,3 +128,19 @@ test("a failed run says why and shows no step as done", async ({ page }) => {
     await expect(page.getByText(", done")).toHaveCount(0);
   }
 });
+
+test("the report shows first where visitors stopped, and hides none of them", async ({ page }) => {
+  const endings = ["goal_verified", "gave_up", "goal_verified", "allowance_exhausted", ...Array(10).fill("goal_verified")];
+  await serveRun(page, "history-0", { ...runs[0], agent_count: 14, summary: {}, credits_settled: 14, credits_reserved: 14,
+    personas: endings.map((_, index) => ({ id: `p${index}`, name: `Visitor ${index + 1}`, mission: { title: "Find the price" } })),
+    sessions: endings.map((termination, index) => ({ id: `s${index}`, persona_id: `p${index}`, status: "completed", step_count: index + 1, termination,
+      outcome_verified: termination === "goal_verified", ended_at: { url: "https://example.test/pricing", headings: ["Prices"] } })) }, []);
+  await page.goto("/runs/history-0/report", { waitUntil: "domcontentloaded" });
+  const lanes = page.getByRole("list", { name: "Personas" }).getByRole("listitem");
+  await expect(lanes).toHaveCount(8, { timeout: 35_000 });
+  await expect(lanes.nth(0)).toHaveText(/Visitor 2.*Gave up.*On “Prices”.*2 steps/);
+  await expect(lanes.nth(1)).toHaveText(/Visitor 4.*Our limit for this run was reached/);
+  await page.getByRole("button", { name: "Show all 14 personas" }).click();
+  await expect(lanes).toHaveCount(14);
+  await expect(lanes.getByText("Reached the goal")).toHaveCount(12);
+});

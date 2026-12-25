@@ -5,11 +5,12 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { Download, ShieldCheck, ShieldX } from "lucide-react";
 import { checkName, DISPOSITION_KEYS, DispositionBadge, dispositionAbout, dispositionName, SeverityBadge } from "@/components/ProvenanceBadge";
+import { RunBoard } from "@/components/RunBoard";
 import { RunFrame } from "@/components/RunFrame";
 import { Badge, Button, Confirm, Empty, Field, Notice, Outcome, Panel, Ready } from "@/components/ui";
 import { findingDisplay } from "@/lib/findingDisplay";
 import { apiFetch, post } from "@/lib/api";
-import { plural, when, words } from "@/lib/format";
+import { when, words } from "@/lib/format";
 import { useAction, useResource } from "@/lib/hooks";
 import { engineName, type RunDetail } from "@/lib/runs";
 import { useSession } from "@/lib/session";
@@ -256,6 +257,10 @@ function Report({ run }: { run: RunDetail }) {
   ] as const;
   return (
     <div className="grid gap-6 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+      <Panel className="lg:col-span-2" title="Where the visitors stopped" description="One piece of line is one step. Open a name to see what this persona did and thought.">
+        <RunBoard run={run} />
+        {cohort && <p className="hint mt-4">These visitors are simulated. Their numbers are not conversion rates.</p>}
+      </Panel>
       <div className="min-w-0 space-y-6">
         <Panel title={run.app_brief?.application_name || "Summary"} description={run.app_brief?.purpose || run.app_brief?.summary}>
           <dl className="grid grid-cols-2 gap-4 sm:grid-cols-4">
@@ -288,7 +293,6 @@ function Report({ run }: { run: RunDetail }) {
         </Panel>
         <Exports runId={run.id} />
         <Volunteers runId={run.id} />
-        {cohort && <p className="px-1 text-xs text-[var(--text-muted)]">{plural(cohort.seats, "persona")} took part. They are simulated, so their numbers are not conversion rates.</p>}
       </div>
     </div>
   );

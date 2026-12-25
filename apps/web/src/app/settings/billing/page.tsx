@@ -6,9 +6,9 @@ import { Badge, Button, Confirm, Empty, Notice, Outcome, Panel, Ready, Stat, Tab
 import { ApiError, apiFetch, post } from "@/lib/api";
 import { plural, when, words } from "@/lib/format";
 import { useAction, useResource } from "@/lib/hooks";
+import { type Plan, period } from "@/lib/plans";
 import { refreshSession, useSession } from "@/lib/session";
 
-interface Plan { name: string; price_usd: number; credits: number; billing_period?: string; max_agents?: number; allow_schedules?: boolean }
 interface Summary {
   whop_configured: boolean;
   plan_slug: string;
@@ -130,7 +130,7 @@ export default function BillingPage() {
                         <li key={slug} className="obs-subpanel flex flex-col justify-between gap-4 p-4">
                           <div>
                             <h3 className="font-medium">{plan.name}</h3>
-                            <p className="mt-1 text-2xl font-semibold">${plan.price_usd}<span className="ml-1 text-sm font-normal text-[var(--text-secondary)]">{plan.billing_period === "one_time" ? "once" : `per ${(plan.billing_period ?? "month").replace(/ly$/, "")}`}</span></p>
+                            <p className="mt-1 text-2xl font-semibold">${plan.price_usd}<span className="ml-1 text-sm font-normal text-[var(--text-secondary)]">{period(plan)}</span></p>
                             <p className="mt-1 text-sm text-[var(--text-secondary)]">{plural(plan.credits, "credit")}{plan.max_agents ? `, up to ${plan.max_agents} personas per run` : ""}{plan.allow_schedules ? ", scheduled runs" : ""}</p>
                           </div>
                           <Button variant="primary" disabled={!data.whop_configured || !can("billing.manage") || !!action.busy} busy={action.busy === slug}
@@ -172,7 +172,7 @@ export default function BillingPage() {
                           <tr key={entry.id}>
                             <td className="whitespace-nowrap">{when(entry.created_at)}</td>
                             <td>{entry.description}</td>
-                            <td className={`text-right font-medium tabular-nums ${entry.delta >= 0 ? "text-[var(--good)]" : ""}`}>{entry.delta > 0 ? `+${entry.delta}` : entry.delta}</td>
+                            <td className={`text-right font-medium tabular-nums ${entry.delta > 0 ? "text-[var(--good)]" : ""}`}>{entry.delta > 0 ? `+${entry.delta}` : entry.delta}</td>
                             <td className="text-right tabular-nums">{entry.balance_after}</td>
                           </tr>
                         ))}

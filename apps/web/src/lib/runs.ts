@@ -1,3 +1,5 @@
+import { words } from "@/lib/format";
+
 type Tone = "neutral" | "good" | "warn" | "bad" | "info";
 
 const STATUS: Record<string, { label: string; tone: Tone; finished: boolean }> = {
@@ -15,6 +17,17 @@ export const modeName = (mode: string) => MODES[mode] ?? mode;
 export const ENGINES: Record<string, string> = {
   functional: "Function", usability: "Usability", accessibility: "Accessibility", responsive: "Responsive layout",
   cross_browser: "Other browsers", performance: "Performance", payments: "Pricing and checkout", load: "Load", security_hygiene: "Security hygiene",
+};
+export const ABOUT_ENGINE: Record<string, string> = {
+  functional: "Errors, dead links and controls that do nothing",
+  usability: "Where personas hesitate, get lost or give up",
+  accessibility: "Keyboard use, names, contrast and focus",
+  responsive: "Layout on phones, tablets and wide screens",
+  cross_browser: "Differences in Firefox and Safari's engine",
+  performance: "Loading and response times in our lab",
+  payments: "Prices that disagree. Checkout only on a sandbox",
+  load: "Many visitors at once. Only with your permission",
+  security_hygiene: "Exposed data, unsafe links and settings",
 };
 export const engineName = (engine: string) => ENGINES[engine] ?? engine.replace(/_/g, " ");
 
@@ -58,6 +71,7 @@ export interface RunDetail {
   sessions?: Array<{
     id: string; persona_id: string; status: string; outcome: string | null; outcome_verified: boolean; frustration_score: number;
     step_count: number; abandonment_cause: string | null;
+    termination?: string | null; ended_at?: { url: string; headings: string[] } | null;
   }>;
   findings_total?: number;
   summary?: {
@@ -81,6 +95,9 @@ export interface RunDetail {
   } | null;
 }
 
+/** The visitor met something. Every other ending says more about our limits than about the site. */
+const STOPPED = new Set(["no_progress", "patience_exhausted", "gave_up", "unverified_finish"]);
+
 /** Why a persona stopped, in the words of a visitor. */
 export const TERMINATIONS: Record<string, string> = {
   goal_verified: "Reached the goal", exploration_finished: "Finished looking around", unverified_finish: "Said it was done, but nothing proved it",
@@ -89,3 +106,13 @@ export const TERMINATIONS: Record<string, string> = {
   entry_unreachable: "Could not open the site", invalid_model_response: "Our model gave no usable answer", allowance_exhausted: "Our limit for this run was reached",
   browser_unavailable: "Our browser failed", no_objective: "No fitting goal was found", interrupted: "Interrupted on our side", cancelled: "Cancelled",
 };
+
+/** One finished visit as a lane of the crowd board. */
+export function visitResult(session: NonNullable<RunDetail["sessions"]>[number]): { state: "reached" | "stopped" | "ended"; result: string; place: string | null } {
+  const ending = session.termination ?? "";
+  return {
+    state: session.outcome_verified ? "reached" : STOPPED.has(ending) || (!ending && session.status === "abandoned") ? "stopped" : "ended",
+    result: session.outcome_verified ? TERMINATIONS.goal_verified : TERMINATIONS[ending] ?? words(session.status),
+    place: session.ended_at ? session.ended_at.headings[0] || session.ended_at.url : null,
+  };
+}

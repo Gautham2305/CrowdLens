@@ -77,6 +77,7 @@ test("a visitor who is not signed in is sent to sign in and back", async () => {
   await audit(page, "/login", "login");
   await audit(page, "/", "landing");
   await audit(page, "/legal/privacy", "legal");
+  await audit(page, "/help", "help");
   await audit(page, "/whop", "whop");
 });
 

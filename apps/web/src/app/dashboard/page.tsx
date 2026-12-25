@@ -61,13 +61,13 @@ export default function DashboardPage() {
               <Empty title="No projects yet" action={add}>Add the address of a web application. CrowdLens starts by reading it only.</Empty>
             ) : (
               <TableScroll label="Projects">
-                <table className="table">
+                <table className="table table-stack">
                   <thead><tr><th scope="col">Application</th><th scope="col">Environments</th><th scope="col"><span className="sr-only">Actions</span></th></tr></thead>
                   <tbody>
                     {rows.map((project) => (
                       <tr key={project.id}>
                         <td>
-                          <Link href={`/projects/${project.id}`} className="font-medium hover:underline">{project.name}</Link>
+                          <Link href={`/projects/${project.id}`} className="text-lg font-bold hover:underline">{project.name}</Link>
                           <div className="break-all text-xs text-[var(--text-muted)]">{project.primary_url}</div>
                         </td>
                         <td>
@@ -96,7 +96,7 @@ export default function DashboardPage() {
           <Ready of={runs}>
             {() => !all.length ? <Empty title="No runs yet">A run sends personas and specialist checks to one environment of a project.</Empty> : (
               <TableScroll label="Runs">
-                <table className="table">
+                <table className="table table-stack">
                   <thead>
                     <tr>
                       <th scope="col">Project</th><th scope="col">Started</th><th scope="col">Status</th><th scope="col">Mode</th>
@@ -109,12 +109,12 @@ export default function DashboardPage() {
                       const about = `${names.get(run.project_id) ?? "run"}, ${when(run.created_at)}`;
                       return (
                         <tr key={run.id}>
-                          <td>{names.get(run.project_id) ?? "Deleted project"}<div className="font-mono text-xs text-[var(--text-muted)]">{run.id.slice(0, 8)}</div></td>
-                          <td className="whitespace-nowrap">{when(run.created_at)}</td>
-                          <td><Badge tone={status.tone}>{status.label}</Badge></td>
-                          <td>{modeName(run.mode)}</td>
-                          <td>{run.agent_count}</td>
-                          <td>{status.finished ? plural(run.summary?.finding_counts?.total ?? 0, "finding") : "—"}</td>
+                          <td><span className="font-semibold">{names.get(run.project_id) ?? "Deleted project"}</span></td>
+                          <td data-label="Started" className="whitespace-nowrap">{when(run.created_at)}</td>
+                          <td data-label="Status"><Badge tone={status.tone}>{status.label}</Badge></td>
+                          <td data-label="Mode">{modeName(run.mode)}</td>
+                          <td data-label="Personas">{run.agent_count}</td>
+                          <td data-label="Findings">{status.finished ? plural(run.summary?.finding_counts?.total ?? 0, "finding") : "—"}</td>
                           <td>
                             <div className="flex justify-end gap-3">
                               <Link href={`/runs/${run.id}/live`} className="link" aria-label={`Progress of ${about}`}>Progress</Link>

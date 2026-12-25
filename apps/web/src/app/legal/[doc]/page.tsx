@@ -1,7 +1,6 @@
 import React from "react";
-import Link from "next/link";
 import { notFound } from "next/navigation";
-import { BrandMark } from "@/components/AppShell";
+import { PublicFrame } from "@/components/PublicFrame";
 
 type Doc = { title: string; updated: string; sections: Array<{ h: string; p: string }> };
 
@@ -53,29 +52,19 @@ export default async function LegalPage({ params }: { params: Promise<{ doc: str
   if (!content) notFound();
 
   return (
-    <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-      <header className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-        <div className="mx-auto flex h-14 max-w-4xl items-center justify-between px-4 sm:px-6">
-          <Link href="/" className="no-underline">
-            <BrandMark />
-          </Link>
-          <Link href="/" className="text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
-            Back to home
-          </Link>
-        </div>
-      </header>
-      <main className="mx-auto max-w-4xl px-4 py-12 sm:px-6">
-        <h1 className="text-3xl font-semibold">{content.title}</h1>
-        <p className="mt-2 font-mono text-xs text-[var(--text-muted)]">Last updated: {content.updated}</p>
-        <div className="mt-8 space-y-6">
+    <PublicFrame>
+      <main className="mx-auto w-full max-w-6xl px-4 py-10 sm:px-6">
+        <h1 className="text-4xl font-bold">{content.title}</h1>
+        <p className="mt-2 text-sm text-[var(--text-muted)]">Last updated: {content.updated}</p>
+        <div className="mt-10 border-t-2 border-[var(--text-primary)]">
           {content.sections.map((s) => (
-            <section key={s.h} className="obs-panel p-5">
-              <h2 className="text-base font-semibold">{s.h}</h2>
-              <p className="mt-2 text-sm leading-relaxed text-[var(--text-secondary)]">{s.p}</p>
+            <section key={s.h} className="grid gap-x-12 gap-y-2 border-b border-[var(--border-subtle)] py-6 md:grid-cols-[minmax(0,4fr)_minmax(0,8fr)]">
+              <h2 className="text-lg font-bold">{s.h}</h2>
+              <p className="max-w-[70ch] text-[var(--text-secondary)]">{s.p}</p>
             </section>
           ))}
         </div>
       </main>
-    </div>
+    </PublicFrame>
   );
 }

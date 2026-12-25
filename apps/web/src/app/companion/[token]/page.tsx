@@ -2,7 +2,7 @@
 
 import React, { useEffect, useRef, useState } from "react";
 import { useParams } from "next/navigation";
-import { BrandMark } from "@/components/AppShell";
+import { BrandMark } from "@/components/BrandMark";
 import { Button, Field, Outcome, Panel, Ready } from "@/components/ui";
 import { post } from "@/lib/api";
 import { useAction, useResource } from "@/lib/hooks";

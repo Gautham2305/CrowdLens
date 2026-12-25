@@ -83,7 +83,7 @@ For a held amount that the provider did charge there is no command. It stays cou
 4. Check `cl ps`. Every service is healthy. Sign in, open an old report and see "The evidence is signed and unchanged since the run."
 5. Watch the alerts for 15 minutes.
 
-To go back, start the earlier images. Migrations 020 to 025 add tables, columns, defaults and grants and remove nothing that the earlier release uses, so the earlier release runs on the newer
+To go back, start the earlier images. Migrations 020 to 026 add tables, columns, defaults and grants and remove nothing that the earlier release uses, so the earlier release runs on the newer
 database. Do not run a downgrade on a database with customers: it deletes what the newer release stored.
 
 ## Restore the database

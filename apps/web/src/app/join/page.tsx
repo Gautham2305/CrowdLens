@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { BrandMark } from "@/components/AppShell";
+import { BrandMark } from "@/components/BrandMark";
 import { Button, ButtonLink, Loading, Notice, Outcome, Panel } from "@/components/ui";
 import { post } from "@/lib/api";
 import { useAction } from "@/lib/hooks";

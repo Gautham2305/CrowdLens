@@ -154,6 +154,7 @@ runbook](docs/engineering/runbook.md) says what to do when an alert fires.
 | | |
 |---|---|
 | [Acceptance matrix](docs/engineering/acceptance-matrix.md) | 131 findings and 90 criteria, each with its proof or what is missing |
+| [What is proved, for a résumé](docs/engineering/achievements.md) | Claims that hold today, and claims that do not hold yet |
 | [Audit](docs/engineering/audit.md) | What a fresh review of the whole system found and what was fixed |
 | [Data and privacy](docs/engineering/data.md) | What is stored, where, for how long, and who receives it |
 | [Live validation plan](docs/engineering/live-validation.md) | How to measure real accuracy, with a hard cost limit |

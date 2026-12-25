@@ -184,7 +184,7 @@ def _sample_parameter_vectors(
     # Mandatory distinct behavioral archetypes to guarantee non-homogeneous coverage
     seed_profiles: list[dict[str, Any]] = [
         {
-            "role_label": "Impatient Mobile Scanner",
+            "role_label": "Hurried phone user",
             "device": "mobile_390",
             "input_modality": "touch",
             "reading_mode": "scan",
@@ -197,7 +197,7 @@ def _sample_parameter_vectors(
             "error_proneness": 0.12,
         },
         {
-            "role_label": "Keyboard-Only Desktop Navigator",
+            "role_label": "Keyboard-only user",
             "device": "desktop_1440",
             "input_modality": "keyboard_only",
             "reading_mode": "skim",
@@ -210,7 +210,7 @@ def _sample_parameter_vectors(
             "error_proneness": 0.0,
         },
         {
-            "role_label": "Accessibility-Tree-Only Perception Probe",
+            "role_label": "Screen reader view",
             "device": "desktop_1440",
             "input_modality": "ax_tree_probe",
             "reading_mode": "thorough",
@@ -223,7 +223,7 @@ def _sample_parameter_vectors(
             "error_proneness": 0.0,
         },
         {
-            "role_label": "Cautious Novice Thorough Reader",
+            "role_label": "Cautious newcomer",
             "device": "laptop_1280",
             "input_modality": "pointer",
             "reading_mode": "thorough",
@@ -236,7 +236,7 @@ def _sample_parameter_vectors(
             "error_proneness": 0.16,
         },
         {
-            "role_label": "Color-Deficient Tablet User",
+            "role_label": "Color-blind tablet user",
             "device": "tablet_768",
             "input_modality": "touch",
             "reading_mode": "skim",
@@ -249,7 +249,7 @@ def _sample_parameter_vectors(
             "error_proneness": 0.10,
         },
         {
-            "role_label": "Power User Edge-Case Prober",
+            "role_label": "Expert user",
             "device": "desktop_1440",
             "input_modality": "pointer",
             "reading_mode": "scan",
@@ -291,7 +291,7 @@ def _sample_parameter_vectors(
         segment = seg_ids[position % len(seg_ids)]
         chosen.append({
             **best, "segment_id": segment,
-            "role_label": f"{segment.replace('_', ' ').title()} ({best['device']}, {best['reading_mode']})",
+            "role_label": f"{segment.replace('_', ' ').strip().capitalize()} on {best['device'].split('_')[0]}",
             "digital_proficiency": round(0.2 + ((position * 17) % 75) / 100.0, 2),
             "domain_expertise": round(0.15 + ((position * 23) % 80) / 100.0, 2),
             "patience": PatienceBudget(max_modeled_seconds=120 + (position % 4) * 70, max_failed_actions=2 + (position % 4),
@@ -444,7 +444,7 @@ def _apply_objectives(persona: GeneratedPersona, objectives: list[ObservedObject
     complexity = "exploratory" if not stages[-1] else ("complex" if len(stages) > 2 else "moderate") if len(stages) > 1 else (
         "moderate" if profile.digital_proficiency < 0.55 or not profile.device.has_touch else "simple")
     persona.mission = persona.mission.model_copy(update={
-        "title": f"{objective.kind.title()} · {' → '.join(item.label for item in objectives)}"[:300], "goal_description": goal,
+        "title": ", then ".join(item.label for item in objectives)[:300], "goal_description": goal,
         "entry_url": source["url"], "target_workflow": objectives[-1].label, "postconditions": stages[-1],
         "milestones": stages[:-1], "stage_goals": goals, "workflow_objective_ids": [item.id for item in objectives],
         "objective_id": identity, "objective_kind": objective.kind, "interaction": objectives[-1].interaction,
@@ -674,7 +674,7 @@ async def generate_persona_population(
         )
         personas.append(
             GeneratedPersona(
-                name=f"P{idx + 1:02d} — {vec['role_label']}",
+                name=f"{vec['role_label']} {idx + 1}",
                 segment_id=vec["segment_id"],
                 background=_background(bp, brief.application_name),
                 expectations=[

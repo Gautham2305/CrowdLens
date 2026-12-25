@@ -1,6 +1,6 @@
 # Progress
 
-For whoever continues this work. Update it with each push.
+For whoever continues this work. Update it with each push. What can be said about the work in public is in [achievements.md](achievements.md).
 
 | Stage | State |
 |---|---|
@@ -12,7 +12,7 @@ For whoever continues this work. Update it with each push.
 | 4F Working frontend and browser tests | Done |
 | 5 Fresh audit | Done as a self-review, see [audit.md](audit.md) |
 | 6 Live validation | Prepared, **not run**. Needs an approved cost limit |
-| 7 Design and landing page | In progress |
+| 7 Design and landing page | Done. Not yet seen by a designer or by customers |
 | 8 Deployment | Prepared, **not done**. Needs the owner's accounts and decisions |
 
 ## How to check a change

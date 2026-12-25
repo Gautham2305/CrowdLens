@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
-import { BrandMark } from "@/components/AppShell";
+import { BrandMark } from "@/components/BrandMark";
 import { Button, Notice, Outcome, Panel } from "@/components/ui";
 import { apiFetch } from "@/lib/api";
 import { useAction, useResource } from "@/lib/hooks";

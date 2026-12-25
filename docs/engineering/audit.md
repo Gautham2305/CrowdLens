@@ -14,6 +14,9 @@ review found **beyond** them. Every item is fixed and has a test, unless it stan
 | The documented model allowance per credit refused every paid run, from 1 to 20 people. The product could not have sold anything | The budget has a fixed part per run and a part per person. Production does not start with a price that cannot pay for a run |
 | After an update of model prices, a call reserved at the old price could never be settled | Each call is settled at the price list it was reserved with |
 | A model charge without a clear result had no operator command | List, release and accept commands, with a reference and an audit entry |
+| Buyers of a credit pack were told "up to 20 people per run", but got 2 without a subscription | A pack gives the size it is sold with, until it is refunded in full |
+| No plan included runs on a schedule, so nobody could buy a feature that worked | Included in Pro Team and Agency & Scale. The plan settings can change this |
+| Four offered settings did nothing | Removed. A test finds the next one |
 | Adapters for other model providers with invented prices were still selectable | Removed |
 | Load tests in the production setup could not run, and neither could the PDF export | Both are jobs of the worker |
 

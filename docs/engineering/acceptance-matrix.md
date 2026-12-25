@@ -129,7 +129,7 @@ Read it with these limits in mind:
 | ID | What holds now | Proof | Still needs |
 |---|---|---|---|
 | ECO-01 | Limits roll over with time instead of counting for ever | `thirty_days_period_rollover_preserves_open_exposure`<br>`paid_credits_raise_the_workspace_cap` | nothing |
-| ECO-02 | The limit of a run follows the credits paid for it | `partitions_never_exceed_funded_credits` | nothing |
+| ECO-02 | The limit of a run follows the credits paid for it | `partitions_never_exceed_funded_credits`<br>`the_documented_settings_can_fund_a_run_of_every_size` | nothing |
 | ECO-03 | A seat is charged only when the application decided its result | `a_failed_attempt_with_saved_seats_continues_and_one_without_them_refunds`<br>`absorption_excludes_open_reservations_and_reports_unknown` | live failure rate |
 | ECO-04 | An overrun stops its own workspace | `overrun_blocks_only_affected_workspace`<br>`an_overrun_pauses_its_own_workspace_until_it_spreads` | nothing |
 | ECO-05 | Fifty workspaces reserve at once without passing a limit, and history does not slow it | `concurrent_reservations_from_many_workspaces_never_pass_the_global_cap`<br>`totals_match_the_ledger_and_checks_do_not_scan_history` | nothing |

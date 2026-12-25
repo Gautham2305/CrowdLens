@@ -9,7 +9,7 @@ import { apiFetch, messageOf, post } from "@/lib/api";
 import { plural } from "@/lib/format";
 import { useAction, useResource } from "@/lib/hooks";
 import type { ProjectDetail } from "@/lib/project";
-import { ENGINES, modeName } from "@/lib/runs";
+import { ABOUT_ENGINE, ENGINES, modeName } from "@/lib/runs";
 
 interface Preview {
   agent_count: number;
@@ -18,18 +18,6 @@ interface Preview {
   expected_wait_minutes: number | null;
   blocking_reason: string | null;
 }
-
-const ABOUT: Record<string, string> = {
-  functional: "Errors, dead links and controls that do nothing",
-  usability: "Where personas hesitate, get lost or give up",
-  accessibility: "Keyboard use, names, contrast and focus",
-  responsive: "Layout on phones, tablets and wide screens",
-  cross_browser: "Differences in Firefox and Safari's engine",
-  performance: "Loading and response times in our lab",
-  payments: "Prices that disagree. Checkout only on a sandbox",
-  load: "Many visitors at once. Only with your permission",
-  security_hygiene: "Exposed data, unsafe links and settings",
-};
 
 export default function NewRunPage() {
   const { id } = useParams<{ id: string }>();
@@ -96,7 +84,7 @@ export default function NewRunPage() {
                 <legend className="label">Checks</legend>
                 <div className="grid gap-3 sm:grid-cols-2">
                   {Object.entries(ENGINES).map(([engine, name]) => (
-                    <Check key={engine} checked={checks.includes(engine)} label={name} hint={ABOUT[engine]}
+                    <Check key={engine} checked={checks.includes(engine)} label={name} hint={ABOUT_ENGINE[engine]}
                       onChange={(event) => setChecks(event.target.checked ? [...checks, engine] : checks.filter((item) => item !== engine))} />
                   ))}
                 </div>

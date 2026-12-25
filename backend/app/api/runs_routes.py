@@ -41,7 +41,7 @@ from backend.app.db.session import get_db_dependency, get_tenant_session
 from backend.app.detectors.load import compile_har_to_k6, run_authorized_load_test
 from backend.app.evidence.confirmation import certify, publication_v2, summary_v2
 from backend.app.evidence.native_review import apply_review
-from backend.app.evidence.store import UNVERIFIED_MEDIA_KINDS, EvidenceStore, manifest_public_key, verify_run_manifest
+from backend.app.evidence.store import UNVERIFIED_MEDIA_KINDS, evidence_store, manifest_public_key, verify_run_manifest
 from backend.app.llm.allocation import INTERVIEW_QUESTIONS, Allocation
 from backend.app.llm.spending import _cap_micros
 from backend.app.orchestrator import interviews, progress
@@ -224,7 +224,7 @@ async def get_run_detail(
     load_tests = (await db.execute(select(LoadTest).where(LoadTest.run_id == run_id))).scalars().all()
 
     manifest_ok, manifest_msg = (
-        await asyncio.to_thread(verify_run_manifest, run.manifest_json, run.manifest_signature, EvidenceStore())
+        await asyncio.to_thread(verify_run_manifest, run.manifest_json, run.manifest_signature, evidence_store())
         if run.manifest_json and run.manifest_signature and run.manifest_json.get("org_id") == str(auth.org.id)
         and run.manifest_json.get("run_id") == str(run_id)
         else (False, "Pending")
@@ -497,7 +497,7 @@ async def get_artifact(
         raise HTTPException(status_code=404, detail="Artifact not found")
     if art.storage_key != f"{auth.org.id}/{run_id}/{art.sha256}":
         raise HTTPException(status_code=404, detail="Artifact not found")
-    store = EvidenceStore()
+    store = evidence_store()
     run = await db.get(Run, run_id)
     manifest = run.manifest_json if run else None
     if (not manifest or not run.manifest_signature or manifest.get("org_id") != str(auth.org.id)
@@ -552,7 +552,7 @@ async def export_run_report(
     pictures: dict[str, bytes] = {}
     for digest in crops[:60]:
         with contextlib.suppress(OSError):
-            data = await asyncio.to_thread(EvidenceStore().read_bytes, f"{auth.org.id}/{run_id}/{digest}")
+            data = await asyncio.to_thread(evidence_store().read_bytes, f"{auth.org.id}/{run_id}/{digest}")
             if hashlib.sha256(data).hexdigest() == digest:
                 pictures[digest] = data
     html_doc = generate_standalone_html_report(
@@ -604,8 +604,8 @@ async def trigger_authorized_load(
     if body.custom_k6_script is not None:
         raise HTTPException(status_code=422, detail="Load tests use server-generated workloads from recorded evidence.")
     arts = (await db.execute(select(Artifact).where(Artifact.run_id == run_id, Artifact.kind == "har"))).scalars().all()
-    store = EvidenceStore()
-    hars = [json.loads(store.read_bytes(a.storage_key).decode("utf-8")) for a in arts]
+    store = evidence_store()
+    hars = [json.loads(await asyncio.to_thread(store.read_bytes, a.storage_key)) for a in arts]
     try:
         script = compile_har_to_k6(
             har_dicts=hars,

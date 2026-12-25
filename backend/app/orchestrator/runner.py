@@ -55,7 +55,7 @@ from backend.app.detectors.security_hygiene import run_security_hygiene_engine
 from backend.app.detectors.states import recipe_states
 from backend.app.detectors.usability import run_usability_engine
 from backend.app.evidence.pipeline import verify_and_assemble_findings
-from backend.app.evidence.store import EvidenceStore, StoredArtifact, index_artifact, sign_run_manifest
+from backend.app.evidence.store import StoredArtifact, evidence_store, index_artifact, sign_run_manifest
 from backend.app.llm.allocation import persona_wallet
 from backend.app.llm.gateway import LLMGateway
 from backend.app.llm.spending import BudgetExceededError
@@ -163,7 +163,7 @@ async def execute_full_run(
         raise RuntimeError("Diagnostic objectives and gateway overrides require the isolated test environment.")
     bus = get_run_event_bus()
     queue = get_job_queue()
-    store = EvidenceStore()
+    store = evidence_store()
     run_id_str = str(run_id)
     lease = current_claim(org_id, run_id)
 
@@ -511,8 +511,7 @@ async def execute_full_run(
                 "outcome": o.outcome, "outcome_verified": o.outcome_verified, "step_count": len(o.steps),
             }, extra_secrets)
             record["memory"] = redact_session_memory(o.memory, extra_secrets)
-            checkpoint = store.put_bytes(
-                org_id=str(org_id), run_id=run_id_str, kind="journey_checkpoint_json", content_type="application/json",
+            checkpoint = await asyncio.to_thread(store.put_bytes, org_id=str(org_id), run_id=run_id_str, kind="journey_checkpoint_json", content_type="application/json",
                 data=json.dumps(record, sort_keys=True).encode(),
             )
             extra_artifacts.append(checkpoint)
@@ -524,17 +523,17 @@ async def execute_full_run(
                 raw_har_bytes = Path(o.har_path).read_bytes()
                 with contextlib.suppress(Exception):
                     har_dicts.append(json.loads(raw_har_bytes.decode("utf-8")))
-                art = store.put_bytes(org_id=str(org_id), run_id=run_id_str, kind="har", content_type="application/json", data=raw_har_bytes)
+                art = await asyncio.to_thread(store.put_bytes, org_id=str(org_id), run_id=run_id_str, kind="har", content_type="application/json", data=raw_har_bytes)
                 extra_artifacts.append(art)
                 har_sha = art.sha256
                 await index_artifact(db, org_id=org_id, run_id=run_id, artifact=art)
             if allow_media and o.trace_path and Path(o.trace_path).exists():
-                art = store.put_bytes(org_id=str(org_id), run_id=run_id_str, kind="trace", content_type="application/zip", data=Path(o.trace_path).read_bytes())
+                art = await asyncio.to_thread(store.put_bytes, org_id=str(org_id), run_id=run_id_str, kind="trace", content_type="application/zip", data=Path(o.trace_path).read_bytes())
                 extra_artifacts.append(art)
                 trace_sha = art.sha256
                 await index_artifact(db, org_id=org_id, run_id=run_id, artifact=art)
             if allow_media and o.video_path and Path(o.video_path).exists():
-                art = store.put_bytes(org_id=str(org_id), run_id=run_id_str, kind="video", content_type="video/webm", data=Path(o.video_path).read_bytes())
+                art = await asyncio.to_thread(store.put_bytes, org_id=str(org_id), run_id=run_id_str, kind="video", content_type="video/webm", data=Path(o.video_path).read_bytes())
                 extra_artifacts.append(art)
                 video_sha = art.sha256
                 await index_artifact(db, org_id=org_id, run_id=run_id, artifact=art)
@@ -565,12 +564,12 @@ async def execute_full_run(
                 shot_sha: str | None = None
                 som_sha: str | None = None
                 if allow_media and st.screenshot_png:
-                    sa = store.put_bytes(org_id=str(org_id), run_id=run_id_str, kind="step_screenshot", content_type="image/png", data=st.screenshot_png)
+                    sa = await asyncio.to_thread(store.put_bytes, org_id=str(org_id), run_id=run_id_str, kind="step_screenshot", content_type="image/png", data=st.screenshot_png)
                     extra_artifacts.append(sa)
                     await index_artifact(db, org_id=org_id, run_id=run_id, artifact=sa)
                     shot_sha = sa.sha256
                 if allow_media and st.som_screenshot_png:
-                    sa2 = store.put_bytes(org_id=str(org_id), run_id=run_id_str, kind="step_som", content_type="image/png", data=st.som_screenshot_png)
+                    sa2 = await asyncio.to_thread(store.put_bytes, org_id=str(org_id), run_id=run_id_str, kind="step_som", content_type="image/png", data=st.som_screenshot_png)
                     extra_artifacts.append(sa2)
                     await index_artifact(db, org_id=org_id, run_id=run_id, artifact=sa2)
                     som_sha = sa2.sha256
@@ -991,7 +990,7 @@ async def execute_full_run(
 
     coordination_report = redact_evidence(coordination.report(), extra_secrets)
     if coordination_mode != "legacy":
-        artifact = store.put_bytes(org_id=str(org_id), run_id=run_id_str, kind="coverage_json", content_type="application/json",
+        artifact = await asyncio.to_thread(store.put_bytes, org_id=str(org_id), run_id=run_id_str, kind="coverage_json", content_type="application/json",
                                    data=json.dumps(coordination_report, sort_keys=True).encode())
         finding_artifacts.append(artifact)
         coordination_report["artifact_sha256"] = artifact.sha256
@@ -1008,7 +1007,7 @@ async def execute_full_run(
                              "destination_context": contract.destination_context}
                             for persona in personas if (contract := persona.mission.objective_contract) is not None],
         }
-        art = store.put_bytes(org_id=str(org_id), run_id=run_id_str, kind="objective_coverage_json",
+        art = await asyncio.to_thread(store.put_bytes, org_id=str(org_id), run_id=run_id_str, kind="objective_coverage_json",
                               content_type="application/json", data=json.dumps(objective_coverage, sort_keys=True).encode())
         finding_artifacts.append(art)
         objective_coverage["artifact_sha256"] = art.sha256

@@ -5,6 +5,7 @@ Every step may be repeated after a crash. Bytes go before the rows that name the
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
 import time
@@ -63,17 +64,20 @@ async def expire_evidence(store: EvidenceStore, *, limit: int = 50) -> int:
     return len(due)
 
 
+# Where the next look at the store starts. Losing it on a restart only repeats a look.
+_orphan_cursor = ""
+
+
 async def collect_orphans(store: EvidenceStore, *, older_than: timedelta = timedelta(hours=24), limit: int = 5000) -> int:
-    """Remove objects written by an attempt that never committed its index."""
+    """Remove objects written by an attempt that never committed its index. Each call looks at the next part of the store."""
+    global _orphan_cursor
+    after = _orphan_cursor
+
     def aged() -> list[str]:
-        found = []
-        for key in store.aged_keys(time.time() - older_than.total_seconds()):
-            found.append(key)
-            if len(found) >= limit:
-                break
-        return found
+        return list(itertools.islice(store.aged_keys(time.time() - older_than.total_seconds(), after), limit))
 
     keys = await asyncio.to_thread(aged)
+    _orphan_cursor = keys[-1] if len(keys) == limit else ""
     removed = 0
     for start in range(0, len(keys), 500):
         batch = keys[start:start + 500]

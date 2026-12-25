@@ -161,7 +161,12 @@ class Settings(BaseSettings):
     artifacts_dir: str = ".crowdlens-artifacts"
     storage_backend: Literal["local", "s3"] = "local"
     s3_endpoint_url: str = ""
+    s3_region: str = "us-east-1"
     s3_bucket: str = ""
+    # A customer-managed key. Without one the provider encrypts with its own key.
+    s3_kms_key_id: str = ""
+    # Off for providers that always encrypt and refuse the header.
+    s3_encryption_header: bool = True
     s3_access_key_id: str = Field(default="", repr=False)
     s3_secret_access_key: str = Field(default="", repr=False)
 
@@ -271,6 +276,13 @@ class Settings(BaseSettings):
             problems.append("each database URL must use its own role")
         if self.alert_webhook_url and urlsplit(self.alert_webhook_url).scheme != "https":
             problems.append("ALERT_WEBHOOK_URL must use https")
+        if self.storage_backend == "s3":
+            if not self.s3_bucket:
+                problems.append("S3_BUCKET is required")
+            if self.s3_endpoint_url and not self._https_origin(self.s3_endpoint_url):
+                problems.append("S3_ENDPOINT_URL must be an https origin")
+            if bool(self.s3_access_key_id) != bool(self.s3_secret_access_key):
+                problems.append("S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY must be set together")
         if self.inference_micros_per_credit <= 0:
             problems.append("INFERENCE_MICROS_PER_CREDIT must be positive")
         for name in ("max_run_cost_usd", "max_workspace_cost_usd", "max_experiment_budget_usd"):
@@ -300,8 +312,6 @@ class Settings(BaseSettings):
             select_key(self, "vault")
         warnings: list[str] = []
         if self.app_env == "production":
-            if self.storage_backend != "local":
-                raise RuntimeError("Production artifacts require the implemented local filesystem store.")
             if self.service_role == "all":
                 raise RuntimeError("Production requires an explicit API or worker service role.")
             required_non_default = [

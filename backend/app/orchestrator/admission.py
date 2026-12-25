@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import uuid
@@ -24,7 +25,7 @@ from backend.app.db.models import (
     Project,
     Run,
 )
-from backend.app.evidence.store import EvidenceStore, sign_run_manifest
+from backend.app.evidence.store import evidence_store, sign_run_manifest
 from backend.app.llm.allocation import Allocation, workspace_cap
 from backend.app.llm.spending import SPEND_LOCK_ID, _cap_micros
 from backend.app.orchestrator.coordination import CoordinationMode
@@ -200,7 +201,7 @@ async def _recover_journey_checkpoints(db: AsyncSession, run: Run) -> None:
         AgentSession.org_id == run.org_id, AgentSession.run_id == run.id,
     ))).all()
     try:
-        store = EvidenceStore() if checkpoints else None
+        store = evidence_store() if checkpoints else None
     except OSError:
         store = None
     verified = []
@@ -208,7 +209,7 @@ async def _recover_journey_checkpoints(db: AsyncSession, run: Run) -> None:
         if store is None or artifact.storage_key != f"{run.org_id}/{run.id}/{artifact.sha256}":
             continue
         try:
-            valid = store.verify_bytes(artifact.storage_key, artifact.sha256)
+            valid = await asyncio.to_thread(store.verify_bytes, artifact.storage_key, artifact.sha256)
         except OSError:
             continue
         if valid:

@@ -448,14 +448,14 @@ async def verify_and_assemble_findings(
                     int(min(width, x + w) * scale), int(min(height, y + h) * scale)], outline="#253955", width=2)
                 png = BytesIO()
                 diagram.save(png, format="PNG")
-                artifact = store.put_bytes(org_id=org_id, run_id=run_id, kind="control_location",
+                artifact = await asyncio.to_thread(store.put_bytes, org_id=org_id, run_id=run_id, kind="control_location",
                     content_type="image/png", data=png.getvalue())
                 all_artifacts.append(artifact)
                 evidence_refs.append({"kind": "control_location", "sha256": artifact.sha256, "url": evidence_url,
                                       "step_index": primary.step_index})
         # Store captured screenshot bytes if available, otherwise store structured evidence JSON
         if allow_media and not extra_secrets and primary.screenshot_png:
-            art = store.put_bytes(org_id=org_id, run_id=run_id, kind="screenshot", content_type="image/png", data=primary.screenshot_png)
+            art = await asyncio.to_thread(store.put_bytes, org_id=org_id, run_id=run_id, kind="screenshot", content_type="image/png", data=primary.screenshot_png)
             all_artifacts.append(art)
             evidence_refs.append({"sha256": art.sha256, "kind": "screenshot", "url": evidence_url, "step_index": primary.step_index})
 
@@ -471,7 +471,7 @@ async def verify_and_assemble_findings(
             },
             sort_keys=True,
         ).encode("utf-8")
-        json_art = store.put_bytes(org_id=org_id, run_id=run_id, kind="evidence_json", content_type="application/json", data=detail_bytes)
+        json_art = await asyncio.to_thread(store.put_bytes, org_id=org_id, run_id=run_id, kind="evidence_json", content_type="application/json", data=detail_bytes)
         all_artifacts.append(json_art)
         evidence_refs.append({"sha256": json_art.sha256, "kind": "evidence_json", "url": evidence_url, "reference": browser_reference})
 
@@ -486,11 +486,11 @@ async def verify_and_assemble_findings(
             status, seen, session = verdicts[signature]
             shown = replace(claims[signature], url=evidence_url, detail=evidence_detail)
             body = seal(org_id, run_id, shown, claims[signature].kind, status, redact_evidence(seen, extra_secrets), session)
-            proof = store.put_bytes(org_id=org_id, run_id=run_id, kind=VERDICT_KIND, content_type="application/json", data=body)
+            proof = await asyncio.to_thread(store.put_bytes, org_id=org_id, run_id=run_id, kind=VERDICT_KIND, content_type="application/json", data=body)
             all_artifacts.append(proof)
             evidence_refs.append({"kind": VERDICT_KIND, "sha256": proof.sha256, "url": evidence_url, "verdict": body.decode()})
             if allow_media and not extra_secrets and (picture := verifier.pictures.get(signature)):
-                crop = store.put_bytes(org_id=org_id, run_id=run_id, kind="element_crop", content_type="image/png", data=picture)
+                crop = await asyncio.to_thread(store.put_bytes, org_id=org_id, run_id=run_id, kind="element_crop", content_type="image/png", data=picture)
                 all_artifacts.append(crop)
                 evidence_refs.append({"kind": "element_crop", "sha256": crop.sha256, "url": evidence_url})
             if status == "contradicted":
@@ -547,7 +547,7 @@ async def verify_and_assemble_findings(
                              "submitted_as": candidate_class, "source": candidate.persona_id, "title": redact_text(candidate.title, extra_secrets),
                              "route": redact_evidence_url(candidate.url, extra_secrets), "disposition": disposition,
                              "evidence_sha256": ref})
-    all_artifacts.append(store.put_bytes(org_id=org_id, run_id=run_id, kind="candidate_assessment_json",
+    all_artifacts.append(await asyncio.to_thread(store.put_bytes, org_id=org_id, run_id=run_id, kind="candidate_assessment_json",
                            content_type="application/json", data=json.dumps(reviewed, sort_keys=True).encode()))
     return verified_list, all_artifacts
 

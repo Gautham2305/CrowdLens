@@ -18,7 +18,7 @@ from sqlalchemy import text
 from backend.app.billing import sync
 from backend.app.config import get_settings
 from backend.app.db.session import get_admin_session
-from backend.app.evidence.store import EvidenceStore
+from backend.app.evidence.store import evidence_store
 from backend.app.orchestrator import health, lifecycle, webhooks
 
 logger = logging.getLogger("crowdlens")
@@ -35,7 +35,7 @@ class Duty:
 
 
 def duties() -> list[Duty]:
-    store = EvidenceStore()
+    store = evidence_store()
     return [
         Duty("webhooks", 10, webhooks.deliver_due),
         Duty("closures", 60, lambda: lifecycle.advance_closures(store)),

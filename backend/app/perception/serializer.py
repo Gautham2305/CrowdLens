@@ -119,6 +119,17 @@ EXTRACT_ELEMENTS_JS = """
 
   const elements = [];
   const sensitiveBoxes = [];
+  const personalValues = [];
+  const personal = [['name', /(^|[ -])(name|given-name|family-name|additional-name|nickname)$/, /(first|last|full|given|family|sur|middle)[-_ ]?name/i],
+    ['contact', /(email|tel[a-z-]*|street-address|address-line\\d|postal-code|bday[a-z-]*)$/, /e-?mail|phone|mobile|address|post(al)?[-_ ]?code|birth|\\bdob\\b|passport|ssn/i]];
+  for (const field of document.querySelectorAll('input:not([type=hidden],[type=password],[type=checkbox],[type=radio],[type=submit],[type=button],[type=image],[type=file],[type=range],[type=color]),textarea')) {
+    if (!field.value) continue;
+    // A value in a field belongs to whoever typed it, so the picture never keeps one.
+    const rect = field.getBoundingClientRect();
+    sensitiveBoxes.push([Math.round(rect.x), Math.round(rect.y), Math.round(rect.width), Math.round(rect.height)]);
+    const kind = personal.find(([, auto, named]) => auto.test((field.autocomplete || '').toLowerCase()) || named.test(`${field.name} ${field.id}`));
+    if (kind) personalValues.push([kind[0], field.value.slice(0, 200)]);
+  }
   let idx = 1;
   document.querySelectorAll(interactiveSelector).forEach((el) => {
     if (!isVisible(el)) return;
@@ -231,6 +242,7 @@ EXTRACT_ELEMENTS_JS = """
     url: window.location.href,
     elements,
     sensitive_boxes: sensitiveBoxes,
+    personal_values: personalValues.slice(0, 40),
     text_blocks: textBlocks.slice(0, 60),
     viewport_blocks: textBlocks.filter(b => b.viewport).slice(0, 35),
     scroll: [Math.round(scrollY), innerHeight, document.documentElement.scrollHeight],
@@ -346,7 +358,7 @@ def render_inference_layout(elements: list[InteractiveElement], *, width: int, h
             if source:
                 area = (int(x / scale * source.width / width), int(y / scale * source.height / height),
                         int((right + 1) / scale * source.width / width), int((bottom + 1) / scale * source.height / height))
-                tone = source.crop(area).resize((1, 1), Image.Resampling.BOX).getpixel((0, 0)) // 64
+                tone = source.crop(area).resize((1, 1), Image.Resampling.BOX).tobytes()[0] // 64
                 fill = ("#999999", "#bbbbbb", "#dddddd", "#ffffff")[tone]
             draw.rectangle((x, y, right, bottom), fill=fill, outline="#1e3a5f")
             draw.text((x + 2, y + 1), str(element.index), fill="#111827")
@@ -406,6 +418,8 @@ async def capture_observation(
     raw = await page.evaluate(EXTRACT_ELEMENTS_JS, PENDING_UPDATE_SELECTOR)
     for name, value in raw.get("page_tokens", []):
         observed_secrets().add(name, value)
+    for kind, value in raw.get("personal_values", []):
+        observed_secrets().add_personal(kind, value)
     elements = [InteractiveElement(**e) for e in raw["elements"]]
     for element in elements:
         element.name = redact_text(element.name, extra_secrets)

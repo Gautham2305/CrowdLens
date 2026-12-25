@@ -13,7 +13,7 @@ from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.config import get_settings
-from backend.app.db.models import LLMSpendAttempt, LLMSpendLedger, Run
+from backend.app.db.models import LLMSpendAttempt, LLMSpendLedger, Organization, Run
 from backend.app.db.session import get_admin_session
 from backend.app.llm.allocation import INTERVIEWS, check_wallet, month_start, workspace_cap
 from backend.app.llm.pricing import MICROS_PER_DOLLAR, TARIFF_VERSION, RequestEstimate, usage_micros
@@ -75,6 +75,9 @@ async def reserve_attempt(
         run = await db.scalar(select(Run).where(Run.id == run_uuid, Run.org_id == org_uuid))
         if run is None or run.cancel_requested or run.status in {"failed", "cancelled"}:
             raise BudgetExceededError("The workspace run is no longer eligible for billed work.")
+        # Read inside the spending lock, so switching this off stops the next request of a run that is already going.
+        if not await db.scalar(select(Organization.model_processing).where(Organization.id == org_uuid)):
+            raise BudgetExceededError("This workspace does not allow model processing.")
         commercial = settings.unified_intelligence
         overrun = select(LLMSpendAttempt.id).where(LLMSpendAttempt.status == "overrun")
         if commercial:

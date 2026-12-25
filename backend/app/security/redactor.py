@@ -32,6 +32,19 @@ TOKEN_PATTERNS = [
     re.compile(r"\b(\d{4}[-\s]?\d{4}[-\s]?\d{4}[-\s]?\d{4})\b"),
 ]
 
+# Reserved domains (RFC 2606) cannot belong to a person, so the sample data that a persona types stays readable.
+_EMAIL = re.compile(r"[A-Z0-9._%+-]+@(?!(?:[A-Z0-9-]+\.)*(?:example\.(?:com|org|net)|example|test|invalid)\b)"
+                    r"(?:[A-Z0-9-]+\.)+(?!(?:png|jpe?g|gif|svg|webp|avif|css|js)\b)[A-Z]{2,24}\b", re.IGNORECASE)
+_GAP = r"[ \u00a0.-]"
+_PHONES = re.compile("|".join((
+    rf"(?<![\w.+/-])(?:\+?1{_GAP}?)?(?:\(\d{{3}}\){_GAP}?|\d{{3}}{_GAP})\d{{3}}{_GAP}\d{{4}}(?![\w-])",
+    r"(?<![\w.+/-])\+\d(?:[ \u00a0().-]{0,2}\d){7,14}(?!\w)",
+    rf"(?<![\w.+/-])0\d{{2,4}}{_GAP}\d{{3,4}}{_GAP}?\d{{3,4}}(?![\w-])",
+    r"(?<![\w.+/-])[6-9]\d{4} \d{5}(?![\w-])",
+    r"(?<=tel:)[+\d().-]{6,}",
+)))
+_NATIONAL_ID = re.compile(r"(?<![\w-])\d{3}-\d{2}-\d{4}(?![\w-])")
+
 
 _SECRET_NAME = re.compile(r"sess|sid\b|auth|token|csrf|xsrf|jwt|secret|remember|connect\.|__host-|__secure-", re.IGNORECASE)
 _PUBLIC_COOKIE = re.compile(r"^(?:_ga|_gid|_gcl|_fbp|ajs_|optimizely|amplitude|locale|lang|theme|consent)", re.IGNORECASE)
@@ -42,6 +55,9 @@ class ObservedSecrets:
 
     def __init__(self) -> None:
         self.values: dict[str, None] = {}
+        self.typed: set[str] = set()
+        self._personal: dict[str, None] = {}
+        self._pattern: re.Pattern[str] | None = None
 
     def add(self, name: str, value: str | None) -> None:
         """Keep a value that acts as a credential. Short values such as "true" would blank ordinary text."""
@@ -49,6 +65,25 @@ class ObservedSecrets:
             named = bool(_SECRET_NAME.search(name))
             if len(item) >= (8 if named else 20) and not item.isalpha() and not _PUBLIC_COOKIE.match(name) and len(self.values) < 400:
                 self.values[item] = None
+
+    def add_personal(self, kind: str, value: str) -> None:
+        """Keep what a form already knew about a person. A name has no pattern, so its field is the only sign of it."""
+        value = " ".join(value.split())
+        if any(value and value in typed for typed in self.typed):
+            return
+        parts = [value, *(value.split() if kind == "name" else ())]
+        for part in parts:
+            if len(part) >= 3 and len(self._personal) < 200 and part not in self._personal:
+                self._personal[part] = None
+                self._pattern = None
+
+    def hide_personal(self, text: str) -> str:
+        if not self._personal:
+            return text
+        if self._pattern is None:
+            self._pattern = re.compile(r"(?<!\w)(?:" + "|".join(
+                re.escape(item) for item in sorted(self._personal, key=len, reverse=True)) + r")(?!\w)")
+        return self._pattern.sub("[PERSONAL]", text)
 
     def from_headers(self, request: dict[str, str], response: dict[str, str]) -> None:
         for line in response.get("set-cookie", "").splitlines():
@@ -94,9 +129,15 @@ def redact_text(text: str, extra_secrets: Iterable[str] = ()) -> str:
     if observed is not None:
         for secret in sorted(observed.values, key=len, reverse=True):
             out = out.replace(secret, "[REDACTED_SECRET]")
+        out = observed.hide_personal(out)
     for pat in TOKEN_PATTERNS:
         out = pat.sub("[REDACTED_TOKEN]", out)
-    return out
+    return redact_personal(out)
+
+
+def redact_personal(text: str) -> str:
+    """Hide contact details and national numbers that have a recognisable shape."""
+    return _NATIONAL_ID.sub("[ID_NUMBER]", _PHONES.sub("[PHONE]", _EMAIL.sub("[EMAIL]", text) if "@" in text else text))
 
 
 def redact_evidence_url(url: str, extra_secrets: Iterable[str] = ()) -> str:

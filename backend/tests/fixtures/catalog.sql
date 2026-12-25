@@ -6,5 +6,5 @@ UNION ALL SELECT 'rls '||relname||' '||relrowsecurity||' '||relforcerowsecurity 
 UNION ALL SELECT 'fun '||p.oid::regprocedure||' '||md5(prosrc)||' '||prosecdef||' '||coalesce((SELECT string_agg(x::text,',' ORDER BY x::text) FROM unnest(proacl) x),'') FROM pg_proc p WHERE pronamespace='public'::regnamespace
 UNION ALL SELECT 'trg '||pg_get_triggerdef(oid) FROM pg_trigger WHERE NOT tgisinternal
 UNION ALL SELECT 'acl '||relname||' '||(SELECT string_agg(x::text,',' ORDER BY x::text) FROM unnest(relacl) x) FROM pg_class WHERE relnamespace='public'::regnamespace AND relkind IN ('r','S') AND relacl IS NOT NULL
-UNION ALL SELECT 'cac '||attrelid::regclass||'.'||attname||' '||(SELECT string_agg(x::text,',' ORDER BY x::text) FROM unnest(attacl) x) FROM pg_attribute JOIN pg_class c ON c.oid=attrelid WHERE relnamespace='public'::regnamespace AND attacl IS NOT NULL
+UNION ALL SELECT 'cac '||attrelid::regclass||'.'||attname||' '||(SELECT string_agg(x::text,',' ORDER BY x::text) FROM unnest(attacl) x) FROM pg_attribute JOIN pg_class c ON c.oid=attrelid WHERE relnamespace='public'::regnamespace AND attacl IS NOT NULL AND NOT attisdropped
 ORDER BY 1;

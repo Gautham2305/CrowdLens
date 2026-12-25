@@ -4,7 +4,7 @@ import pytest
 from backend.app.agent.runtime import AgentSessionOutcome, AgentStepRecord
 from backend.app.browser.network import ResourceJournal
 from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
-from backend.app.detectors.cross_browser import compare_geometry, error_class
+from backend.app.detectors.cross_browser import compare_errors, compare_geometry, error_class
 from backend.app.detectors.load import compile_har_to_k6
 from backend.app.detectors.payments import amount_value, billing_period, run_payments_engine
 from backend.app.detectors.rating import unnamed_visual_ratings
@@ -100,6 +100,21 @@ def test_browsers_differ_only_when_a_visitor_would_notice():
     assert [row["engine"] for row in compare_geometry({"chromium": view(), "firefox": view(Buy=(0.6, 0.2, 44))})] == ["firefox"]
     # Three browsers that all disagree establish nothing about any one of them.
     assert compare_geometry({"chromium": view(), "firefox": view(Menu=(0.5, 0.1, 44)), "webkit": view(Menu=(0.2, 0.1, 44))}) == []
+    # What Chromium alone shows is the usual case: built in one browser, broken in the two others.
+    only = compare_geometry({"chromium": view(), "firefox": view(Buy=None), "webkit": view(Buy=None)})
+    assert [(row["engines"], row["problem"], row["element"]) for row in only] == [(["firefox", "webkit"], "missing", "Buy")]
+
+    def errors(**said):
+        return [(engines, text) for engines, _, text in compare_errors({engine: {error_class(line): line for line in lines} for engine, lines in said.items()})]
+
+    broken = "Error: Unsupported Safari/Firefox API: window.chromeStorageSync"
+    assert errors(chromium=[], firefox=[broken], webkit=[broken]) == [(["firefox", "webkit"], broken)]
+    assert errors(chromium=[], firefox=[], webkit=[broken]) == [(["webkit"], broken)] and errors(chromium=[broken], firefox=[]) == [(["chromium"], broken)]
+    # One error in three wordings is no difference between browsers.
+    assert errors(chromium=["ReferenceError: basket is not defined"], firefox=["ReferenceError: basket is not defined"], webkit=["ReferenceError: Can't find variable: basket"]) == []
+    assert errors(chromium=["TypeError: Cannot read properties of null (reading 'total')"], firefox=["TypeError: document.querySelector(...) is null"],
+                  webkit=["TypeError: null is not an object (evaluating 'document.querySelector('#sum').total')"]) == []
+    assert errors(chromium=[broken], firefox=[broken], webkit=[]) == [], "the functional check reports what Chromium raises"
     assert error_class("ReferenceError: frobnicate is not defined").startswith("ReferenceError|")
     assert error_class("TypeError: can't access property \"start\", tool.engine is undefined").startswith("TypeError|")
 

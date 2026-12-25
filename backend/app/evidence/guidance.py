@@ -62,6 +62,7 @@ def _path(value: Any) -> str:
 
 def recommendation(category: str, detail: dict[str, Any], standards: list[str]) -> dict[str, Any]:
     cause, at, place = cause_of(category, detail), _at(detail), _place(detail)
+    in_engines = " and ".join({"webkit": "WebKit (Safari)"}.get(str(name), str(name).title()) for name in detail.get("engines") or [detail.get("engine")])
     culprit = detail.get("culprit") or {}
     error = str(detail.get("pageerror") or detail.get("error") or "")[:160]
     alert = str(detail.get("alert") or "")[:120]
@@ -143,9 +144,9 @@ def recommendation(category: str, detail: dict[str, Any], standards: list[str]) 
                                 f"Pressing \"{detail.get('element')}\" gives visible feedback."),
         "friction_backtrack": (f"Check what people expect to find on {_path(detail.get('visited'))} and rename the link or add the missing information."
                                f"{' ' + detail['suggestion'] if detail.get('suggestion') else ''}", "Fewer visitors return at once from that page."),
-        "engine_specific_error": (f"Reproduce the error in {str(detail.get('engine')).title()} and replace the feature that this browser does not support.",
+        "engine_specific_error": (f"Reproduce the error in {in_engines} and replace the feature that this browser does not support.",
                                   "The page loads there without the error."),
-        "engine_specific_layout": (f"Compare the element in {str(detail.get('engine')).title()} with the other browsers and fix the rule that they read differently.",
+        "engine_specific_layout": (f"Compare the element in {in_engines} with the other browsers and fix the rule that they read differently.",
                                    "The element has the same place and a similar size in every browser."),
         "degrades_under_smoke_load": ("Profile the slowest route in the results and add caching or a query index there first.", "The same smoke load stays within its thresholds."),
         "rating_missing_alternative": (f"Give {at} a text equivalent such as \"Rated 4 out of 5\".", f"{at} exposes its value in the accessibility tree."),

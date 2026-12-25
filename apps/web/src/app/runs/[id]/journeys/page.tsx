@@ -59,7 +59,7 @@ export default function RunJourneysPage() {
 
   useEffect(() => {
     if (!runId) return;
-    apiFetch<RunDetail>(`/api/runs/${runId}`)
+    apiFetch<RunDetail>(`/api/runs/${runId}?findings_limit=0`)
       .then(setRun)
       .catch((e: Error) => setError(e.message));
   }, [runId]);

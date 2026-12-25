@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { serveRun } from "./findings-api";
 
 test.use({ launchOptions: { executablePath: process.env.E2E_CHROMIUM_EXECUTABLE } });
 test.describe.configure({ timeout: 120_000 });
@@ -26,8 +27,7 @@ test.beforeEach(async ({ page, baseURL }) => {
     organization: { id: "org", name: "Synthetic team", slug: "synthetic", credit_balance: 1, reserved_credits: 0 },
     membership_role: "member",
   } }));
-  await page.route(`**/api/runs/${run}`, (route) => route.fulfill({ json: {
-    id: run,
+  await serveRun(page, run, {
     summary: { performance_meta: {
       lab_vitals: [{ url: "https://report.example.test/fixture", fcp: 123, lcp: 456, ttfb: 72, cls: 0.025 }],
       lighthouse: [{ url: "https://report.example.test", scores: { performance: 91, accessibility: 98 } }],
@@ -35,9 +35,7 @@ test.beforeEach(async ({ page, baseURL }) => {
         largest_contentful_paint: { percentiles: { p75: 1500 } },
       } } } },
     } },
-    findings: [finding("present", [{ kind: "screenshot", sha256: screenshot }, { kind: "evidence_json", sha256: detail }]),
-      finding("empty", [])],
-  } }));
+  }, [finding("present", [{ kind: "screenshot", sha256: screenshot }, { kind: "evidence_json", sha256: detail }]), finding("empty", [])]);
   await page.route(`**/api/runs/${run}/artifacts/${screenshot}`, (route) => route.fulfill({
     contentType: "image/png",
     body: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+Hj34AAAAASUVORK5CYII=", "base64"),
@@ -68,7 +66,7 @@ test("renders the actual lab, Lighthouse and field telemetry shapes", async ({ p
 });
 
 async function openReport(page: import("@playwright/test").Page, path: string) {
-  const response = page.waitForResponse((result) => result.url().endsWith(`/api/runs/${run}`) && result.ok(), {
+  const response = page.waitForResponse((result) => result.url().includes(`/api/runs/${run}`) && result.ok(), {
     timeout: 45_000,
   });
   await page.goto(path, { waitUntil: "domcontentloaded" });

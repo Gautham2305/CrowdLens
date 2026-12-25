@@ -79,11 +79,15 @@ export default function AgentReplayPage() {
 
   const waiting = interview.messages.some((m) => m.status === "pending");
   useEffect(() => {
-    loadInterview().catch(() => {});
-    if (!waiting) return;
-    const timer = setInterval(() => loadInterview().catch(() => {}), 2500);
-    return () => clearInterval(timer);
-  }, [loadInterview, waiting]);
+    if (!runId || !sessionId) return;
+    let active = true;
+    const refresh = () => apiFetch<Interview>(`/api/runs/${runId}/agents/${sessionId}/interview`)
+      .then((next) => { if (active) setInterview(next); })
+      .catch(() => {});
+    refresh();
+    const timer = waiting ? setInterval(refresh, 2500) : undefined;
+    return () => { active = false; clearInterval(timer); };
+  }, [runId, sessionId, waiting]);
 
   const handleInterview = async (e: React.FormEvent) => {
     e.preventDefault();

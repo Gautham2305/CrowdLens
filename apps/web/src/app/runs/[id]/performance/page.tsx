@@ -58,7 +58,6 @@ interface RunDetail {
     performance_meta?: PerformanceMeta;
     performance?: PerformanceMeta;
   } | null;
-  findings: PerfFinding[];
 }
 
 function formatMilliseconds(value?: number) {
@@ -69,17 +68,20 @@ export default function RunPerformancePage() {
   const params = useParams<{ id: string }>();
   const runId = params?.id || "";
   const [run, setRun] = useState<RunDetail | null>(null);
+  const [perfFindings, setPerfFindings] = useState<PerfFinding[]>([]);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!runId) return;
-    apiFetch<RunDetail>(`/api/runs/${runId}`)
+    apiFetch<RunDetail>(`/api/runs/${runId}?findings_limit=0`)
       .then(setRun)
+      .catch((e: Error) => setError(e.message));
+    apiFetch<{ findings: PerfFinding[] }>(`/api/runs/${runId}/findings?engine=performance&limit=200`)
+      .then((data) => setPerfFindings(data.findings))
       .catch((e: Error) => setError(e.message));
   }, [runId]);
 
   const perf = run?.summary?.performance_meta ?? run?.summary?.performance;
-  const perfFindings = (run?.findings || []).filter((f) => f.engine === "performance");
   const lighthouse = perf?.lighthouse;
   const lh = Array.isArray(lighthouse) ? lighthouse[0]?.scores : lighthouse;
   const crux = perf?.field_crux ?? perf?.crux;

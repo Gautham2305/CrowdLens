@@ -1,9 +1,17 @@
 import { expect, test, type Page } from "@playwright/test";
+import { serveRun } from "./findings-api";
 
 test.use({ launchOptions: { executablePath: process.env.E2E_CHROMIUM_EXECUTABLE }, trace: "off", screenshot: "off" });
 
 const run = "policy-run";
 const attack = `<img src=x onerror="window.__ran='title'"><script>window.__ran='title'</script>`;
+
+const hostile = {
+  id: "hostile", cluster_id: "c", category: "functional", engine: "functional", title: attack, summary: attack,
+  provenance: "observed", severity: "medium", severity_breakdown: {}, confidence: 0.9, reproduction: null,
+  evidence_refs: [], metrics: {}, affected: {}, standards: [], recommendation: { summary: attack }, status: "open",
+  regression_state: "new",
+};
 
 async function api(page: Page, baseURL: string) {
   await page.route("**/*", (route) => {
@@ -13,16 +21,9 @@ async function api(page: Page, baseURL: string) {
       user: { id: "user", email: "reader@example.test", name: attack, role: "user" },
       organization: { id: "org", name: attack, credit_balance: 20, reserved_credits: 0 }, membership_role: "owner",
     } });
-    if (url.pathname === `/api/runs/${run}`) return route.fulfill({ json: {
-      id: run, status: "completed", summary: {}, personas: [], sessions: [], findings: [{
-        id: "hostile", cluster_id: "c", category: "functional", engine: "functional", title: attack, summary: attack,
-        provenance: "observed", severity: "medium", severity_breakdown: {}, confidence: 0.9, reproduction: null,
-        evidence_refs: [], metrics: {}, affected: {}, standards: [], recommendation: { summary: attack }, status: "open",
-        regression_state: "new",
-      }],
-    } });
     return url.pathname.startsWith("/api/") ? route.fulfill({ status: 404, json: {} }) : route.continue();
   });
+  await serveRun(page, run, { status: "completed", summary: {}, personas: [], sessions: [] }, [hostile]);
 }
 
 test("each page carries the policy for its route", async ({ request }) => {

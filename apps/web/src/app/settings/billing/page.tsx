@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import { useSearchParams } from "next/navigation";
 import { CreditCard, ExternalLink, Link2 } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
 import { apiFetch } from "@/lib/api";
@@ -53,7 +54,9 @@ export default function BillingSettingsPage() {
   const [plans, setPlans] = useState<Record<string, BillingPlan>>({});
   const [summary, setSummary] = useState<BillingSummary | null>(null);
   const [busyPlan, setBusyPlan] = useState<string | null>(null);
-  const [message, setMessage] = useState<string | null>(null);
+  const returned = useSearchParams().get("checkout") === "returned";
+  const [message, setMessage] = useState<string | null>(returned
+    ? "Checkout returned. Check the credit ledger for a settled grant. A redirect alone cannot confirm payment." : null);
   const [error, setError] = useState<string | null>(null);
 
   const loadData = async () => {
@@ -67,9 +70,6 @@ export default function BillingSettingsPage() {
 
   useEffect(() => {
     let active = true;
-    if (new URLSearchParams(window.location.search).get("checkout") === "returned") {
-      setMessage("Checkout returned. Check the credit ledger for a settled grant. A redirect alone cannot confirm payment.");
-    }
     Promise.all([
       apiFetch<{ plans: Record<string, BillingPlan> }>("/api/billing/plans"),
       apiFetch<BillingSummary>("/api/billing/summary"),

@@ -51,6 +51,8 @@ ROUTES = {
     "POST /api/runs": "run.manage",
     "GET /api/runs": "get_current_auth",
     "GET /api/runs/{run_id}": "get_current_auth",
+    "GET /api/runs/{run_id}/findings": "get_current_auth",
+    "GET /api/runs/{run_id}/findings/{finding_id}": "get_current_auth",
     "POST /api/runs/{run_id}/cancel": "run.manage",
     "GET /api/runs/{run_id}/events": "get_current_auth",
     "GET /api/runs/{run_id}/agents/{session_id}": "get_current_auth",

@@ -68,11 +68,10 @@ interface FindingItem {
   regression_state: string;
 }
 
-interface RunDetail {
+interface FindingDetail {
   contract_version?: number;
   manifest_verified?: boolean;
-  id: string;
-  findings: FindingItem[];
+  finding: FindingItem;
 }
 
 const TRIAGE_STATUSES = [
@@ -85,25 +84,19 @@ const TRIAGE_STATUSES = [
 
 export default function FindingWorkbenchPage() {
   const params = useParams<{ id: string; findingId: string }>();
-  const runId = params?.id || "";
-  const findingId = params?.findingId || "";
+  return <FindingWorkbench key={params.findingId} runId={params.id} findingId={params.findingId} />;
+}
+
+function FindingWorkbench({ runId, findingId }: { runId: string; findingId: string }) {
   const [finding, setFinding] = useState<FindingItem | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [savingStatus, setSavingStatus] = useState(false);
   const [copiedSpec, setCopiedSpec] = useState(false);
 
   useEffect(() => {
-    if (!runId || !findingId) return;
     let active = true;
-    setError(null);
-    setFinding(null);
-    apiFetch<RunDetail>(`/api/runs/${runId}`)
-      .then((run) => {
-        if (!active) return;
-        const match = run.findings.find((f) => f.id === findingId) || null;
-        if (!match) setError("Finding not found in this run.");
-        setFinding(match && findingDisplay(run, match));
-      })
+    apiFetch<FindingDetail>(`/api/runs/${runId}/findings/${findingId}`)
+      .then((data) => { if (active) setFinding(findingDisplay(data, data.finding)); })
       .catch((e: Error) => { if (active) setError(e.message); });
     return () => { active = false; };
   }, [runId, findingId]);

@@ -31,6 +31,7 @@ interface RunDetail {
     modeled_human_ms: number;
     step_count: number;
   }>;
+  findings_total?: number;
   findings: Array<{
     id: string;
     title: string;
@@ -51,8 +52,11 @@ interface LiveStepEvent {
 }
 
 export default function LiveControlCenterPage() {
-  const params = useParams<{ id: string }>();
-  const runId = params?.id;
+  const { id } = useParams<{ id: string }>();
+  return <LiveControlCenter key={id} runId={id} />;
+}
+
+function LiveControlCenter({ runId }: { runId: string }) {
   const [run, setRun] = useState<RunDetail | null>(null);
   const [phase, setPhase] = useState<string>("initializing");
   const [states, setStates] = useState<StateNodeData[]>([]);
@@ -67,7 +71,7 @@ export default function LiveControlCenterPage() {
 
   const loadRun = async () => {
     if (!runId) return;
-    const d = await apiFetch<RunDetail>(`/api/runs/${runId}`);
+    const d = await apiFetch<RunDetail>(`/api/runs/${runId}?findings_limit=50`);
     setRun(d);
     setPhase(d.status);
     if (d.app_graph?.states) setStates(d.app_graph.states);
@@ -75,23 +79,13 @@ export default function LiveControlCenterPage() {
   };
 
   useEffect(() => {
-    if (!runId) return;
     let active = true;
     let generation = 0;
     let latestEvent = 0;
     let phaseSeen = false;
-    setRun(null);
-    setLiveSteps([]);
-    setAgentPositions({});
-    setScreencasts({});
-    setStates([]);
-    setEdges([]);
-    setPhase("initializing");
-    setActionError("");
-    setStreamError("");
     const fetchSnapshot = () => {
       const current = ++generation;
-      apiFetch<RunDetail>(`/api/runs/${runId}`)
+      apiFetch<RunDetail>(`/api/runs/${runId}?findings_limit=50`)
         .then((d) => {
           if (!active || current !== generation) return;
           setSnapshotError("");
@@ -232,8 +226,8 @@ export default function LiveControlCenterPage() {
             <div className="mt-1 font-mono text-base font-semibold">{states.length}</div>
           </div>
           <div className="obs-panel p-3.5">
-            <div className="text-xs text-[var(--text-secondary)]">Verified findings</div>
-            <div className="mt-1 font-mono text-base font-semibold">{run?.findings.length ?? 0}</div>
+            <div className="text-xs text-[var(--text-secondary)]">Findings recorded</div>
+            <div className="mt-1 font-mono text-base font-semibold">{run?.findings_total ?? run?.findings.length ?? 0}</div>
           </div>
           <div className="obs-panel p-3.5">
             <div className="text-xs text-[var(--text-secondary)]">Measured LLM spend</div>
@@ -381,7 +375,7 @@ export default function LiveControlCenterPage() {
 
           <section className="obs-panel p-4">
             <div className="mb-3 flex items-center justify-between">
-              <h2 className="text-sm font-semibold">Discovered findings ({run?.findings.length ?? 0})</h2>
+              <h2 className="text-sm font-semibold">Discovered findings ({run?.findings_total ?? run?.findings.length ?? 0})</h2>
               <AlertOctagon className="h-4 w-4 text-[var(--prov-reproduced)]" />
             </div>
             <div className="max-h-64 divide-y divide-[var(--border-subtle)] overflow-y-auto text-xs">

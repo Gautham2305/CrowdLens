@@ -191,6 +191,7 @@ class Settings(BaseSettings):
     admin_adjustment_solo_limit: int = Field(default=100, ge=0, le=10000)
 
     # Pseudonymised billing records outlive a closed workspace. The period needs the owner's legal confirmation.
+    manifest_recheck_seconds: int = Field(default=60, ge=0, le=3600)
     financial_retention_days: int = Field(default=2555, ge=365, le=3650)
     # Optional HTTPS endpoint (Slack-compatible JSON) that receives each new operational alert once.
     alert_webhook_url: str = Field(default="", repr=False)

@@ -47,7 +47,7 @@ export default function RunLoadConsolePage() {
 
   const loadRun = async () => {
     if (!runId) return;
-    const d = await apiFetch<RunDetail>(`/api/runs/${runId}`);
+    const d = await apiFetch<RunDetail>(`/api/runs/${runId}?findings_limit=0`);
     setRun(d);
     if (!k6Script && d.load_tests?.[0]?.k6_script_text) {
       setK6Script(d.load_tests[0].k6_script_text);
@@ -57,7 +57,7 @@ export default function RunLoadConsolePage() {
   useEffect(() => {
     if (!runId) return;
     let active = true;
-    apiFetch<RunDetail>(`/api/runs/${runId}`)
+    apiFetch<RunDetail>(`/api/runs/${runId}?findings_limit=0`)
       .then((d) => {
         if (!active) return;
         setRun(d);

@@ -29,21 +29,31 @@ interface RunDetail {
     primary_audiences?: string[];
   } | null;
   coverage_map: Array<{ engine: string; status: string; reason: string | null }>;
-  findings: Array<{
-    id: string;
-    engine: string;
-    category: string;
-    title: string;
-    summary: string;
-    provenance: string;
-    severity: string;
-    confidence: number | null;
-    independent_verification?: string;
-    status: string;
-    regression_state: string;
-    disposition?: string;
-    affected?: { url?: string; selector?: string };
-  }>;
+  evidence_expired_at?: string | null;
+}
+
+interface FindingRow {
+  id: string;
+  engine: string;
+  category: string;
+  title: string;
+  summary: string;
+  provenance: string;
+  severity: string;
+  confidence: number | null;
+  independent_verification?: string;
+  status: string;
+  regression_state: string;
+  disposition?: string;
+  affected?: { url?: string; selector?: string };
+}
+
+interface FindingPage {
+  contract_version?: number;
+  manifest_verified?: boolean;
+  total: number;
+  counts: { all: number; engine: Record<string, number>; disposition: Record<string, number>; severity: Record<string, number> };
+  findings: FindingRow[];
 }
 
 const EXPORT_FORMATS = [
@@ -55,14 +65,18 @@ const EXPORT_FORMATS = [
 ] as const;
 
 export default function RunReportPage() {
-  const params = useParams<{ id: string }>();
-  const runId = params?.id || "";
+  const { id } = useParams<{ id: string }>();
+  return <RunReport key={id} runId={id} />;
+}
+
+function RunReport({ runId }: { runId: string }) {
   const [run, setRun] = useState<RunDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [engineFilter, setEngineFilter] = useState("all");
   const [disposition, setDisposition] = useState("all");
   const [severityFilter, setSeverityFilter] = useState("all");
   const [page, setPage] = useState(0);
+  const [list, setList] = useState<FindingPage | null>(null);
   const pageSize = 40;
   const [taskTitle, setTaskTitle] = useState("Validate primary checkout or signup flow");
   const [taskInstructions, setTaskInstructions] = useState(
@@ -72,18 +86,29 @@ export default function RunReportPage() {
   const [creatingLink, setCreatingLink] = useState(false);
 
   useEffect(() => {
-    if (!runId) return;
     let active = true;
-    setRun(null);
-    setError(null);
-    setPage(0);
-    apiFetch<RunDetail>(`/api/runs/${runId}`)
+    apiFetch<RunDetail>(`/api/runs/${runId}?findings_limit=0`)
       .then(data => {
-        if (active) setRun({ ...data, findings: (data.findings || []).map(row => findingDisplay(data, row)) });
+        if (active) setRun(data);
       })
       .catch((e: Error) => { if (active) setError(e.message); });
     return () => { active = false; };
   }, [runId]);
+
+  useEffect(() => {
+    let active = true;
+    const query = new URLSearchParams({ limit: String(pageSize), offset: String(page * pageSize) });
+    for (const [name, value] of Object.entries({ disposition, engine: engineFilter, severity: severityFilter })) {
+      if (value !== "all") query.set(name, value);
+    }
+    apiFetch<FindingPage>(`/api/runs/${runId}/findings?${query}`)
+      .then(data => {
+        if (active) setList({ ...data, findings: data.findings.map(row => findingDisplay(data, row))
+          .filter(row => disposition === "all" || row.disposition === disposition) });
+      })
+      .catch((e: Error) => { if (active) setError(e.message); });
+    return () => { active = false; };
+  }, [runId, page, disposition, engineFilter, severityFilter]);
 
   const handleCreateCompanion = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -105,15 +130,8 @@ export default function RunReportPage() {
     }
   };
 
-  const findings = run?.findings || [];
-  const filteredFindings = findings.filter((f) => {
-    if (disposition !== "all" && (f.disposition || "unconfirmed_candidate") !== disposition) return false;
-    if (engineFilter !== "all" && f.engine !== engineFilter) return false;
-    if (severityFilter !== "all" && f.severity.toLowerCase() !== severityFilter) return false;
-    return true;
-  });
-
-  const uniqueEngines = Array.from(new Set(findings.map((f) => f.engine)));
+  const total = list?.total ?? 0;
+  const uniqueEngines = Object.keys(list?.counts.engine ?? {}).sort();
 
   return (
     <AppShell title="Run report, coverage map & exports">
@@ -226,7 +244,7 @@ export default function RunReportPage() {
       <section className="mb-6 overflow-hidden rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-4 py-3">
           <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-            Assessment findings ({filteredFindings.length})
+            Assessment findings ({total}{list && total !== list.counts.all ? ` of ${list.counts.all}` : ""})
           </h2>
           <div className="flex flex-wrap items-center gap-2">
             <p>Repeatable candidates still require independent verification. The signed manifest covers stored evidence.</p>
@@ -263,15 +281,15 @@ export default function RunReportPage() {
         </div>
 
         <div className="divide-y divide-[var(--border-subtle)]">
-          {filteredFindings.length > pageSize && (
+          {total > pageSize && (
             <nav aria-label="Finding pages" className="flex items-center gap-4 px-4 py-2 text-xs">
               <button type="button" disabled={!page} onClick={() => setPage(page - 1)}>Previous</button>
-              <span>Page {page + 1} of {Math.ceil(filteredFindings.length / pageSize)}</span>
-              <button type="button" disabled={(page + 1) * pageSize >= filteredFindings.length}
+              <span>Page {page + 1} of {Math.ceil(total / pageSize)}</span>
+              <button type="button" disabled={(page + 1) * pageSize >= total}
                 onClick={() => setPage(page + 1)}>Next</button>
             </nav>
           )}
-          {filteredFindings.slice(page * pageSize, (page + 1) * pageSize).map((f) => (
+          {list?.findings.map((f) => (
             <Link
               key={f.id}
               href={`/runs/${runId}/findings/${f.id}`}
@@ -296,9 +314,10 @@ export default function RunReportPage() {
               </div>
             </Link>
           ))}
-          {filteredFindings.length === 0 && (
+          {list && list.findings.length === 0 && (
             <div className="px-4 py-8 text-center text-xs text-[var(--text-muted)]">
-              No findings match the selected filters.
+              {run?.evidence_expired_at ? "The evidence of this run has expired under the workspace's retention setting."
+                : list.counts.all ? "No findings match the selected filters." : "No findings are recorded for this run."}
             </div>
           )}
         </div>

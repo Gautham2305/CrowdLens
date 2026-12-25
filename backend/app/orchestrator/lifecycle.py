@@ -25,7 +25,7 @@ logger = logging.getLogger("crowdlens")
 # Children before the tables they restrict. Ledger, subscription, dispute and spend rows are financial records.
 RUN_TABLES = ("report_exports", "load_tests", "findings", "coverage_items", "artifacts", "agent_steps", "agent_sessions",
               "human_companion_tasks", "personas")
-WORKSPACE_TABLES = ("webhook_deliveries", "webhooks", "report_exports", "load_tests", "scheduled_runs", "findings", "finding_clusters",
+WORKSPACE_TABLES = ("workspace_invitations", "webhook_deliveries", "webhooks", "report_exports", "load_tests", "scheduled_runs", "findings", "finding_clusters",
                     "coverage_items", "artifacts", "agent_steps", "agent_sessions", "human_companion_tasks", "personas",
                     "runs", "app_models", "state_understanding_cache", "credential_sets", "load_authorizations",
                     "domain_verifications", "environments", "projects", "whop_account_links")

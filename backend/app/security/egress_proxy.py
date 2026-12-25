@@ -44,6 +44,11 @@ class EgressScopePolicy:
     limits: set[str] = field(default_factory=set)
     on_limit: Callable[[str], None] | None = None
 
+    def blocked(self, url: str, reason: str) -> None:
+        # The page decides how often it asks, so the record has an end.
+        if len(self.blocked_events) < 4096:
+            self.blocked_events.append({"timestamp": str(time.time()), "url": redact_evidence_url(url), "reason": reason})
+
     def reached(self, limit: str) -> None:
         if limit not in self.limits:
             self.limits.add(limit)
@@ -185,20 +190,12 @@ class EgressProxyServer:
 
         allowed_hosts = policy.primary_hosts | policy.third_party_allowlist
         if not destination_in_scope(url, allowed_hosts):
-            policy.blocked_events.append(
-                {
-                    "timestamp": str(time.time()),
-                    "url": redact_evidence_url(url),
-                    "reason": "Off-scope egress blocked",
-                }
-            )
+            policy.blocked(url, "Off-scope egress blocked")
             raise SSRFBlockedError("Off-scope destination blocked.")
         try:
             pinned = await asyncio.wait_for(asyncio.to_thread(validate_and_pin_url, url), 6)
         except (TimeoutError, OSError, ValueError) as exc:
-            if len(policy.blocked_events) < 4096:
-                policy.blocked_events.append({"timestamp": str(time.time()), "url": redact_evidence_url(url),
-                                              "reason": "Destination validation failed"})
+            policy.blocked(url, "Destination validation failed")
             raise SSRFBlockedError("Destination validation failed") from exc
         if policy.aborted or self._policies.get(run_id) is not policy:
             raise SSRFBlockedError("Run revoked during resolution")

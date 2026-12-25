@@ -41,7 +41,7 @@ export function AppShell({ children, title, actions, isPublic = false }: {
   const { theme, toggleTheme } = useTheme();
   const { status, me, can } = useSession();
   const [query, setQuery] = useState("");
-  const [signOutError, setSignOutError] = useState<string | null>(null);
+  const [accountError, setAccountError] = useState<string | null>(null);
   const palette = useRef<HTMLDialogElement>(null);
   const menu = useRef<HTMLDialogElement>(null);
 
@@ -68,18 +68,30 @@ export function AppShell({ children, title, actions, isPublic = false }: {
     .filter((page) => page.label.toLowerCase().includes(query.toLowerCase()));
 
   const signOut = async () => {
-    setSignOutError(null);
+    setAccountError(null);
     try {
       await post("/api/auth/logout");
     } catch (error) {
       // An expired session is signed out already. Anything else may have left it open.
       if (!(error instanceof ApiError && error.status === 401)) {
-        setSignOutError(`You are still signed in. ${messageOf(error)}`);
+        setAccountError(`You are still signed in. ${messageOf(error)}`);
         return;
       }
     }
     forgetSession();
     router.push("/login");
+  };
+
+  const openWorkspace = async (id: string) => {
+    setAccountError(null);
+    try {
+      await post(`/api/team/open/${id}`);
+      // A full load, so nothing of the other workspace stays on the screen.
+      // eslint-disable-next-line @next/next/no-location-assign-relative-destination -- see above
+      window.location.assign("/dashboard");
+    } catch (error) {
+      setAccountError(messageOf(error));
+    }
   };
 
   const navigation = (
@@ -101,13 +113,17 @@ export function AppShell({ children, title, actions, isPublic = false }: {
       <div className="border-t border-[var(--border-subtle)] p-3 text-sm">
         {me ? (
           <div className="space-y-2.5">
-            <p className="truncate font-medium">{me.organization.name}</p>
+            {(me.workspaces?.length ?? 0) > 1 ? (
+              <select aria-label="Workspace" value={me.organization.id} onChange={(event) => openWorkspace(event.target.value)} className="w-full">
+                {me.workspaces!.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+              </select>
+            ) : <p className="truncate font-medium">{me.organization.name}</p>}
             <p className="text-[var(--text-secondary)]">
               {me.organization.dispute_hold ? "Credits on hold" : plural(me.organization.spendable_credits ?? me.organization.credit_balance, "credit")}
             </p>
             <p className="truncate text-xs text-[var(--text-muted)]">{me.user.email}</p>
             <Button className="w-full" onClick={signOut}><LogOut className="h-3.5 w-3.5" aria-hidden />Sign out</Button>
-            <Notice tone="bad">{signOutError}</Notice>
+            <Notice tone="bad">{accountError}</Notice>
           </div>
         ) : status === "anonymous" ? (
           <ButtonLink href={`/login?next=${encodeURIComponent(pathname)}`} variant="primary" className="w-full">Sign in</ButtonLink>

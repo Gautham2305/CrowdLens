@@ -59,7 +59,8 @@ async def test_header_problems_are_one_finding_that_names_the_pages(monkeypatch)
     def answer(request):
         headers, cookies = pages[request.url.path]
         body = '<a href="/x?session=morning">a</a><a href="/x?token=9f8a7b6c5d4e3f2a1b0c">b</a>' if request.url.path == "/b" else ""
-        return httpx.Response(200, headers=[*headers.items(), ("strict-transport-security", "max-age=1"), *(("set-cookie", value) for value in cookies)], text=body)
+        return httpx.Response(200, headers=[*headers.items(), ("strict-transport-security", "max-age=1"), *(("set-cookie", value) for value in cookies)],
+                              stream=httpx.ByteStream(body.encode()))
 
     @asynccontextmanager
     async def client(*_, **__):

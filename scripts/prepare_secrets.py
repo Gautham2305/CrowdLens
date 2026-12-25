@@ -18,7 +18,7 @@ ROLES = {"admin": None, "app": "database_url", "control": "database_admin_url", 
          "billing": "database_billing_url", "platform": "database_platform_url"}
 GENERATED = ("session_secret", "vault_master_key", "manifest_signing_key", "metrics_token", "backup_key")
 REQUIRED = ("anthropic_api_key", "google_client_secret", "whop_api_key", "whop_webhook_secret", "alert_receiver_url")
-OPTIONAL = ("rotation_keys_json", "whop_client_secret", "alert_webhook_url", "s3_access_key_id", "s3_secret_access_key")
+OPTIONAL = ("rotation_keys_json", "google_crux_api_key", "whop_client_secret", "alert_webhook_url", "s3_access_key_id", "s3_secret_access_key")
 
 
 def read_env(path: Path) -> dict[str, str]:

@@ -1,7 +1,7 @@
 """Executable route authorization inventory frozen alongside FRONTEND_CONTRACT_V2.json."""
 import httpx
 import pytest
-from backend.app.api import admin_routes, auth_routes, billing_routes, projects_routes, runs_routes
+from backend.app.api import admin_routes, auth_routes, billing_routes, projects_routes, runs_routes, team_routes
 from backend.app.auth.capabilities import CAPABILITIES
 from backend.app.main import create_app
 from fastapi.routing import APIRoute
@@ -33,6 +33,13 @@ ROUTES = {
     "POST /api/projects/{project_id}/webhooks/{hook_id}/rotate": "webhook.manage",
     "GET /api/projects/{project_id}/webhooks/{hook_id}/deliveries": "project.manage",
     "PATCH /api/settings/organization": "workspace.settings",
+    "GET /api/team": "member.view",
+    "POST /api/team/invitations": "member.manage",
+    "DELETE /api/team/invitations/{invitation_id}": "member.manage",
+    "PATCH /api/team/members/{member_id}": "member.manage",
+    "DELETE /api/team/members/{member_id}": "get_current_auth",
+    "POST /api/team/join": "get_current_auth",
+    "POST /api/team/open/{workspace_id}": "get_current_auth",
     "GET /api/auth/providers": "custom",
     "GET /api/auth/google/start": "custom",
     "GET /api/auth/google/callback": "custom",
@@ -85,7 +92,7 @@ ROUTES = {
     "POST /api/admin/jobs/{job_id}/retry": "require_admin",
     "POST /api/admin/runs/{run_id}/emergency-kill": "require_admin"
 }
-ROUTERS = [module.router for module in (admin_routes, auth_routes, billing_routes, projects_routes, runs_routes)]
+ROUTERS = [module.router for module in (admin_routes, auth_routes, billing_routes, projects_routes, runs_routes, team_routes)]
 
 
 def test_authorization_inventory():

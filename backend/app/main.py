@@ -24,6 +24,7 @@ from backend.app.api.billing_routes import router as billing_router
 from backend.app.api.limits import RequestLimits
 from backend.app.api.projects_routes import router as projects_router
 from backend.app.api.runs_routes import router as runs_router
+from backend.app.api.team_routes import router as team_router
 from backend.app.auth.service import SESSION_COOKIE_NAME
 from backend.app.billing.entitlements import require_access
 from backend.app.browser.pool import get_browser_pool
@@ -241,6 +242,7 @@ def create_app() -> FastAPI:
     app.include_router(billing_router)
     app.include_router(runs_router)
     app.include_router(admin_router)
+    app.include_router(team_router)
 
     @app.get("/readyz")
     async def ready() -> Response:

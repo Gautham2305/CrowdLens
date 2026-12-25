@@ -293,9 +293,11 @@ class WhopBillingProvider:
         settings = self.settings
         if not (settings.whop_app_id and settings.whop_token_issuer and settings.whop_token_public_key):
             raise HTTPException(status_code=503, detail="Marketplace sign-in is unavailable.")
+        published = settings.whop_token_public_key.strip()
         try:
+            # Whop publishes its key as a JWK. A PEM key works too.
             claims = jwt.decode(
-                whop_user_token, settings.whop_token_public_key, algorithms=["ES256", "RS256"],
+                whop_user_token, jwt.PyJWK.from_json(published).key if published.startswith("{") else published, algorithms=["ES256"],
                 audience=settings.whop_app_id, issuer=settings.whop_token_issuer,
                 options={"require": ["exp", "iat", "iss", "aud", "sub"], "strict_aud": True},
             )

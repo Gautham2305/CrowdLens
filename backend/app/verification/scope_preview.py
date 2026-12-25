@@ -8,7 +8,7 @@ from urllib.parse import urljoin, urlsplit
 
 from backend.app.browser.capabilities import HOST
 from backend.app.security.effects import state_change_signal
-from backend.app.security.http_client import pinned_http_client
+from backend.app.security.http_client import pinned_http_client, read_limited
 
 MAX_BYTES = 2 * 1024 * 1024
 
@@ -63,13 +63,8 @@ def suggest(entry: str, html: str) -> dict[str, Any]:
 
 
 async def preview_scope(entry: str) -> dict[str, Any]:
-    body = bytearray()
-    async with pinned_http_client(entry, request_timeout=8.0) as client, client.stream("GET", entry) as response:
-        if response.status_code != 200:
-            raise ValueError(f"The entry page answered with HTTP {response.status_code}.")
-        async for chunk in response.aiter_bytes():
-            body += chunk
-            if len(body) > MAX_BYTES:
-                break
-        encoding = response.encoding or "utf-8"
-    return suggest(entry, bytes(body[:MAX_BYTES]).decode(encoding, errors="replace"))
+    async with pinned_http_client(entry, request_timeout=8.0) as client:
+        response = await read_limited(client, entry, MAX_BYTES)
+    if response.status_code != 200:
+        raise ValueError(f"The entry page answered with HTTP {response.status_code}.")
+    return suggest(entry, response.content.decode(response.encoding or "utf-8", errors="replace"))

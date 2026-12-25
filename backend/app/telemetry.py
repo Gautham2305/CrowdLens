@@ -16,8 +16,9 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from backend.app.config import get_settings
 from backend.app.security.redactor import redact_evidence
 
-_EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
-_URL_LOGIN = re.compile(r"(?<=://)[^/\s:@]+:[^@\s]+(?=@)")
+# Without the first condition a long word costs the square of its length.
+_EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+_URL_LOGIN = re.compile(r"(?<=://)[^/\s:@]{1,256}:[^@\s]{1,1024}(?=@)")
 _STANDARD = frozenset(logging.makeLogRecord({}).__dict__) | {"message", "asctime", "taskName", "color_message"}
 
 REQUESTS = Counter("crowdlens_http_requests", "API responses", ["method", "route", "status"])

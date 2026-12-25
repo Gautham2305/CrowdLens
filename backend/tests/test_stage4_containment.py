@@ -19,7 +19,7 @@ from backend.app.orchestrator.queue import DurableJobQueue
 from backend.app.reporting.exporters import generate_csv_export
 from backend.app.security.egress_proxy import EgressProxyServer, EgressScopePolicy
 from backend.app.security.ssrf import SSRFBlockedError, validate_and_pin_url
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi import HTTPException
 
 
@@ -45,18 +45,22 @@ async def test_anonymous_surfaces_and_membership():
 
 @pytest.mark.asyncio
 async def test_marketplace_requires_signed_app_bound_identity():
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    key = ec.generate_private_key(ec.SECP256R1())
     provider = WhopBillingProvider()
     provider.settings = SimpleNamespace(whop_app_id="app_local", whop_token_issuer="https://identity.invalid",
-                                        whop_token_public_key=key.public_key())
+                                        whop_token_public_key=jwt.algorithms.ECAlgorithm.to_jwk(key.public_key()))
     now = int(time.time())
     claims = dict(iss="https://identity.invalid", sub="user_local", aud="app_local", iat=now, exp=now+60)
     for override in [dict(aud="other"), dict(exp=now-1), dict(iss="other"), dict(sub=""),
                      dict(sub=" user_local"), dict(azp="other"), dict(iat=True), dict(aud=["app_local","other"])]:
-        token = jwt.encode({**claims, **override}, key, algorithm="RS256")
+        token = jwt.encode({**claims, **override}, key, algorithm="ES256")
         with pytest.raises(HTTPException):
             await provider.verify_marketplace_user_token(token)
-    token = jwt.encode(claims, key, algorithm="RS256")
+    stranger = ec.generate_private_key(ec.SECP256R1())
+    for forged in (jwt.encode(claims, stranger, algorithm="ES256"), jwt.encode(claims, "", algorithm="none")):
+        with pytest.raises(HTTPException):
+            await provider.verify_marketplace_user_token(forged)
+    token = jwt.encode(claims, key, algorithm="ES256")
     assert await provider.verify_marketplace_user_token(token) == {"id": "user_local"}
 
 

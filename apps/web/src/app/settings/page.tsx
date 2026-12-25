@@ -3,6 +3,7 @@
 import React, { useState } from "react";
 import { useRouter } from "next/navigation";
 import { AppShell } from "@/components/AppShell";
+import { Team } from "@/components/Team";
 import { Button, Check, Confirm, Field, Notice, Outcome, Panel } from "@/components/ui";
 import { apiFetch, post } from "@/lib/api";
 import { useAction } from "@/lib/hooks";
@@ -132,6 +133,7 @@ export default function SettingsPage() {
       {me && (
         <div className="max-w-3xl space-y-6">
           {!owner && <Notice>Only the owner of {me.organization.name} can change these settings.</Notice>}
+          <Team key={me.organization.id} me={me} can={can} />
           <Evidence me={me} editable={owner} />
           <ModelProcessing me={me} editable={owner} />
           <EvidencePictures me={me} editable={owner} />

@@ -237,6 +237,42 @@ test("settings and billing work and say what is true", async () => {
   await audit(page, "/dashboard", "dashboard");
 });
 
+test("the owner invites a colleague, who joins, switches workspace and is removed", async ({ browser }) => {
+  await page.goto("/settings");
+  const people = panel("People");
+  await people.getByLabel(/^Email address/).fill("colleague@crowdlens.local");
+  await people.getByRole("button", { name: "Create invitation" }).click();
+  const link = await people.getByLabel("Invitation link").inputValue();
+  await expect(people.getByText(/Invited as member/)).toBeVisible();
+
+  const guest = await open(browser);
+  await guest.goto(new URL(link).pathname + new URL(link).hash);
+  await expect(guest).toHaveURL(/\/join$/);
+  await expect(guest.getByRole("link", { name: "Sign in" })).toHaveAttribute("href", "/login?next=%2Fjoin");
+  await signIn(guest, "stranger@crowdlens.local");
+  await guest.reload();
+  await guest.getByRole("button", { name: "Join" }).click();
+  await expect(guest.getByText(/another email address/)).toBeVisible();
+  await signIn(guest, "colleague@crowdlens.local");
+  await audit(guest, "/join", "join");
+  await guest.getByRole("button", { name: "Join" }).click();
+  await expect(guest).toHaveURL(/\/dashboard$/);
+  await expect(guest.locator(`a[href="/projects/${project}"]`).first()).toBeVisible();
+  const workspaces = guest.getByRole("complementary").getByRole("combobox", { name: "Workspace" });
+  await workspaces.selectOption({ label: "colleague's Workspace" });
+  await expect(guest.getByRole("complementary").getByText("20 credits")).toBeVisible();
+  await expect(guest.locator(`a[href="/projects/${project}"]`)).toHaveCount(0);
+
+  await page.reload();
+  await audit(page, "/settings", "settings-team");
+  await page.getByRole("button", { name: "Remove colleague" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Remove", exact: true }).click();
+  await expect(people.getByText("colleague no longer has access.")).toBeVisible();
+  await guest.reload();
+  await expect(guest.getByRole("complementary").getByText("colleague's Workspace")).toBeVisible();
+  await guest.context().close();
+});
+
 test("a server error stays visible for every kind of change", async () => {
   await page.route("**/api/**", (route) => route.request().method() === "GET" ? route.continue()
     : route.fulfill({ status: 500, contentType: "text/html", body: "<p>internal-fixture-error</p>" }));

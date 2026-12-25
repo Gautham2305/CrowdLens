@@ -96,7 +96,8 @@ async def test_all_nine_engines_against_proving_ground_and_exporters(proving_gro
             agent_outcomes=[],
         )
         assert a11y_meta["states_scanned"] >= 3
-        assert any("focus trap" in f.title.lower() or "axe-core" in f.title.lower() for f in a11y_f)
+        assert "keyboard_focus_trap" in {f.evidence_detail.get("root_cause") for f in a11y_f}
+        assert any(f.evidence_detail.get("rule_id") and f.standards for f in a11y_f)
 
         # 4. Responsive Engine (horizontal overflow on pricing + shop cart occlusion)
         resp_f = await run_responsive_engine(

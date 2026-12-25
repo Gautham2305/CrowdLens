@@ -40,7 +40,7 @@ def error_class(text: str) -> str:
     """Browsers word the same error differently. Keep its class and the identifiers that it names."""
     first = str(text).strip().splitlines()[0] if str(text).strip() else ""
     kind = re.match(r"(?:Uncaught )?(?:\(in promise\) )?(\w*Error)\b", first)
-    names = re.findall(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+|(?<=['\"`])[^'\"`]{1,60}(?=['\"`])", first)
+    names = re.findall(r"(?<![\w$])[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+|(?<=['\"`])[^'\"`]{1,60}(?=['\"`])", first)
     leaf = names[0].split(".")[-1] if names else re.sub(r"\W+", " ", first)[:80]
     return f"{kind[1] if kind else 'Error'}|{leaf}"
 

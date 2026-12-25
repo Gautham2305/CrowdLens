@@ -340,7 +340,7 @@ async def page_language(look: Look) -> Verdict:
 async def zoom_disabled(look: Look) -> Verdict:
     node = await _node(look.cdp, "meta[name=viewport]")
     content = (await _attributes(look.cdp, node)).get("content", "") if node else ""
-    pairs = dict(re.findall(r"([\w-]+)\s*=\s*([\w.]+)", content.lower()))
+    pairs = dict(re.findall(r"(?<![\w-])([\w-]+)\s*=\s*([\w.]+)", content.lower()))
     with contextlib.suppress(ValueError):
         if pairs.get("user-scalable") in {"no", "0"} or float(pairs.get("maximum-scale", 10)) < 2:
             return "independently_verified", {"content": content[:160]}

@@ -4,6 +4,7 @@ import asyncio
 import time
 from uuid import uuid4
 
+import psutil
 import pytest
 from backend.app.browser import pool as pool_module
 from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
@@ -49,5 +50,27 @@ async def test_a_close_that_hangs_retires_the_driver(site, monkeypatch):  # noqa
         async with asyncio.timeout(30), pool.open_session(spec("second")) as session:
             await session.page.goto(ORIGIN + "/")
             assert pool._pw is not driver and not pool._stuck
+    finally:
+        await pool.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_driver_that_dies_does_not_fail_the_sessions_after_it(site):  # noqa: F811
+    site.pages["/"] = "<h1>Fine</h1>"
+    pool = get_browser_pool()
+    try:
+        async with pool.open_session(spec("first")) as session:
+            await session.page.goto(ORIGIN + "/")
+            driver, before = pool._pw, set(psutil.Process().children())
+            for child in before:
+                if "run-driver" in child.cmdline():
+                    child.kill()
+            with pytest.raises(Exception, match="closed"):
+                await session.page.goto(ORIGIN + "/")
+        for name in ("second", "third"):
+            async with asyncio.timeout(30), pool.open_session(spec(name)) as session:
+                await session.page.goto(ORIGIN + "/")
+                assert await session.page.inner_text("h1") == "Fine"
+        assert pool._pw is not driver
     finally:
         await pool.shutdown()

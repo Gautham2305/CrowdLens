@@ -29,6 +29,7 @@ CAPABILITIES: dict[str, frozenset[str]] = {
     "schedule.manage": MANAGER,
     "companion.manage": MANAGER,
     "billing.view": MANAGER,
+    "member.view": MANAGER,
     # Money, legal attestations, stored secrets and outbound data belong to the owner.
     "billing.manage": OWNER,
     "account.link": OWNER,
@@ -37,12 +38,13 @@ CAPABILITIES: dict[str, frozenset[str]] = {
     "load.authorize": OWNER,
     "credential.manage": OWNER,
     "webhook.manage": OWNER,
+    "member.manage": OWNER,
     "workspace.settings": OWNER,
     "workspace.delete": OWNER,
     "workspace.audit": OWNER,
 }
 # Written in the operation's own transaction, so a record exists exactly when the change does.
-# Attestation, verification revocation and read scope write their own richer event.
+# Attestation, verification revocation, read scope and changes to the team write their own richer event.
 AUDITED = frozenset({
     "billing.manage", "account.link", "load.authorize", "load.dispatch", "credential.manage", "webhook.manage",
     "workspace.settings", "workspace.delete", "schedule.manage", "finding.triage", "run.token",

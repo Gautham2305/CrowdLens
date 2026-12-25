@@ -256,7 +256,9 @@ async def get_me(auth: AuthContext = Depends(get_current_auth)) -> dict[str, obj
     async with get_tenant_session(auth.org.id) as tenant:
         access = await resolve_access(tenant, auth.org.id)
         held = await dispute_hold(tenant, auth.org.id)
+        workspaces = (await tenant.execute(text("SELECT * FROM public.cl_workspaces(:session)"), {"session": auth.session_id})).mappings().all()
     return {
+        "workspaces": [{"id": str(row["id"]), "name": row["name"], "role": row["role"]} for row in workspaces],
         "user": {
             "id": str(auth.user.id),
             "email": auth.user.email,

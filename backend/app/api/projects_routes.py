@@ -37,6 +37,7 @@ from backend.app.verification.service import (
     current_proof,
     generate_verification_token,
     has_current_authority,
+    has_fresh_authority,
     normalize_target_host,
     sign_load_authorization,
     verify_domain_dns_txt,
@@ -477,10 +478,11 @@ async def create_load_authorization(
     env = (await db.execute(select(Environment).where(Environment.id == env_id))).scalar_one_or_none()
     if not env:
         raise HTTPException(status_code=404, detail="Environment not found")
-    if not await has_current_authority(db, env) or not env.is_sandbox_attested:
+    if not env.is_sandbox_attested or not await has_fresh_authority(db, env):
         raise HTTPException(
             status_code=403,
-            detail="Load testing requires both Domain Ownership Verification and Sandbox Attestation.",
+            detail="Load testing needs a confirmed test environment and proof that you still own the domain. "
+                   "Keep the DNS record or file in place, or verify the domain again.",
         )
 
     now = datetime.now(UTC)

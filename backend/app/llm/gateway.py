@@ -219,128 +219,6 @@ class AnthropicAdapter:
         )
 
 
-class OpenAICompatibleAdapter:
-    """Provider-independent OpenAI-compatible HTTP adapter for fallback routing."""
-
-    def __init__(self, api_key: str, base_url: str = "https://api.openai.com/v1") -> None:
-        self._api_key = api_key
-        self._base_url = base_url.rstrip("/")
-
-    async def complete(
-        self,
-        *,
-        model: str,
-        system_prompt: str,
-        user_text: str,
-        image_png: bytes | None,
-        response_schema: dict[str, Any] | None,
-        max_tokens: int,
-    ) -> LLMCallResult:
-        import httpx
-
-        t0 = time.perf_counter()
-        user_content: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
-        if image_png:
-            b64 = base64.b64encode(image_png).decode("ascii")
-            user_content.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}})
-        body: dict[str, Any] = {
-            "model": model,
-            "max_tokens": max_tokens,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_content},
-            ],
-        }
-        if response_schema:
-            body["response_format"] = {
-                "type": "json_schema",
-                "json_schema": {"name": "structured_output", "schema": response_schema},
-            }
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.post(
-                f"{self._base_url}/chat/completions",
-                headers={"Authorization": f"Bearer {self._api_key}"},
-                json=body,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-        latency_ms = int((time.perf_counter() - t0) * 1000)
-        msg_text = data["choices"][0]["message"]["content"]
-        usage = data.get("usage", {})
-        in_tok = int(usage.get("prompt_tokens", 0))
-        out_tok = int(usage.get("completion_tokens", 0))
-        parsed = json.loads(msg_text) if response_schema else None
-        return LLMCallResult(
-            text=msg_text,
-            parsed=parsed,
-            model=model,
-            provider="openai",
-            input_tokens=in_tok,
-            cache_write_tokens=0,
-            cache_read_tokens=0,
-            output_tokens=out_tok,
-            cost_usd=round((in_tok / 1_000_000) * 1.5 + (out_tok / 1_000_000) * 6.0, 6),
-            latency_ms=latency_ms,
-        )
-
-
-class GeminiAdapter:
-    """Provider-independent Google Gemini REST API adapter."""
-
-    def __init__(self, api_key: str) -> None:
-        self._api_key = api_key
-
-    async def complete(
-        self,
-        *,
-        model: str,
-        system_prompt: str,
-        user_text: str,
-        image_png: bytes | None,
-        response_schema: dict[str, Any] | None,
-        max_tokens: int,
-    ) -> LLMCallResult:
-        import httpx
-
-        t0 = time.perf_counter()
-        parts: list[dict[str, Any]] = [{"text": f"{system_prompt}\n\n{user_text}"}]
-        if image_png:
-            parts.append(
-                {
-                    "inline_data": {
-                        "mime_type": "image/png",
-                        "data": base64.b64encode(image_png).decode("ascii"),
-                    }
-                }
-            )
-        gen_cfg: dict[str, Any] = {"maxOutputTokens": max_tokens}
-        if response_schema:
-            gen_cfg["responseMimeType"] = "application/json"
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.post(url, params={"key": self._api_key}, json={"contents": [{"parts": parts}], "generationConfig": gen_cfg})
-            resp.raise_for_status()
-            data = resp.json()
-        latency_ms = int((time.perf_counter() - t0) * 1000)
-        text_out = data["candidates"][0]["content"]["parts"][0]["text"]
-        usage = data.get("usageMetadata", {})
-        in_tok = int(usage.get("promptTokenCount", 0))
-        out_tok = int(usage.get("candidatesTokenCount", 0))
-        parsed = json.loads(text_out) if response_schema else None
-        return LLMCallResult(
-            text=text_out,
-            parsed=parsed,
-            model=model,
-            provider="gemini",
-            input_tokens=in_tok,
-            cache_write_tokens=0,
-            cache_read_tokens=0,
-            output_tokens=out_tok,
-            cost_usd=round((in_tok / 1_000_000) * 0.5 + (out_tok / 1_000_000) * 2.0, 6),
-            latency_ms=latency_ms,
-        )
-
-
 class CassetteAdapter:
     """Deterministic cassette replay adapter exclusively for isolated APP_ENV=test suites."""
 
@@ -415,8 +293,6 @@ class LLMGateway:
                 raise RuntimeError("Live inference is disabled in the test environment.")
             self._adapter = AnthropicAdapter(settings.anthropic_api_key, strict_tool=settings.unified_intelligence,
                                                cache_system_prompt=not settings.unified_intelligence)
-        if isinstance(self._adapter, (OpenAICompatibleAdapter, GeminiAdapter)):
-            raise RuntimeError("This provider has no verified spending tariff.")
         if settings.app_env == "test" and isinstance(self._adapter, AnthropicAdapter):
             raise RuntimeError("Live inference is disabled in the test environment.")
         self.spend_tracker = spend_tracker or SpendTracker()

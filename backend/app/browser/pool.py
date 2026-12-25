@@ -175,8 +175,10 @@ class BoundedBrowserPool:
 
     async def _ensure_playwright(self) -> Playwright:
         async with self._driver_lock:
-            if self._stuck and self._pw is not None and self._open <= 1:
-                # Something under this driver did not close. Ending the driver ends every process it started.
+            # A driver that has died, for example for want of memory, must not fail every later session too.
+            dead = self._pw is not None and not getattr(self._pw, "running", lambda: True)()
+            if self._pw is not None and (dead or self._stuck and self._open <= 1):
+                # Or something under it did not close. Ending the driver ends every process it started.
                 self._browsers.clear()
                 self._session_counts.clear()
                 await _finish(self._pw.stop)

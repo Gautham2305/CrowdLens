@@ -107,4 +107,6 @@ async def start_browser_driver(proxy_socket: Path | None = None) -> Playwright:
                 await process.wait()
         raise
     driver.stop = stop
+    # Playwright marks its connection closed when the process ends, whatever ended it.
+    driver.running = lambda: client._connection._closed_error is None  # type: ignore[attr-defined]
     return driver

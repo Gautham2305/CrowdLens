@@ -183,8 +183,13 @@ async def upsert_google_user_and_create_session(
             user.role = "admin" if is_admin else "user"
             user.last_login_at = datetime.now(UTC)
 
-            m_res = await db.execute(select(Membership).where(Membership.user_id == user.id))
-            membership = m_res.scalars().first()
+            # Return to the workspace that the person used last. After that, prefer their own.
+            last = await db.scalar(select(UserSession.active_org_id).where(UserSession.user_id == user.id)
+                                   .order_by(UserSession.created_at.desc()).limit(1))
+            membership = await db.scalar(select(Membership).join(Organization, Organization.id == Membership.org_id)
+                .where(Membership.user_id == user.id).order_by(
+                    (Organization.status == "active").desc(), (Membership.org_id == last).desc().nulls_last(),
+                    (Membership.role == "owner").desc(), Membership.created_at, Membership.id).limit(1))
             if membership is None:
                 org = Organization(
                     name=f"{user.name}'s Workspace",

@@ -85,7 +85,12 @@ from backend.app.security.http_client import http_origin
 from backend.app.security.policy_gate import EnvironmentMode
 from backend.app.security.redactor import redact_evidence, redact_evidence_url, redact_session_memory
 from backend.app.security.vault import decrypt_secret
-from backend.app.verification.service import has_current_authority, normalize_target_host, validate_load_dispatch
+from backend.app.verification.service import (
+    has_current_authority,
+    has_fresh_authority,
+    normalize_target_host,
+    validate_load_dispatch,
+)
 
 
 def specialist_states(entry_url: str, discovered: list[dict[str, Any]], outcomes: list[AgentSessionOutcome]) -> list[dict[str, Any]]:
@@ -795,7 +800,7 @@ async def execute_full_run(
                     LoadAuthorization.revoked_at.is_(None),
                 ).order_by(LoadAuthorization.window_end.desc()))).all()
                 la = None
-                if owned_env is not None:
+                if owned_env is not None and await has_fresh_authority(db, owned_env):
                     for grant in grants:
                         try:
                             validate_load_dispatch(owned_env, grant, org_id=org_id, vus=15, duration_seconds=12)

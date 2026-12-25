@@ -21,7 +21,7 @@ from backend.app.orchestrator import interviews
 from backend.app.orchestrator.load_runs import run_supervised
 from backend.app.reporting.exporters import render_pdf_report
 from backend.app.reporting.run_view import report_document, run_detail
-from backend.app.verification.service import has_current_authority, normalize_target_host, validate_load_dispatch
+from backend.app.verification.service import has_fresh_authority, normalize_target_host, validate_load_dispatch
 
 logger = logging.getLogger("crowdlens")
 PDF_JOB, LOAD_JOB = "report_pdf", "load_test"
@@ -74,7 +74,7 @@ async def run_load(job: DurableJob) -> None:
             env = await db.get(Environment, run.environment_id) if run else None
             grant = await db.get(LoadAuthorization, test.authorization_id)
             # The permission must still stand now, not only when the request was made.
-            if run is None or env is None or grant is None or not await has_current_authority(db, env):
+            if run is None or env is None or grant is None or not await has_fresh_authority(db, env):
                 raise ValueError("The load authorization is no longer valid.")
             validate_load_dispatch(env, grant, org_id=job.org_id, vus=test.target_vus, duration_seconds=test.duration_seconds)
             test.status = "running"

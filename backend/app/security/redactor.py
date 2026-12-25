@@ -33,7 +33,8 @@ TOKEN_PATTERNS = [
 ]
 
 # Reserved domains (RFC 2606) cannot belong to a person, so the sample data that a persona types stays readable.
-_EMAIL = re.compile(r"[A-Z0-9._%+-]+@(?!(?:[A-Z0-9-]+\.)*(?:example\.(?:com|org|net)|example|test|invalid)\b)"
+# A match may start only where a word starts. Otherwise a long word on a page costs the square of its length.
+_EMAIL = re.compile(r"(?<![A-Z0-9._%+-])[A-Z0-9._%+-]+@(?!(?:[A-Z0-9-]+\.)*(?:example\.(?:com|org|net)|example|test|invalid)\b)"
                     r"(?:[A-Z0-9-]+\.)+(?!(?:png|jpe?g|gif|svg|webp|avif|css|js)\b)[A-Z]{2,24}\b", re.IGNORECASE)
 _GAP = r"[ \u00a0.-]"
 _PHONES = re.compile("|".join((

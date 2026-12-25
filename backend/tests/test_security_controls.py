@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -29,6 +32,11 @@ def test_load_authorization_validates_owner_signature_window_and_limit():
         validate_load_dispatch(environment, grant, org_id=uuid.uuid4(), vus=3, duration_seconds=10)
     with pytest.raises(ValueError, match="limits"):
         validate_load_dispatch(environment, grant, org_id=org_id, vus=5, duration_seconds=10)
+    # The key that signs evidence, used directly over the same content, cannot make a permission.
+    content = json.dumps([str(org_id), str(env_id), "Synthetic", 4, 20, claim["window_start"].isoformat(), claim["window_end"].isoformat()])
+    direct = hmac.new(get_settings().manifest_signing_key.encode(), content.encode(), hashlib.sha256).hexdigest()
+    with pytest.raises(ValueError):
+        validate_load_dispatch(environment, LoadAuthorization(**claim, signature=direct), org_id=org_id, vus=3, duration_seconds=10)
     grant.revoked_at = now
     with pytest.raises(ValueError, match="revoked"):
         validate_load_dispatch(environment, grant, org_id=org_id, vus=3, duration_seconds=10)

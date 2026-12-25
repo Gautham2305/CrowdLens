@@ -126,8 +126,6 @@ class Settings(BaseSettings):
     adaptive_persona_routing: bool = False
     quality_first_personas: bool = False
     inference_layout_maps: bool = True
-    openai_api_key: str = Field(default="", repr=False)
-    gemini_api_key: str = Field(default="", repr=False)
 
     # Strict spending limits
     max_experiment_budget_usd: float = 20.0
@@ -150,7 +148,7 @@ class Settings(BaseSettings):
     whop_company_id: str = ""
     whop_app_id: str = ""
     whop_token_public_key: str = ""
-    whop_token_issuer: str = ""
+    whop_token_issuer: str = "urn:whopcom:exp-proxy"  # noqa: S105 - a public name
     whop_client_id: str = ""
     whop_client_secret: str = Field(default="", repr=False)
     whop_api_version_date: str = "2026-07-01"

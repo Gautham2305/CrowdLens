@@ -11,7 +11,7 @@ from urllib.parse import parse_qsl, urljoin, urlsplit
 import httpx
 
 from backend.app.agent.runtime import AgentSessionOutcome, CandidateFinding
-from backend.app.security.http_client import http_origin, pinned_http_client
+from backend.app.security.http_client import http_origin, pinned_http_client, read_limited
 from backend.app.security.redactor import redact_evidence_url
 
 REQUIRED_SECURITY_HEADERS = ("content-security-policy", "x-frame-options", "x-content-type-options", "referrer-policy")
@@ -50,7 +50,7 @@ def policy_weaknesses(value: str) -> list[str]:
 
 def missing_protections(headers: httpx.Headers, body: str, https: bool) -> list[str]:
     enforced = "; ".join(headers.get_list("content-security-policy"))
-    in_page = re.findall(r"<meta[^>]+http-equiv=[\"']content-security-policy[\"'][^>]*content=\"([^\"]+)\"", body, re.IGNORECASE)
+    in_page = re.findall(r"<meta[^<>]+http-equiv=[\"']content-security-policy[\"'][^<>]*content=\"([^\"]+)\"", body, re.IGNORECASE)
     policy = parse_policy(enforced)
     missing = []
     if not enforced and not in_page:
@@ -60,7 +60,7 @@ def missing_protections(headers: httpx.Headers, body: str, https: bool) -> list[
         missing.append("x-frame-options")
     if headers.get("x-content-type-options", "").strip().lower() != "nosniff":
         missing.append("x-content-type-options")
-    if "referrer-policy" not in headers and not re.search(r"<meta[^>]+name=[\"']referrer[\"']", body, re.IGNORECASE):
+    if "referrer-policy" not in headers and not re.search(r"<meta[^<>]+name=[\"']referrer[\"']", body, re.IGNORECASE):
         missing.append("referrer-policy")
     if https and "strict-transport-security" not in headers:
         missing.append("strict-transport-security")
@@ -111,7 +111,7 @@ async def run_security_hygiene_engine(
                 if http_origin(url) != origin:
                     continue
                 look_for_secrets(url, shown)
-                response = await client.get(url)
+                response = await read_limited(client, url)
             except (ValueError, httpx.HTTPError):
                 unread.append(shown)
                 continue
@@ -133,20 +133,20 @@ async def run_security_hygiene_engine(
                                               and len(value) >= 8})
             for link in re.findall(r"href=[\"']([^\"']+)[\"']", response.text):
                 look_for_secrets(urljoin(url, link.replace("&amp;", "&")), shown)
-            for source in re.findall(r"<script[^>]+src=[\"']([^\"']+)[\"']", response.text):
+            for source in re.findall(r"<script[^<>]+src=[\"']([^\"']+)[\"']", response.text):
                 scripts.setdefault(urljoin(url, source))
 
         for script in list(scripts)[:20]:
             try:
                 if http_origin(script) != origin:
                     continue
-                found = re.findall(r"//[#@]\s*sourceMappingURL=(\S+)", (await client.get(script)).text)
+                found = re.findall(r"//[#@]\s*sourceMappingURL=(\S+)", (await read_limited(client, script)).text)
                 if not found or found[-1].startswith("data:"):
                     continue
                 address = urljoin(script, found[-1])
                 if http_origin(address) == origin:
-                    response = await client.get(address)
-                    if response.status_code == 200 and '"mappings"' in response.text:
+                    response = await read_limited(client, address)
+                    if response.status_code == 200 and re.search(r'"(?:mappings|sources)"', response.text):
                         maps.append(redact_evidence_url(address))
             except (ValueError, httpx.HTTPError):
                 continue

@@ -72,6 +72,8 @@ async def tidy() -> None:
     async with get_admin_session() as db:
         await db.execute(text("DELETE FROM public.request_windows WHERE opened_at < CURRENT_TIMESTAMP - interval '1 hour'"))
         await db.execute(text("DELETE FROM public.service_heartbeats WHERE service <> 'backup' AND seen_at < CURRENT_TIMESTAMP - interval '1 day'"))
+        # An invitation holds the address of a person who may never have become a customer.
+        await db.execute(text("DELETE FROM public.workspace_invitations WHERE coalesce(ended_at, expires_at) < CURRENT_TIMESTAMP - interval '30 days'"))
 
 
 async def measure(store: EvidenceStore) -> None:

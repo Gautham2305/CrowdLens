@@ -260,3 +260,43 @@ async def test_performance_is_attributed_to_the_route_and_press_that_cause_it(si
         assert next(row for row in meta["lab_vitals"] if row["url"].endswith("slow"))["lcp"] is None
     finally:
         await get_browser_pool().shutdown()
+
+
+@pytest.mark.asyncio
+async def test_evidence_belongs_to_its_own_route_and_every_candidate_gets_a_replay_status(site, tmp_path):  # noqa: F811
+    wide = "<div id={0} style='width:1900px;height:9px;background:#ccc'>wide</div>"
+    site.pages.update({"/a": WORDS.format(title="A", body=wide.format("ledger")).replace("class=menu", "class=menu aria-label=Menu"),
+                       "/b": WORDS.format(title="B", body=wide.format("chart")).replace("class=menu", "class=menu aria-label=Menu")})
+    try:
+        with authorized_reads(whole_site()):
+            rows = await run_responsive_engine(run_id="r", entry_url=ORIGIN + "/a", discovered_states=[{"url": ORIGIN + path} for path in ("/a", "/b")])
+        assert {row.evidence_detail["culprit"]["selector"] for row in rows if row.evidence_detail.get("root_cause") == "horizontal_overflow"} == {"#ledger", "#chart"}
+        # One page is repaired before its claim is checked. The same fault elsewhere must not keep it alive.
+        site.pages["/b"] = site.pages["/b"].replace("1900px", "90px")
+        labels, _, _ = await assembled([], tmp_path, engines=(), extra=rows)
+        overflow = {finding.metrics["culprit"]["selector"]: label for finding, label, _ in labels if finding.metrics.get("root_cause") == "horizontal_overflow"}
+        assert overflow["#ledger"]["disposition"] == "confirmed_defect"
+        assert overflow.get("#chart", {}).get("disposition") != "confirmed_defect"
+
+        many = [CandidateFinding("accessibility", "accessibility", f"Unnamed control {n}", "No name.", "measured", "serious", 0.9, f"{ORIGIN}/p/{n % 50}", None,
+                                 "detector:heuristic", "Heuristic", "desktop_1440", "pointer",
+                                 evidence_detail={"rule_id": "button-name", "selector": f"#c{n}", "target_path": [f"#c{n}"], "root_cause": f"cause {n}"}) for n in range(100)]
+        labels, stats, _ = await assembled([], tmp_path, engines=(), extra=many)
+        assert stats["candidates"] == 100
+        states = {"reproduced", "not_reproduced", "not_attempted", "not_replayable", "policy_limited"}
+        assert labels and all(finding.metrics["replay_status"] in states and label["replay_status"] in states for finding, label, _ in labels)
+        assert all(label["disposition"] != "confirmed_defect" and label["severity"] in {"low", "medium"} for _, label, _ in labels)
+    finally:
+        await get_browser_pool().shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_best_practice_is_advice_and_a_missing_name_is_a_defect(site, tmp_path):  # noqa: F811
+    site.pages["/"] = "<!doctype html><html lang=en><title>Loose</title><main><h1>Loose</h1><button style='width:44px;height:44px'></button></main><p>Text outside every landmark</p></html>"
+    try:
+        labels, _, _ = await assembled(["/"], tmp_path)
+    finally:
+        await get_browser_pool().shutdown()
+    told = {finding.metrics["rule_id"]: (label["disposition"], label["severity"], finding.metrics.get("conformance")) for finding, label, _ in labels}
+    assert set(told) == {"region", "button-name"}, told
+    assert told["region"][0] == "advisory" and told["region"][1] == "low" and told["button-name"][0] == "confirmed_defect"

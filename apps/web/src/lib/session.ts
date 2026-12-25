@@ -21,6 +21,7 @@ export interface AuthMe {
   };
   membership_role: string;
   capabilities?: string[];
+  workspaces?: { id: string; name: string; role: string }[];
 }
 
 type Session = { status: "loading" | "ready" | "anonymous" | "error"; me: AuthMe | null };

@@ -15,11 +15,10 @@ from playwright.async_api import Error as BrowserError
 
 from backend.app.browser.capabilities import NOTHING, reads
 from backend.app.browser.driver import browser_environment, start_browser_driver
-from backend.app.browser.guard import NO_SPECULATION, ReadGuard, is_static
+from backend.app.browser.guard import NO_SPECULATION, ReadGuard, SignInGuard, is_static
 from backend.app.browser.network import ResourceJournal, browser_failure, origin_response, resource_identity
 from backend.app.browser.resources import MIB, BrowserSlots, SessionLimits, available_memory
 from backend.app.config import get_settings
-from backend.app.security.effects import state_change_signal
 from backend.app.security.egress_proxy import EgressScopePolicy, get_global_egress_proxy, isolated_egress_proxy
 from backend.app.security.process_sandbox import PROXY_PORT, target_process_isolation_required
 from backend.app.security.redactor import observed_secrets, redact_evidence_url, redact_text
@@ -47,7 +46,7 @@ class BrowserSessionSpec:
     record_video: bool = True
     storage_state: dict[str, Any] | None = None
     # The visit that submits the stored sign-in form. The executor names the page just before it presses.
-    sign_in: bool = False
+    sign_in: str | None = None
     submit_from: str | None = None
     submissions_left: int = 0
     extra_secrets: tuple[str, ...] = ()
@@ -289,7 +288,7 @@ class BoundedBrowserPool:
         try:
             await self.check_memory_headroom()
             settings = get_settings()
-            scope = reads.get() if spec.read_only else None
+            scope = reads.get() if spec.read_only or spec.sign_in else None
             if spec.read_only and scope is None and settings.app_env == "production":
                 scope = NOTHING
             policy = EgressScopePolicy(
@@ -298,7 +297,7 @@ class BoundedBrowserPool:
                 third_party_allowlist=set(spec.allowed_third_party_hosts) | (scope.asset_hosts if scope else set()),
             )
             # Browser-wide interception needs a browser that no other session shares.
-            guarded = spec.read_only and spec.engine == "chromium"
+            guarded = (spec.read_only or spec.sign_in is not None) and spec.engine == "chromium"
             if isolated:
                 proxy, proxy_socket = await cleanup.enter_async_context(isolated_egress_proxy(policy))
                 driver = private = await start_browser_driver(proxy_socket)
@@ -359,7 +358,8 @@ class BoundedBrowserPool:
             limits = SessionLimits(end)
             if private is not None:
                 ending.add(asyncio.create_task(limits.watch_memory(private.pid)))  # type: ignore[attr-defined]
-            guard = ReadGuard(scope, policy.primary_hosts | policy.third_party_allowlist, resources)
+            hosts = policy.primary_hosts | policy.third_party_allowlist
+            guard = SignInGuard(scope, hosts, policy.primary_hosts, spec.sign_in, resources) if spec.sign_in else ReadGuard(scope, hosts, resources)
             denied: dict[Any, str] = {}
             if guarded:
                 await guard.attach(browser)
@@ -385,18 +385,25 @@ class BoundedBrowserPool:
 
             async def _judge(route: Any) -> None:
                 req = route.request
-                if spec.sign_in and req.method not in {"GET", "HEAD"}:
-                    # Only the stored form, only on the verified host, only right after the executor pressed.
-                    own = destination_in_scope(req.url, policy.primary_hosts)
-                    try:
-                        # The page that opens afterwards is an ordinary page and may change nothing.
-                        from_form = req.frame.url == spec.submit_from
-                    except BrowserError:
-                        from_form = False
-                    if not own or not from_form or not spec.submissions_left or state_change_signal(req.url):
-                        await refuse(route, "state_change" if own else "other_origin")
+                if isinstance(guard, SignInGuard):
+                    admission = (req.method, req.url) if req.method not in {"GET", "HEAD"} else None
+                    if admission:
+                        # Only the stored form, only on the verified host, only right after the executor pressed.
+                        try:
+                            # The page that opens afterwards is an ordinary page and may change nothing.
+                            from_form = req.frame.url == spec.submit_from
+                        except BrowserError:
+                            from_form = False
+                        if from_form and spec.submissions_left:
+                            spec.submissions_left -= 1
+                            guard.admitted.append(admission)
+                    if reason := guard.refusal(req.url, req.method, req.resource_type):
+                        await refuse(route, reason)
                         return
-                    spec.submissions_left -= 1
+                    if admission and guarded:
+                        guard.admitted.append(admission)  # The browser-wide check asks once more.
+                    await route.continue_()
+                    return
                 if not spec.read_only:
                     web = req.url.lower().startswith(("http://", "https://"))
                     if web and policy.third_party_allowlist and not destination_in_scope(req.url, policy.primary_hosts) and (

@@ -43,6 +43,7 @@ def members():
         sessions: set[str] = set()
         login = ONE_STEP
         accept = True
+        moved: dict[str, str] = {}
         pages = {"/": APP, "/invoices": "<title>Invoices</title><h1>Invoices</h1><p>Invoice 41 is overdue.</p><a href=/>Home</a>"}
 
     state = State()
@@ -53,7 +54,7 @@ def members():
             self.send_response(status)
             for name, value in headers.items():
                 self.send_header(name.replace("_", "-"), value)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Type", "text/javascript" if self.path.endswith(".js") else "text/html; charset=utf-8")
             self.end_headers()
             self.wfile.write(body.encode())
 
@@ -73,6 +74,8 @@ def members():
                 else:
                     # A careless site repeats what was typed.
                     self.answer(200, f"<p>Wrong password: {form.get('password')} for {form.get('email')}</p>" + state.login)
+            elif path in state.moved:
+                self.answer(302, Location=state.moved[path])
             elif path == "/logout":
                 state.sessions.clear()
                 self.answer(303, Location="/login")
@@ -164,6 +167,26 @@ async def test_other_ways_to_ask_and_to_remember(members):
                         assert await session.page.evaluate("[localStorage.profile.length > 9, sessionStorage.tab]") == [True, "kept-for-this-tab"]
     finally:
         signin.account.set(None)
+        await get_browser_pool().shutdown()
+
+
+@pytest.mark.asyncio
+async def test_the_pages_after_a_sign_in_cannot_use_the_new_session_to_change_anything(members):
+    members.pages |= {"/": """<title>Studio</title><h1>Dashboard</h1><img src=/logout><img src=/hop><script>
+        fetch('/invoices/41/delete'); fetch('/invoices/new', {method: 'POST'}); fetch('/admin/export');
+        new SharedWorker('/worker.js');</script><iframe src=/logout></iframe>""",
+        "/worker.js": "fetch('/from-worker', {method: 'POST'}); fetch('/invoices/42/delete');", "/invoices": "<h1>Invoices</h1>"}
+    # A page that a guard sees as harmless, and that sends the browser on to a change.
+    members.moved = {"/hop": "/logout"}
+    try:
+        with redact_observed_secrets(), authorized_reads(read_scope(ORIGIN + "/", (), {"prefixes": ["/"], "exclusions": ["/admin"]})):
+            state = await stored().state()
+        assert any(cookie["name"] == "member_session" for cookie in state["storage"]["cookies"])
+        paths = [row[1] for row in members.served]
+        assert "/hop" in paths and "/worker.js" in paths, "the page has to try"
+        assert not {"/logout", "/invoices/41/delete", "/invoices/42/delete", "/admin/export"} & set(paths)
+        assert [row[:2] for row in members.served if row[0] == "POST"] == [("POST", "/login")]
+    finally:
         await get_browser_pool().shutdown()
 
 

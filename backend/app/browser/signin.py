@@ -123,11 +123,13 @@ class StoredAccount:
     async def _sign_in(self) -> dict[str, Any]:
         from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
 
-        spec = BrowserSessionSpec(run_id=self.run_id, session_id=f"signin-{self.signed_in}", read_only=False, sign_in=True,
+        spec = BrowserSessionSpec(run_id=self.run_id, session_id=f"signin-{self.signed_in}", read_only=False, sign_in=self.login_url,
                                   allowed_primary_hosts=set(self.hosts), record_har=False, record_video=False)
         try:
-            async with asyncio.timeout(120), get_browser_pool().open_session(spec) as session:
-                return await self._fill(session.page, spec)
+            async with asyncio.timeout(120):
+                async with get_browser_pool().open_session(spec) as session:
+                    state = await self._fill(session.page, spec)
+                return await self._check(state)
         except (BrowserError, TimeoutError) as error:
             raise self._stop("The sign-in page did not load or did not answer in time.") from error
 
@@ -156,11 +158,23 @@ class StoredAccount:
         after = await self._stored(page)
         if after == before:
             raise self._stop("The site did not start a session. A one-time code or a robot check may be required.")
-        await page.goto(self.entry_url, wait_until="domcontentloaded", timeout=30_000)
-        await page.wait_for_timeout(500)
-        if (await self._fields(page, lambda row: not row["passwords"], 5))["passwords"]:
-            raise self._stop("The entry page still showed a sign-in form afterwards.")
-        return await self._stored(page)
+        return after
+
+    async def _check(self, state: dict[str, Any]) -> dict[str, Any]:
+        """Open the entry page as any persona would, in a visit that reads only."""
+        from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
+
+        spec = BrowserSessionSpec(run_id=self.run_id, session_id=f"signed-in-{self.signed_in}", storage_state=state["storage"],
+                                  allowed_primary_hosts=set(self.hosts), record_har=False, record_video=False)
+        async with get_browser_pool().open_session(spec) as session:
+            if script := restore_session_storage(state):
+                await session.context.add_init_script(script)
+            page = session.page
+            await page.goto(self.entry_url, wait_until="domcontentloaded", timeout=30_000)
+            await page.wait_for_timeout(500)
+            if (await self._fields(page, lambda row: not row["passwords"], 5))["passwords"]:
+                raise self._stop("The entry page still showed a sign-in form afterwards.")
+            return await self._stored(page)
 
     @staticmethod
     async def _fields(page: Page, wanted: Any, seconds: float = FORM_SECONDS) -> dict[str, Any]:

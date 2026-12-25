@@ -16,7 +16,7 @@ from playwright.async_api import Error as BrowserError
 
 from backend.app.browser.capabilities import ReadScope
 from backend.app.browser.network import ResourceJournal
-from backend.app.security.effects import STATIC_TYPES
+from backend.app.security.effects import STATIC_TYPES, state_change_signal
 from backend.app.security.ssrf import destination_in_scope
 
 REDIRECTS = frozenset({301, 302, 303, 307, 308})
@@ -122,6 +122,40 @@ class ReadGuard:
                 return reason
         await route.fulfill(response=response)
         return None
+
+
+class SignInGuard(ReadGuard):
+    """The visit that submits the stored form.
+
+    The pages of a sign-in may lie outside the owner's grant, and their addresses may carry codes that work once.
+    Everything else is refused as on any other visit, because a page can use the new session from its first request on.
+    """
+
+    def __init__(self, scope: ReadScope | None, hosts: set[str], own: set[str], login_url: str, resources: ResourceJournal) -> None:
+        super().__init__(scope, hosts, resources)
+        self.own, self.login_path = own, urlsplit(login_url).path or "/"
+        # Page-level routing sees each request first and puts the one form here. A worker's request never gets there.
+        self.admitted: list[tuple[str, str]] = []
+
+    def refusal(self, url: str, method: str, resource_type: str, body: bytes | str | None = None,
+                *, redirected: bool = False) -> str | None:
+        if url.lower().startswith(LOCAL):
+            return None
+        if urlsplit(url).scheme not in {"http", "https"}:
+            return "scheme"
+        if not destination_in_scope(url, self.own):
+            asset = method == "GET" and resource_type in STATIC_TYPES and destination_in_scope(url, self.hosts)
+            return None if asset else "other_origin"
+        if method not in {"GET", "HEAD", "OPTIONS"}:
+            if (method, url) not in self.admitted:
+                return "state_change"
+            self.admitted.remove((method, url))
+        path = urlsplit(url).path or "/"
+        if path == self.login_path:
+            return None
+        if self.scope is not None and self.scope.excludes(path):
+            return "excluded"
+        return "state_change" if state_change_signal(url, resource_type) not in {None, "single_use"} else None
 
 
 def is_static(resource_type: str) -> bool:

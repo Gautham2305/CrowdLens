@@ -68,6 +68,9 @@ class ReadScope:
     asset_hosts: frozenset[str] = frozenset()
     graphql_paths: frozenset[str] = frozenset()
 
+    def excludes(self, path: str) -> bool:
+        return any(_under(unquote(path), prefix) or _under(path, prefix) for prefix in self.exclusions)
+
     def refusal(self, url: str, method: str = "GET", resource_type: str = "document",
                 body: bytes | str | None = None) -> str | None:
         """Return why a request falls outside the grant, or None when it is inside."""
@@ -83,7 +86,7 @@ class ReadScope:
                 return "other_origin"
             return None if method == "GET" and resource_type in STATIC_TYPES else "other_origin_data"
         path = parts.path or "/"
-        if any(_under(unquote(path), prefix) or _under(path, prefix) for prefix in self.exclusions):
+        if self.excludes(path):
             return "excluded"
         if method == "POST":
             allowed = resource_type in {"xhr", "fetch"} and path in self.graphql_paths and not parts.query

@@ -251,7 +251,8 @@ class Settings(BaseSettings):
 
     @property
     def unified_intelligence(self) -> bool:
-        return self.app_env == "production"
+        """Every deployment runs what production runs. Only the test suite also covers the older separate planners."""
+        return self.app_env != "test"
 
     def service_database_url(self, service: str) -> str:
         url = {"auth": self.database_auth_url, "billing": self.database_billing_url,

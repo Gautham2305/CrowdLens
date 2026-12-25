@@ -181,6 +181,15 @@ def bound_observe_actions(obs, journey: Journey, policy_ctx: PolicyContext, allo
     def available(element) -> bool:
         return not (state and journey.exhausted(state, "activate", element_identity(context, element.css, element.role)))
 
+    def openable(element) -> bool:
+        """Whether Enter on this control would be allowed, so that focus never travels to a dead end."""
+        if not (element.tag == "a" and element.href or operable(element)) or element.disabled or not available(element):
+            return False
+        proposed = ProposedAction(action_type="click", target_url=urljoin(obs.url, element.href), element_label=element.name,
+                                  element_role=element.role, target_is_external_link=bool(element.href),
+                                  observed_panel_control=element.panel_control, effects_contained=effects_contained(element))
+        return (not element.href or permitted_document(proposed.target_url)) and evaluate_action(proposed, policy_ctx).allowed
+
     if include_inspection:
         panels = sorted((el for el in obs.elements if el.panel_control and not el.disabled and available(el)), key=lambda e: not e.in_viewport)
         for el in panels[:MAX_PANELS]:
@@ -208,20 +217,16 @@ def bound_observe_actions(obs, journey: Journey, policy_ctx: PolicyContext, allo
     else:
         actions["tab"] = ("Advance keyboard focus", {"action_type": "press_key", "key_name": "Tab"})
         if include_inspection:
-            for el in [e for e in obs.elements if e.index != focused_index and not e.disabled and (e.href or operable(e))][:28]:
+            for el in [e for e in obs.elements if e.index != focused_index and openable(e)][:28]:
                 if not state or not journey.exhausted(state, "Tab", element_identity(context, el.css, el.role)):
                     actions[f"tab_to_{el.index}"] = (f"Tab to {el.name[:60]}", {"action_type": "press_key", "key_name": "Tab", "element_index": el.index})
         focused = next((element for element in obs.elements if element.index == focused_index), None)
         if focused and focused.role == "tab" and focused.panel_control:
             for key in ("ArrowLeft", "ArrowRight"):
                 actions[key] = (f"Move tab focus with {key}", {"action_type": "press_key", "key_name": key, "element_index": focused.index})
-        if focused and (focused.tag == "a" and focused.href or operable(focused)) and not focused.disabled and available(focused):
-            proposed = ProposedAction(action_type="click", target_url=urljoin(obs.url, focused.href),
-                                      element_label=focused.name, element_role=focused.role, target_is_external_link=bool(focused.href), observed_panel_control=focused.panel_control,
-                                      effects_contained=effects_contained(focused))
-            if (not focused.href or permitted_document(proposed.target_url)) and evaluate_action(proposed, policy_ctx).allowed:
-                actions["activate_focus"] = (f"Activate focused control: {focused.name[:65]}",
-                                             {"action_type": "press_key", "key_name": "Enter", "element_index": focused.index})
+        if focused and openable(focused):
+            actions["activate_focus"] = (f"Activate focused control: {focused.name[:65]}",
+                                         {"action_type": "press_key", "key_name": "Enter", "element_index": focused.index})
     if include_inspection:
         if not (state and journey.exhausted(state, "scroll", "")):
             actions["scroll"] = ("Inspect content below the current viewport", {"action_type": "scroll"})
@@ -785,10 +790,10 @@ async def run_persona_session(  # pyright: ignore[reportGeneralTypeIssues] - the
                     CandidateFinding(
                         category="security_hygiene",
                         engine="security_hygiene",
-                        title="Potential on-page prompt-injection payload targeting AI agents",
-                        summary=f"Page contained hidden/suspicious directive text: '{inj[:140]}'",
+                        title="Hidden text on this page gives orders to AI assistants",
+                        summary=f"Visitors cannot see this text, but an assistant that reads the page can: '{inj[:140]}'",
                         provenance="measured",
-                        severity_hint="high",
+                        severity_hint="medium",
                         confidence=0.95,
                         url=obs.url,
                         step_index=step_idx,

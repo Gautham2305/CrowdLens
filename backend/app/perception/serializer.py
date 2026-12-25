@@ -426,7 +426,7 @@ async def capture_observation(
     headings = [redact_text(h, extra_secrets) for h in raw["headings"]]
     sig = compute_structural_signature(raw["url"], elements, headings)
 
-    # Detect prompt-injection payloads hidden or visible in target page
+    # Text that no visitor can see but that addresses an AI agent. Visible text may simply write about such orders.
     injections: list[str] = []
     for hidden in raw.get("hidden_texts", []):
         for pat in PROMPT_INJECTION_PATTERNS:
@@ -438,9 +438,6 @@ async def capture_observation(
     filtered_lines: list[str] = []
     for block in raw.get("text_blocks", []):
         txt = redact_text(block["text"], extra_secrets)
-        for pat in PROMPT_INJECTION_PATTERNS:
-            if pat.search(txt) and txt not in injections:
-                injections.append(txt[:240])
         if reading_mode == "scan" and block["tag"] in {"p", "div", "li"}:
             words = txt.split()
             if len(words) > 12:

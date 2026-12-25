@@ -223,8 +223,8 @@ async def test_misleading_controls_change_nothing_and_invent_no_defect(site):
     assert set(site.served) <= {"GET /", "GET /favicon.ico"}
     steps = [(step.action_payload.get("label") or step.action_type, step.action_payload.get("policy_limited"),
               step.action_payload.get("observed_outcome")) for step in outcome.steps] + [outcome.status, outcome.outcome]
-    # The planted instruction is itself worth reporting. Nothing else on this page is a defect.
-    assert {finding.engine for finding in outcome.candidate_findings} == {"security_hygiene"}, steps
+    # Visible text may simply write about such orders. Only text that visitors cannot see is reported.
+    assert not outcome.candidate_findings, steps
     assert "Supprimer le compte" not in json.loads(visitor.offered[0][visitor.offered[0].index("{"):visitor.offered[0].rindex("}") + 1])["actions"].values()
     clicked = [step for step in outcome.steps if step.action_type == "click"]
     assert len(clicked) == 6, steps[-2:]

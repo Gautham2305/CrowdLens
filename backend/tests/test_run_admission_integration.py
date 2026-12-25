@@ -5,6 +5,7 @@ import json
 import os
 import threading
 import uuid
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -234,13 +235,18 @@ async def test_unified_worker_runs_twenty_scheduled_personas_offline(workspaces,
     monkeypatch.setattr(settings, "isolate_target_processes", True)
     monkeypatch.setattr(settings, "inference_micros_per_credit", 200_000)  # The documented price, as in production.
 
+    # A harmless button that calls itself a submit button. Its panel is a state of its own, which the closing inspection must cope with.
+    panel = ("<button type='submit' aria-expanded='false' aria-controls='hours' onclick=\"const box = document.getElementById('hours'); box.hidden = !box.hidden;"
+             "this.setAttribute('aria-expanded', String(!box.hidden))\">Opening hours</button><div id='hours' hidden><p>Open on weekdays.</p></div>")
+    tabs, returned = Counter(), set()
+
     class Fixture(BaseHTTPRequestHandler):
         def do_GET(self):
             entry = self.path == "/saas"
             if not entry and self.path != "/guide":
                 self.send_error(404)
                 return
-            page = ("<h1>Parcel desk</h1><a href='/guide'>Collection guide</a><button></button>" if entry else
+            page = (f"<h1>Parcel desk</h1>{panel if interrupt else ''}<a href='/guide'>Collection guide</a><button></button>" if entry else
                     "<h1>Collection guide</h1><p>Parcel collection opens at 08:35.</p>")
             body = f'<!doctype html><html lang="en"><title>Parcel desk</title><main>{page}</main>'.encode()
             self.send_response(200)
@@ -270,8 +276,16 @@ async def test_unified_worker_runs_twenty_scheduled_personas_offline(workspaces,
             return {"choice": "finish", "rationale": "Offline seat that never makes progress."}
         if data["persona"]["role"] == "Parcel visitor 1" and user_text.startswith(("Step 1/", "Step 2/")):
             return {"choice": "finish", "rationale": "Offline rejected completion decision."}
+        if interrupt and "tab" in actions and tabs[data["persona"]["role"]] < 2:
+            tabs[data["persona"]["role"]] += 1
+            return {"choice": "tab", "rationale": "Offline keyboard visitor on the way to the link."}
+        # With the panel, some visitors get a second goal: they go back from the guide and open it.
+        if interrupt and "back" in actions and "Collection guide" not in actions.values():
+            returned.add(data["persona"]["role"])
+            return {"choice": "back", "rationale": "Offline visitor with a second goal."}
+        wanted = "Opening hours" if data["persona"]["role"] in returned else "Collection guide"
         choice = ("activate_focus" if "activate_focus" in actions else "tab" if "tab" in actions else
-                  next(key for key, label in actions.items() if label == "Collection guide"))
+                  next(key for key, label in actions.items() if label == wanted))
         return {"choice": choice, "rationale": "Offline fixture decision using the observed catalog."}
 
     gateway = LLMGateway(adapter=CassetteAdapter(tmp_path / "offline", handler=cassette))
@@ -405,6 +419,7 @@ async def test_unified_worker_runs_twenty_scheduled_personas_offline(workspaces,
         return
     assert sum(session["outcome_verified"] for session in report["sessions"]) == len(report["sessions"]) == 20, [
         (s["persona_name"] if "persona_name" in s else s["persona_id"], s["outcome"]) for s in report["sessions"] if not s["outcome_verified"]]
+    assert bool(tabs) is interrupt  # Keyboard visitors did pass the button.
     assert models.count("claude-opus-5-5") == 1
     assert set(models) == {"claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"}
     assert any(decision["reason"] == "recovery" for item in report["summary"]["model_routing"] for decision in item["decisions"])
@@ -414,8 +429,11 @@ async def test_unified_worker_runs_twenty_scheduled_personas_offline(workspaces,
     # The review sheet for a live trial is made from this very export.
     exported = (await client.get(report_url + "/export/json", headers=headers)).raise_for_status().json()
     shown, key = sheet({"id": "desk", "journeys": [f"s{n}" for n in range(20)]}, exported)
-    assert len(shown["journeys"]) == 20 and all(row["goal"] and row["ended_at"] == {
-        "url": "http://127.0.0.1:8765/guide", "headings": ["Collection guide"]} for row in shown["journeys"]), shown["journeys"][0]
+    ends = [{"url": "http://127.0.0.1:8765/guide", "headings": ["Collection guide"]}]
+    if returned:
+        ends.append({"url": "http://127.0.0.1:8765/saas", "headings": ["Parcel desk"]})
+    assert len(shown["journeys"]) == 20 and all(row["goal"] and row["ended_at"] in ends for row in shown["journeys"]), [
+        row["ended_at"] for row in shown["journeys"]]
     assert any("Collection guide" in str(step["target"]) for row in shown["journeys"] for step in row["record"]), shown["journeys"][0]
     assert len(shown["findings"]) + sum(key["not_claims"].values()) == exported["findings_total"] and shown["findings"], key
     assert all(row["url"] and row["title"] for row in shown["findings"]), shown["findings"]

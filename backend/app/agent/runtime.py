@@ -1167,7 +1167,8 @@ async def run_persona_session(  # pyright: ignore[reportGeneralTypeIssues] - the
 
             detectors_hit: list[dict[str, Any]] = []
             page_latency_ms = 0
-            is_mutating = bool(proposed_action.is_form_submit or proposal.action_type in {"type", "select"})
+            # Observe mode permits no action that could change the site, so a permitted one there is never a change.
+            is_mutating = mode != "observe" and bool(proposed_action.is_form_submit or proposal.action_type in {"type", "select"})
             mutation_completed = False
             section_observed = False
 

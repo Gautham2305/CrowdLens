@@ -948,7 +948,8 @@ async def execute_full_run(
         mode=coordination_mode, org_id=str(org_id), run_id=run_id_str, first_wave=first_wave, checks=tuple(checks), adviser=adviser,
         states=(*tuple(State(s["url"], s.get("title", ""), s.get("element_count", 0)) for s in states_list),
                 *tuple(State(row["url"], "Expanded interaction state", 1, row["selector"], ("responsive",))
-                       for row in a11y_meta.get("interaction_states", []) if row["status"] == "observed")),
+                       # States behind a recipe were already inspected at every width in the first wave.
+                       for row in a11y_meta.get("interaction_states", []) if row["status"] == "observed" and "selector" in row)),
         trusted_origins={http_origin(entry_url)}, execute=inspect_objective, cancel=lambda: queue.is_run_cancelled(run_id),
     )
     if coordination_mode == "sonnet" and not adviser_gateway.is_live_configured:

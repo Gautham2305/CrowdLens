@@ -173,3 +173,16 @@ jobs:
           path: sbom-${{ matrix.image }}.json
       - name: Refuse fixable high and critical vulnerabilities
         run: ./trivy image --quiet --scanners vuln,secret --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 crowdlens-${{ matrix.image }}:ci
+      - name: The same check refuses a package with a known weakness
+        run: |
+          mkdir seeded && echo "urllib3==1.26.4" > seeded/requirements.txt
+          code=0
+          ./trivy fs --quiet --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 7 seeded || code=$?
+          test "$code" = 7
+      - name: A second clean build holds the same parts
+        run: |
+          docker build --no-cache --file ${{ matrix.file }} --tag crowdlens-${{ matrix.image }}:again .
+          ./trivy image --quiet --format cyclonedx --output again.json crowdlens-${{ matrix.image }}:again
+          parts() { jq -r '.components[] | .purl // "\(.type) \(.name) \(.version)"' "$1" | sort; }
+          parts sbom-${{ matrix.image }}.json > first.txt && parts again.json > second.txt
+          test -s first.txt && diff first.txt second.txt

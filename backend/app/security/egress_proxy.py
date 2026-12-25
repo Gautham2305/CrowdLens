@@ -282,11 +282,6 @@ class EgressProxyServer:
             if method.upper() == "CONNECT":
                 client_writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 await client_writer.drain()
-                async with asyncio.timeout(policy.connection_seconds):
-                    await asyncio.gather(
-                        self._pipe(run_id, policy, client_reader, upstream_writer, upload=True),
-                        self._pipe(run_id, policy, upstream_reader, client_writer),
-                    )
             else:
                 parsed = urlparse(target)
                 path_query = parsed.path or "/"
@@ -305,15 +300,15 @@ class EgressProxyServer:
                 rebuilt.append("")
                 upstream_writer.write("\r\n".join(rebuilt).encode("latin-1"))
                 await upstream_writer.drain()
-                # Plain HTTP uses one connection per validated request. The browser may hold
-                # its socket open until the proxy signals the end of the upstream response.
-                upload = asyncio.create_task(self._pipe(run_id, policy, client_reader, upstream_writer, upload=True))
-                try:
-                    async with asyncio.timeout(policy.connection_seconds):
-                        await self._pipe(run_id, policy, upstream_reader, client_writer)
-                finally:
-                    upload.cancel()
-                    await asyncio.gather(upload, return_exceptions=True)
+            # A site may end its answer by closing the connection. The browser holds its own side open until the proxy
+            # passes that on, so the end of the download ends the visit.
+            upload = asyncio.create_task(self._pipe(run_id, policy, client_reader, upstream_writer, upload=True))
+            try:
+                async with asyncio.timeout(policy.connection_seconds):
+                    await self._pipe(run_id, policy, upstream_reader, client_writer)
+            finally:
+                upload.cancel()
+                await asyncio.gather(upload, return_exceptions=True)
         except Exception as exc:
             if isinstance(exc, TimeoutError) and upstream_writer is not None and policy is not None:
                 policy.reached("connection_time")

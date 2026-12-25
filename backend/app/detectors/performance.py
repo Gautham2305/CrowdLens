@@ -141,6 +141,18 @@ METRICS = {
     "blocking_ms": ("main_thread_blocked", 200, 600, "ms", "Scripts keep the page from responding while it loads", "blocking time"),
     "inp": ("slow_interaction", 200, 500, "ms", "A press takes long to show a result", "Interaction to Next Paint"),
 }
+# Banners, advertisements and late data move a page after it has loaded, so the measurement ends when nothing changes any more.
+QUIET_JS = """async () => {
+  const start = performance.now(); let last = start;
+  const watch = new MutationObserver(() => { last = performance.now(); });
+  watch.observe(document.documentElement, {subtree: true, childList: true, characterData: true, attributes: true});
+  await new Promise(done => { const poll = () => {
+    const now = performance.now();
+    now - start > 4000 || now - last > 600 && now - start > 1500 ? done() : setTimeout(poll, 100);
+  }; setTimeout(poll, 100); });
+  watch.disconnect();
+}"""
+LOAD_WINDOW = "navigation until the page is quiet for 0.6 s, between 1.5 and 4 s after load"
 READ_JS = """() => {
   const nav = performance.getEntriesByType('navigation')[0], fcp = performance.getEntriesByName('first-contentful-paint')[0], v = window.__clVitals || {};
   return {lcp: v.lcp, cls: v.cls, blocking_ms: Math.round(Math.max(v.blocking_ms, v.stalled_ms)), long_tasks: v.long_tasks, inp: v.inp,
@@ -225,7 +237,7 @@ async def run_performance_engine(
         if response is None or not usable_document(response, session.page.url, url):
             return "no_fresh_document"
         load_ms = int((asyncio.get_running_loop().time() - started) * 1000)
-        await session.page.wait_for_timeout(700)
+        await session.page.evaluate(QUIET_JS)
         reading = await session.page.evaluate(READ_JS)
         if any(type(reading.get(key)) not in (int, float) or not 0 <= reading[key] <= 1e8 for key in ("lcp", "cls", "blocking_ms", "long_tasks")):
             return "invalid_browser_metrics"
@@ -277,7 +289,7 @@ async def run_performance_engine(
 
     jobs = []
     for index, url in enumerate(list(documents.values())[:MAX_DOCUMENTS]):
-        jobs += [measure(url, profile, f"d{index}{profile[0]}", lambda session, url=url: load(session, url), "navigation through load plus 700 ms")
+        jobs += [measure(url, profile, f"d{index}{profile[0]}", lambda session, url=url: load(session, url), LOAD_WINDOW)
                  for profile in PROFILES]
     jobs += [measure(url, "desktop", f"r{index}", lambda session, url=url: change_route(session, url), "route change until the page is quiet")
              for index, url in enumerate(routes)]

@@ -263,6 +263,23 @@ async def test_performance_is_attributed_to_the_route_and_press_that_cause_it(si
 
 
 @pytest.mark.asyncio
+async def test_a_banner_that_arrives_late_counts_and_a_restless_page_is_left_in_time(site):  # noqa: F811
+    page = "<!doctype html><html lang=en><title>Atlas</title><main><h1>Atlas</h1><p>{0}</p></main><script>{1}</script>"
+    text = "Maps of every coast. " * 200
+    site.pages["/late"] = page.format(text, "setTimeout(()=>{const b=document.createElement('div');b.style.height='420px';document.body.prepend(b)},1100)")
+    site.pages["/restless"] = page.format(text, "setInterval(()=>{document.title='Atlas '+Date.now()},50)")
+    site.pages["/still"] = page.format(text, "")
+    try:
+        with authorized_reads(whole_site()):
+            findings, meta = await run_performance_engine(run_id="late", entry_url=ORIGIN + "/still", include_external_checks=False,
+                                                          discovered_states=[{"url": ORIGIN + path} for path in ("/still", "/late", "/restless")])
+    finally:
+        await get_browser_pool().shutdown()
+    assert {(row.url.removeprefix(ORIGIN), row.evidence_detail["root_cause"]) for row in findings} == {("/late", "layout_shift")}, [(r["url"][-6:], r["profile"], r["cls"], r["lcp"]) for r in meta["lab_vitals"]]
+    assert len(meta["lab_vitals"]) == 6 and not meta["limitations"]
+
+
+@pytest.mark.asyncio
 async def test_evidence_belongs_to_its_own_route_and_every_candidate_gets_a_replay_status(site, tmp_path):  # noqa: F811
     wide = "<div id={0} style='width:1900px;height:9px;background:#ccc'>wide</div>"
     site.pages.update({"/a": WORDS.format(title="A", body=wide.format("ledger")).replace("class=menu", "class=menu aria-label=Menu"),

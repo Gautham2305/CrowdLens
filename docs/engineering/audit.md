@@ -1,7 +1,8 @@
 # Audit of the whole system
 
 25 December 2026. This review covers every part of the product, including the changes that were made during the review. The
-reviewer also wrote those changes, so this is a self-review. An outside penetration test and an outside accuracy test are
+reviewer also wrote those changes, so this is a self-review. An automated outside review of the pull request found two more
+problems, which are marked. An outside penetration test and an outside accuracy test are
 still needed.
 
 The 131 earlier findings and 90 acceptance criteria are in [the matrix](acceptance-matrix.md). This file lists what the fresh
@@ -17,6 +18,7 @@ review found **beyond** them. Every item is fixed and has a test, unless it stan
 | Buyers of a credit pack were told "up to 20 people per run", but got 2 without a subscription | A pack gives the size it is sold with, until it is refunded in full |
 | No plan included runs on a schedule, so nobody could buy a feature that worked | Included in Pro Team and Agency & Scale. The plan settings can change this |
 | Four offered settings did nothing | Removed. A test finds the next one |
+| Closing a workspace after a failed or refunded payment did not cancel the subscription at Whop, so it could go on charging. Found by an outside reviewer | Every membership that may still charge is cancelled before anything is deleted |
 | Adapters for other model providers with invented prices were still selectable | Removed |
 | Load tests in the production setup could not run, and neither could the PDF export | Both are jobs of the worker |
 
@@ -32,6 +34,7 @@ review found **beyond** them. Every item is fixed and has a test, unless it stan
 | Whether raw recordings of pages are allowed depended on the name of the environment | An explicit setting that production refuses |
 | A mail server for a removed feature ran inside the production API and kept every message in memory | Removed |
 | Direct page reads had no size limit, and a page could flood the worker with events, requests or memory | Limits per visit. A visit that passes one ends, and visits beside it continue |
+| While CrowdLens signed in with a test account, a page could use the new session to open links such as /logout or /delete, or to send changes from a background worker. The first half was found by an outside reviewer | The sign-in has the same guard as every other visit. Only the stored form may be sent |
 | Load permissions shared the key that signs evidence | Separate keys |
 
 ## What could have misled a customer
@@ -55,6 +58,8 @@ review found **beyond** them. Every item is fixed and has a test, unless it stan
 | The key for signing in from inside Whop had no way into production | A setting, and the app page works only with it |
 | One person per workspace, and sign-in chose any workspace | Invitations, roles, removal and a workspace switch |
 | The development start in the README could not work, because nothing created the database account | Fixed, and tried from an empty database to a healthy API |
+| The number of open files was left to Docker, and some versions allow 1024. A few hundred live views would have stopped the API | Set for the proxy, the API and the worker |
+| All four production images contained parts with known serious weaknesses. The first CI run found them | Package managers and an old helper removed, system packages updated, and the load tool built with patched libraries |
 | Nothing told an operator how to make the worker's system call profile, which production requires | In the deployment guide, tried with the script's own check |
 
 ## Open

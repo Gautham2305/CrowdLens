@@ -73,7 +73,7 @@ jobs:
           sudo -E env "PATH=$PATH" .venv/bin/python -m playwright install --with-deps chromium firefox webkit
           sudo apt-get install -y --no-install-recommends bubblewrap postgresql-16 pgbackrest prometheus
           sudo systemctl disable --now prometheus prometheus-node-exporter postgresql || true
-          sudo .venv/bin/python deploy/fetch_k6.py /usr/local/bin/k6
+          (cd deploy/k6 && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /tmp/k6 .) && sudo install -m 0755 /tmp/k6 /usr/local/bin/k6
           sudo useradd --create-home crowdtest
           # The target sandbox needs unprivileged user namespaces, as the worker's own seccomp profile allows.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
@@ -141,15 +141,25 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {image: backend, file: Dockerfile.backend}
-          - {image: worker, file: Dockerfile.worker}
-          - {image: web, file: Dockerfile.web}
-          - {image: database, file: deploy/database/Dockerfile}
+          - image: backend
+            file: Dockerfile.backend
+            check: python -c "import backend.app.db.models, uvicorn"
+          - image: worker
+            file: Dockerfile.worker
+            check: python -c "import subprocess, backend.app.db.models; [subprocess.run([tool, '--version'], check=True) for tool in ('k6', 'node', 'bwrap')]"
+          - image: web
+            file: Dockerfile.web
+            check: node --check server.js
+          - image: database
+            file: deploy/database/Dockerfile
+            check: sh -c "gosu postgres id -un | grep -x postgres && gosu postgres postgres --version && pgbackrest version"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: docker build --file ${{ matrix.file }} --tag crowdlens-${{ matrix.image }}:ci .
+      - name: The image holds what the service starts with
+        run: docker run --rm --network none --entrypoint "" crowdlens-${{ matrix.image }}:ci ${{ matrix.check }}
       - name: Install the pinned scanner
         run: |
           curl -fsSL -o trivy.tgz https://github.com/aquasecurity/trivy/releases/download/v0.72.0/trivy_0.72.0_Linux-64bit.tar.gz

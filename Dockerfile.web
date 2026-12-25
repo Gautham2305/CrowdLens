@@ -18,8 +18,8 @@ ENV PORT=3000
 ENV HOSTNAME=0.0.0.0
 ENV NEXT_TELEMETRY_DISABLED=1
 
-# The server needs Node alone. A package manager in the image only adds things to patch.
-RUN addgroup --system --gid 1001 nodejs && adduser --system --uid 1001 nextjs \
+# The server needs Node alone. A package manager in the image only adds things to patch. Alpine packages take the fixes of the build day.
+RUN apk upgrade --no-cache && addgroup --system --gid 1001 nodejs && adduser --system --uid 1001 nextjs \
     && rm -rf /usr/local/lib/node_modules /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /opt/yarn* /usr/local/bin/yarn*
 
 COPY --from=builder /app/.next/standalone ./

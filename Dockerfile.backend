@@ -12,7 +12,8 @@ RUN groupadd --gid 10001 crowdlens && useradd --uid 10001 --gid crowdlens --crea
     && install -d -m 0750 -o crowdlens -g crowdlens /app/artifacts
 
 COPY requirements/runtime.lock ./requirements/runtime.lock
-RUN pip install --require-hashes --only-binary=:all: --requirement requirements/runtime.lock
+# A package manager in the image only adds things to patch.
+RUN pip install --require-hashes --only-binary=:all: --requirement requirements/runtime.lock && pip uninstall --yes pip
 
 # Only the application and its migrations. Tests, evaluations and the practice site never reach production.
 COPY alembic.ini ./

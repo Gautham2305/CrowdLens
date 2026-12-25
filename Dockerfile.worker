@@ -3,9 +3,10 @@ WORKDIR /engine
 COPY packages/node-engines/package.json packages/node-engines/package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts
 
-FROM docker.io/library/python:3.13.18-slim-bookworm@sha256:e7eb637a371cde6969075753238611dfda78dc9eeea4b5790708ebf4f1addee7 AS k6
-COPY deploy/fetch_k6.py /fetch_k6.py
-RUN python /fetch_k6.py /usr/local/bin/k6
+FROM docker.io/library/golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS k6
+WORKDIR /k6
+COPY deploy/k6 ./
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /usr/local/bin/k6 .
 
 FROM docker.io/library/python:3.13.18-slim-bookworm@sha256:e7eb637a371cde6969075753238611dfda78dc9eeea4b5790708ebf4f1addee7
 
@@ -24,7 +25,7 @@ COPY requirements/runtime.lock ./requirements/runtime.lock
 RUN pip install --require-hashes --only-binary=:all: --requirement requirements/runtime.lock \
     && apt-get update && apt-get install -y --no-install-recommends ca-certificates bubblewrap libatomic1 \
     && python -m playwright install --with-deps chromium firefox webkit \
-    && rm -rf /var/lib/apt/lists/* \
+    && pip uninstall --yes pip && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 crowdlens && useradd --uid 10001 --gid crowdlens --create-home crowdlens \
     && install -d -m 0750 -o crowdlens -g crowdlens /app/artifacts
 

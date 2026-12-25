@@ -1,15 +1,17 @@
 """The read-only boundary, judged by what a target server actually received."""
 import asyncio
+import hashlib
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
+from urllib.parse import urlencode
 from uuid import uuid4
 
 import pytest
 from backend.app.agent.runtime import run_persona_session
 from backend.app.appintel.explorer import discover_application
-from backend.app.browser.capabilities import authorized_reads, graphql_read, read_scope
+from backend.app.browser.capabilities import authorized_reads, read_scope
 from backend.app.browser.guard import ReadGuard
 from backend.app.browser.network import ResourceJournal
 from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
@@ -17,6 +19,7 @@ from backend.app.db.models import AuditLog, DomainVerification, Environment
 from backend.app.db.session import get_admin_session
 from backend.app.personas.generator import generate_persona_population
 from backend.app.security.effects import state_change_signal
+from backend.app.security.graphql import body_reads
 from backend.app.security.policy_gate import PolicyContext, ProposedAction, evaluate_action
 from backend.app.verification.scope_preview import suggest
 from backend.tests.test_run_admission_integration import workspaces  # noqa: F401
@@ -121,18 +124,29 @@ def test_scope_boundaries():
                      "query A{a} #\rmutation B{b}", 'query A{a(x:"""\\""" """)} mutation B{b(x:""" """)}',
                      # Outside the grammar: servers may read it in their own way.
                      "} mutation B {b} {", 'query A{a(x:"open)} mutation B{b}', "query A{a} \u00e9mutation B{b}", "query A{a} \\mutation B{b}"):
-        assert not graphql_read(json.dumps({"query": document})), document
+        assert not body_reads(json.dumps({"query": document})), document
     for body in ('{"query":"mutation B{b}","query":"{a}"}', '{"query":"{a}","id":"deleteAll"}', '{"query":"{a}","documentId":"x"}', "[" * 60_000, b"\xff{}"):
-        assert not graphql_read(body), body[:60]
-    assert graphql_read(json.dumps({"operationName": "A", "variables": {"id": 1}, "query": """
+        assert not body_reads(body), body[:60]
+    assert body_reads(json.dumps({"operationName": "A", "variables": {"id": 1}, "query": """
         # A real client sends all of this: "quotes", 'marks' and {braces} in a comment.
         query A($id: ID!, $page: Page = {size: 10, sort: ["name"]}) @cached(ttl: -1.5) { item(id: $id, page: $page, note: "") { ...Card ... on Book { mutation } } }
         fragment Card on Item { title(style: \"\"\"a \"quoted\" word\"\"\") subscription }"""}))
+    # A stored operation may be named only by the hash of the document that comes with it.
+    stored = lambda document: {"persistedQuery": {"version": 1, "sha256Hash": hashlib.sha256(document.encode()).hexdigest()}}  # noqa: E731
+    assert body_reads(json.dumps({"query": "{ a }", "extensions": stored("{ a }")}))
+    for document, named in (("", "mutation { b }"), (" # nothing", "mutation { b }"), ("query A", "mutation { b }"), ("{ a }", "mutation { b }")):
+        assert not body_reads(json.dumps({"query": document, "extensions": stored(named)})), document
+        assert not body_reads(json.dumps({"extensions": stored(named)}))
+        address = ORIGIN + "/graphql?" + urlencode({"query": document, "extensions": json.dumps(stored(named))})
+        assert state_change_signal(address) == "query" and scope.refusal(address, "GET", "fetch") == "state_change"
+    assert state_change_signal(ORIGIN + "/graphql?" + urlencode({"extensions": json.dumps(stored("mutation { b }"))})) == "query"
+    assert state_change_signal(ORIGIN + "/graphql?" + urlencode({"query": "{ a }", "extensions": json.dumps(stored("{ a }"))})) is None
     assert state_change_signal(ORIGIN + "/graphql?query=mutation%20B%7Bb%7D") == "query"
+    assert state_change_signal(ORIGIN + "/graphql?" + urlencode({"query": '{ note(text: "mutation {") }'})) is None
     assert state_change_signal(ORIGIN + "/search?query=mutation") is None
     assert state_change_signal(ORIGIN + "/profile?code=1&action=delete") == "query", "a harmless part hides nothing"
-    assert not graphql_read(json.dumps([{"query": "{ a }"}, {"query": "mutation { b }"}]))
-    assert graphql_read(json.dumps({"query": '{ note(text: "mutation { x }") } # mutation'}))
+    assert not body_reads(json.dumps([{"query": "{ a }"}, {"query": "mutation { b }"}]))
+    assert body_reads(json.dumps({"query": '{ note(text: "mutation { x }") } # mutation'}))
     assert scope.refusal(ORIGIN + "/api", "POST", "fetch", json.dumps({"query": "{ a }"})) == "state_change"
     for bad in ({"asset_hosts": ["*.shop.test"]}, {"asset_hosts": ["10.0.0.1"]}, {"prefixes": ["/a/../b"]}, {"other": []},
                 {"exclusions": ["/"]}):

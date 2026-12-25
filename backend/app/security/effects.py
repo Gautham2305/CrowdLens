@@ -10,6 +10,8 @@ import unicodedata
 from functools import lru_cache
 from urllib.parse import parse_qsl, unquote, urlsplit
 
+from backend.app.security.graphql import address_hides_change
+
 # Folded to lower case without accents. A first word or a one or two word segment decides, so
 # /articles/how-to-delete-old-files stays readable while /files/7/delete does not.
 VERBS = frozenset("""
@@ -80,12 +82,12 @@ def state_change_signal(url: str, resource_type: str = "document") -> str | None
         verbs = ACTIONS if any(map(_is_identifier, records)) else FOLDED_VERBS
         if any(_is_verb(segment, verbs) for segment in segments):
             return "path"
-    single_use = False
-    for key, value in parse_qsl(parts.query, keep_blank_values=True):
+    single_use, parameters = False, parse_qsl(parts.query, keep_blank_values=True)
+    if address_hides_change(parameters):
+        return "query"
+    for key, value in parameters:
         name = "".join(_words(key))
         if name in ACTIONS or (name in SELECTORS and _is_verb(value, ACTIONS)):
-            return "query"
-        if name == "query" and "mutation" in value and "{" in value:
             return "query"
         single_use = single_use or (resource_type == "document" and name in SINGLE_USE)
     return "single_use" if single_use else None

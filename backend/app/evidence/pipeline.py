@@ -132,8 +132,8 @@ def defect_signature(group: list[CandidateFinding]) -> str:
 def occurrence(candidate: CandidateFinding, secrets: tuple[str, ...]) -> dict[str, Any]:
     detail = candidate.evidence_detail
     recipe = detail.get("recipe") or {}
-    row = {"url": redact_evidence_url(candidate.url, secrets), "selector": detail.get("selector"), "viewport": detail.get("viewport"),
-           "state": " > ".join(step["name"] for step in recipe.get("steps", [])) or detail.get("disclosure"),
+    row = {"url": redact_evidence_url(candidate.url, secrets), "selector": detail.get("selector") or (detail.get("trigger") or {}).get("css"),
+           "viewport": detail.get("viewport"), "state": " > ".join(step["name"] for step in recipe.get("steps", [])) or detail.get("disclosure"),
            "persona": None if candidate.persona_id.startswith("detector:") else candidate.persona_name}
     return redact_evidence({key: value for key, value in row.items() if value}, secrets)
 

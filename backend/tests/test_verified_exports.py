@@ -179,16 +179,21 @@ async def test_phone_overflow_dead_buttons_beside_fields_and_shared_covers_are_r
     bar = "<div style='position:fixed;inset:0 0 auto 0;height:90px;background:#123;color:#fff'>News</div>"
     site.pages["/bar"] = page(f"{bar}<a id=one href=/ style='position:fixed;top:20px;left:10px;z-index:-1'>First link</a>"
                               "<a id=two href=/ style='position:fixed;top:20px;left:160px;z-index:-1'>Second link</a>")
+    # The panel hangs out of its wrapper and covers a slot inside the wrapper and a link after it.
+    site.pages["/panel"] = page("<div style='position:relative'><a id=slot href=/ style='display:inline-block;padding:14px 20px'>09:00</a><div style='position:absolute;"
+                                "left:0;top:0;width:260px;height:110px;background:#123;color:#fff'>Opening hours</div></div><p><a id=after href=/>Permalink</a></p>"
+                                "<div style='height:120px'></div><button id=boom onclick='missing.call()' style='height:40px'>Annual billing</button>")
     try:
         with authorized_reads(whole_site()):
-            labels, _, _ = await assembled(["/", "/bar"], tmp_path, engines=("responsive", "functional"),
+            labels, _, _ = await assembled(["/", "/bar", "/panel"], tmp_path, engines=("responsive", "functional"),
                                            policy=PolicyContext("observe", {"127.0.0.1:8765"}, set(), False, False))
     finally:
         await get_browser_pool().shutdown()
     by_cause = {}
     for finding, label, _ in labels:
-        by_cause.setdefault(finding.metrics.get("root_cause"), []).append((label["disposition"], len(finding.affected["occurrences"])))
+        by_cause.setdefault(finding.metrics.get("root_cause"), []).append((label["disposition"], len(finding.affected["occurrences"]), finding.affected["occurrences"]))
     assert set(by_cause) >= {"horizontal_overflow", "unresponsive_control", "control_occluded"}, by_cause
     assert [row[0] for row in by_cause["horizontal_overflow"]] == ["confirmed_defect"], by_cause
     assert [row[0] for row in by_cause["unresponsive_control"]] == ["confirmed_defect"], by_cause
-    assert len(by_cause["control_occluded"]) == 1 and by_cause["control_occluded"][0][1] >= 2, by_cause
+    assert len(by_cause["control_occluded"]) == 2 and min(row[1] for row in by_cause["control_occluded"]) >= 2, by_cause
+    assert [[row["selector"] for row in found[2]] for found in by_cause["uncaught_exception"]] == [["#boom"]], by_cause

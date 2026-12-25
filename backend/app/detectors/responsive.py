@@ -95,7 +95,10 @@ async (expectedVw) => {
             || up.matches('img,video,canvas,svg,iframe'))) return true;
       } return false; });
     let holder = over || covered[0][2];
-    while (holder.parentElement && !holder.parentElement.contains(el)) holder = holder.parentElement;
+    // Name the whole bar and not one of its buttons, but never a wrapper that does not itself reach the covered control.
+    const [px, py] = (covered.find(([, , hit]) => hit === holder) || covered[0]).slice(0, 2);
+    const reaches = node => { const b = node.getBoundingClientRect(); return b.left <= px && px <= b.right && b.top <= py && py <= b.bottom; };
+    while (holder.parentElement && !holder.parentElement.contains(el) && reaches(holder.parentElement)) holder = holder.parentElement;
     const position = [holder, over].filter(Boolean).map(node => getComputedStyle(node).position).find(p => ['fixed', 'sticky', 'absolute'].includes(p)) || 'static';
     const dialog = holder.closest('dialog,[role=dialog],[aria-modal=true]') || holder.querySelector('dialog,[role=dialog],[aria-modal=true]');
     const label = node => (node.innerText || node.getAttribute('aria-label') || node.id || node.tagName).trim().replace(/\s+/g, ' ').slice(0, 50);

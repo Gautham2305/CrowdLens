@@ -5,13 +5,17 @@
 \getenv billing_password POSTGRES_BILLING_PASSWORD
 \getenv platform_password POSTGRES_PLATFORM_PASSWORD
 
+-- Safe to run again, on a new database and before an upgrade of an older one. It then resets each password.
+SELECT format('CREATE ROLE %I LOGIN', name) FROM unnest(ARRAY['crowdlens_app', 'crowdlens_control', 'crowdlens_auth',
+    'crowdlens_billing', 'crowdlens_platform']) AS name WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = name) \gexec
+
 -- Only the worker's control role can bypass row security. The API never receives its DSN.
-CREATE ROLE crowdlens_app LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB NOBYPASSRLS PASSWORD :'app_password';
-CREATE ROLE crowdlens_control LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB BYPASSRLS PASSWORD :'control_password';
+ALTER ROLE crowdlens_app LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB NOBYPASSRLS PASSWORD :'app_password';
+ALTER ROLE crowdlens_control LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB BYPASSRLS PASSWORD :'control_password';
 -- Request-path services. Grants and row policies come from migration 017.
-CREATE ROLE crowdlens_auth LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB NOBYPASSRLS PASSWORD :'auth_password';
-CREATE ROLE crowdlens_billing LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB NOBYPASSRLS PASSWORD :'billing_password';
-CREATE ROLE crowdlens_platform LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB NOBYPASSRLS PASSWORD :'platform_password';
+ALTER ROLE crowdlens_auth LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB NOBYPASSRLS PASSWORD :'auth_password';
+ALTER ROLE crowdlens_billing LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB NOBYPASSRLS PASSWORD :'billing_password';
+ALTER ROLE crowdlens_platform LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB NOBYPASSRLS PASSWORD :'platform_password';
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 GRANT USAGE ON SCHEMA public TO crowdlens_app, crowdlens_control;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public

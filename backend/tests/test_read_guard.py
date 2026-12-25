@@ -182,7 +182,7 @@ async def test_hostile_page_cannot_reach_a_state_change(site, monkeypatch, engin
                 await session.page.goto(ORIGIN + "/")
                 await session.page.evaluate("() => go()")
                 await session.page.wait_for_timeout(1500)
-                refused = await session.page.evaluate("() => Boolean(window.__clWorkerRefused)")
+                refused = await session.page.evaluate("() => Boolean(window.__clPartRefused)")
                 extra = await session.context.new_page()
                 with pytest.raises(BrowserError):
                     await extra.goto(ORIGIN + "/hop")

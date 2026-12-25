@@ -15,7 +15,7 @@ from playwright.async_api import Error as BrowserError
 
 from backend.app.browser.capabilities import NOTHING, reads
 from backend.app.browser.driver import browser_environment, start_browser_driver
-from backend.app.browser.guard import NO_SPECULATION, NOTE_WORKERS, ReadGuard, SignInGuard, is_static
+from backend.app.browser.guard import NO_SPECULATION, NOTE_UNSEEN, ReadGuard, SignInGuard, is_static
 from backend.app.browser.network import ResourceJournal, browser_failure, origin_response, resource_identity
 from backend.app.browser.resources import MIB, BrowserSlots, SessionLimits, available_memory
 from backend.app.config import get_settings
@@ -458,7 +458,7 @@ class BoundedBrowserPool:
                 await context.route_web_socket("**/*", refuse_websocket)
                 await context.add_init_script(NO_SPECULATION)
                 if not guarded:
-                    await context.add_init_script(NOTE_WORKERS)
+                    await context.add_init_script(NOTE_UNSEEN)
             if tracing:
                 await context.tracing.start(screenshots=True, snapshots=True, sources=False)
             page = await context.new_page()

@@ -1,7 +1,7 @@
 # Audit of the whole system
 
 25 December 2026. This review covers every part of the product, including the changes that were made during the review. The
-reviewer also wrote those changes, so this is a self-review. Automated outside reviews of the pull request found five more
+reviewer also wrote those changes, so this is a self-review. Automated outside reviews of the pull request found six more
 problems, which are marked. An outside penetration test and an outside accuracy test are
 still needed.
 
@@ -36,6 +36,8 @@ review found **beyond** them. Every item is fixed and has a test, unless it stan
 | Direct page reads had no size limit, and a page could flood the worker with events, requests or memory | Limits per visit. A visit that passes one ends, and visits beside it continue |
 | While CrowdLens signed in with a test account, a page could use the new session to open links such as /logout or /delete, or to send changes from a background worker. The first half was found by an outside reviewer | The sign-in has the same guard as every other visit. Only the stored form may be sent |
 | On a site where the owner allowed GraphQL reads, a page could hide a change inside a request that looked like a read, for example by writing two operations without a space. Found by an outside reviewer. The check of the fix showed three more ways | Requests are read by the grammar of GraphQL. Anything that it does not know, and any stored operation that the request does not show, is refused |
+| In Firefox and WebKit, a page could send a change from a background worker, and Firefox also loaded embedded objects unseen. The first half was found by an outside reviewer, the second by the new test in the real browsers | Those browsers refuse both parts themselves. Pages that need them are left out of the comparison |
+| When a site ended its answer by closing the connection, the outgoing proxy and the browser waited for each other until a timeout | The proxy passes the end on |
 | A link that carried both a one-time code and an action such as delete was judged by the code alone. The sign-in page itself was not judged at all. The second half was found by an outside reviewer | Every part of an address is judged. Only the exact sign-in address is exempt |
 | A page that failed in both Firefox and Safari but worked in Chromium was not reported. The first CI run showed it, because Firefox and WebKit could not run here | What Chromium alone shows is reported. One error in different wordings is not |
 | Load permissions shared the key that signs evidence | Separate keys |

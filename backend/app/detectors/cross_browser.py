@@ -32,7 +32,7 @@ GEOMETRY_JS = """() => {
     return {key: key + '|' + order, name, kind, shown: box.width > 0 && box.height > 0 && getComputedStyle(el).visibility === 'visible',
       left: box.left / width, width: box.width / width, height: box.height};
   }).filter(row => row.name);
-  return {rows, worker_refused: Boolean(window.__clWorkerRefused), scrolls_sideways: document.documentElement.scrollWidth > width + 2};
+  return {rows, part_refused: Boolean(window.__clPartRefused), scrolls_sideways: document.documentElement.scrollWidth > width + 2};
 }"""
 
 
@@ -129,7 +129,7 @@ async def run_cross_browser_engine(
                             data["limited_routes"].append(state["url"])
                             continue
                         geometry = await session.page.evaluate(GEOMETRY_JS)
-                        if geometry["worker_refused"]:
+                        if geometry["part_refused"]:
                             data["limited_routes"].append(state["url"])
                             continue
                         data["states"][state_key(state)] = {

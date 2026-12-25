@@ -3,7 +3,8 @@
 Playwright's routing misses requests that belong to no tracked page load: redirects outside the first tab,
 shared workers, downloads, deferred fetches and sockets opened inside workers. A read-only Chromium session
 therefore owns its whole browser process and is also intercepted at browser level. Firefox and WebKit offer no
-such interception, so their pages get a rule that the browser itself enforces: they may start no worker.
+such interception, so their pages get a rule that the browser itself enforces: no workers, and in Firefox's case
+no <object> or <embed>, which load around page routing there.
 """
 from __future__ import annotations
 
@@ -24,10 +25,10 @@ REDIRECTS = frozenset({301, 302, 303, 307, 308})
 LOCAL = ("data:", "blob:", "about:")
 # Sockets carry writes that no request rule can see. Pages may add stricter policies but cannot lift this one.
 NO_SOCKETS = "connect-src http: https: data: blob:"
-NO_WORKERS = "worker-src 'none'"
-# A page that wanted a worker is not the page that a visitor of that browser sees, so nobody may compare it.
-NOTE_WORKERS = """addEventListener('securitypolicyviolation', event => {
-  if (event.effectiveDirective === 'worker-src') Object.defineProperty(window, '__clWorkerRefused', {value: true, configurable: true});
+NOTHING_UNSEEN = "worker-src 'none'; object-src 'none'"
+# A page that wanted one of these is not the page that a visitor of that browser sees, so nobody may compare it.
+NOTE_UNSEEN = """addEventListener('securitypolicyviolation', event => {
+  if (['worker-src', 'object-src'].includes(event.effectiveDirective)) Object.defineProperty(window, '__clPartRefused', {value: true, configurable: true});
 }, true);"""
 NO_SPECULATION = """(() => {
   const strip = root => { for (const node of root.querySelectorAll?.('script') || []) drop(node); };
@@ -132,7 +133,7 @@ class ReadGuard:
         # Policies add up. Local documents, such as about:blank or srcdoc, inherit those of the page that opened them.
         headers = {name: value for name, value in response.headers.items() if name.lower() != "speculation-rules"}
         own = headers.pop("content-security-policy", None)
-        headers["content-security-policy"] = ", ".join(filter(None, (own, NO_SOCKETS, NO_WORKERS)))
+        headers["content-security-policy"] = ", ".join(filter(None, (own, NO_SOCKETS, NOTHING_UNSEEN)))
         await route.fulfill(response=response, headers=headers)
         return None
 

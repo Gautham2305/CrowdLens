@@ -6,7 +6,7 @@ import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
-from urllib.parse import urlsplit
+from urllib.parse import urlparse, urlsplit
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
@@ -30,7 +30,7 @@ from backend.app.db.models import (
 from backend.app.orchestrator.admission import get_run_environment
 from backend.app.orchestrator.queue import parse_simple_cron_next
 from backend.app.orchestrator.webhooks import EVENTS, new_secret
-from backend.app.security.ssrf import SSRFBlockedError, validate_and_pin_url
+from backend.app.security.ssrf import SSRFBlockedError, destination_in_scope, validate_and_pin_url
 from backend.app.security.vault import compute_auth_context_hash, encrypt_extra_fields, encrypt_secret
 from backend.app.verification.service import (
     PROOF_LIFETIME,
@@ -95,8 +95,9 @@ class LoadAuthCreateRequest(BaseModel):
 class CredentialCreateRequest(BaseModel):
     alias: str = Field(min_length=1, max_length=64)
     login_url: str | None = None
-    username: str = Field(min_length=1)
-    password: str = Field(min_length=1)
+    username: str = Field(min_length=1, max_length=320)
+    # A shorter one could not be told apart from ordinary text when evidence is cleaned.
+    password: str = Field(min_length=6, max_length=1024)
     extra_fields: dict[str, str] = Field(default_factory=dict)
 
 
@@ -527,7 +528,8 @@ async def list_credentials(
     db: AsyncSession = TENANT_DB,
 ) -> list[dict[str, Any]]:
     rows = (
-        await db.execute(select(CredentialSet).where(CredentialSet.environment_id == env_id))
+        await db.execute(select(CredentialSet).where(CredentialSet.environment_id == env_id)
+                         .order_by(CredentialSet.created_at.desc(), CredentialSet.id))
     ).scalars().all()
     # NEVER return decrypted secrets in API responses
     return [
@@ -554,12 +556,16 @@ async def create_credential(
         raise HTTPException(status_code=404, detail="Environment not found")
     if not await has_current_authority(db, env):
         raise HTTPException(status_code=403, detail="Verify domain ownership before storing authenticated credentials.")
+    login_url = (body.login_url or "").strip() or None
+    if login_url and (not destination_in_scope(login_url, {urlparse(env.base_url).netloc.lower()})
+                      or urlparse(login_url).scheme != urlparse(env.base_url).scheme):
+        raise HTTPException(status_code=422, detail=f"The sign-in page must be on {urlparse(env.base_url).netloc}, because ownership is proven only for that host.")
 
     cred = CredentialSet(
         org_id=auth.org.id,
         environment_id=env.id,
         alias=body.alias.strip(),
-        login_url=body.login_url,
+        login_url=login_url,
         username_ciphertext=encrypt_secret(auth.org.id, body.username),
         password_ciphertext=encrypt_secret(auth.org.id, body.password),
         extra_fields_ciphertext=encrypt_extra_fields(auth.org.id, body.extra_fields) if body.extra_fields else None,

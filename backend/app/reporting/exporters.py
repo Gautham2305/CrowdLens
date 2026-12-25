@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import re
 import xml.etree.ElementTree as ET
 from typing import Any
 
@@ -31,11 +32,21 @@ def _disposition(finding: dict[str, Any]) -> str:
                                finding.get("evidence_refs"))
 
 
-def generate_playwright_spec(findings: list[dict[str, Any]]) -> str:
-    return regression_spec([row for row in findings if _disposition(row) == "confirmed_defect"])
+def export_problem(run: dict[str, Any]) -> str | None:
+    """Why an empty export of this run is not a clean result. A build that reads the file has to stop on it."""
+    if run["status"] != "completed":
+        return f"This run {'failed' if run['status'] == 'failed' else 'was stopped'} before it finished. Its list of defects is not complete."
+    if not run["manifest_verified"]:
+        return "The stored evidence of this run does not match its signature, so no finding counts as confirmed."
+    return None
 
 
-def generate_sarif_report(run_id: str, entry_url: str, findings: list[dict[str, Any]]) -> dict[str, Any]:
+def generate_playwright_spec(findings: list[dict[str, Any]], problem: str | None = None) -> str:
+    spec = regression_spec([row for row in findings if _disposition(row) == "confirmed_defect"])
+    return spec + f'\ntest("The CrowdLens run is valid", () => {{ throw new Error({json.dumps(problem)}); }});\n' if problem else spec
+
+
+def generate_sarif_report(run_id: str, entry_url: str, findings: list[dict[str, Any]], problem: str | None = None) -> dict[str, Any]:
     """Emit SARIF 2.1.0 compatible with GitHub Code Scanning / CI tools."""
     sev_to_level = {"critical": "error", "high": "error", "medium": "warning", "low": "note", "info": "note"}
     rules: list[dict[str, Any]] = []
@@ -79,6 +90,8 @@ def generate_sarif_report(run_id: str, entry_url: str, findings: list[dict[str, 
         "runs": [
             {
                 "tool": {"driver": {"name": "CrowdLens", "version": "0.1.0", "rules": rules}},
+                "invocations": [{"executionSuccessful": not problem, **({"toolExecutionNotifications": [
+                    {"level": "error", "message": {"text": problem}}]} if problem else {})}],
                 "results": results,
                 "properties": {"run_id": run_id},
             }
@@ -86,11 +99,17 @@ def generate_sarif_report(run_id: str, entry_url: str, findings: list[dict[str, 
     }
 
 
-def generate_junit_xml(run_id: str, findings: list[dict[str, Any]]) -> str:
+# XML 1.0 cannot hold these characters, not even escaped.
+_NOT_XML = re.compile("[^\t\n\r\u0020-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
+
+
+def generate_junit_xml(run_id: str, findings: list[dict[str, Any]], problem: str | None = None) -> str:
     failures = sum(_disposition(f) == "confirmed_defect" for f in findings)
-    suite = ET.Element("testsuite", name=f"CrowdLens Run {run_id}", tests=str(max(1, len(findings))),
+    suite = ET.Element("testsuite", name=f"CrowdLens Run {run_id}", tests=str(max(1, len(findings) + bool(problem))), errors=str(int(bool(problem))),
                        failures=str(failures), skipped=str(len(findings) - failures))
-    if not findings:
+    if problem:
+        ET.SubElement(ET.SubElement(suite, "testcase", classname="crowdlens.audit", name="run_is_valid"), "error", message=problem)
+    elif not findings:
         ET.SubElement(suite, "testcase", classname="crowdlens.audit", name="no_findings_reported")
     for f in findings:
         tc = ET.SubElement(suite, "testcase", classname=f"crowdlens.{f['engine']}", name=f["title"][:120])
@@ -99,6 +118,8 @@ def generate_junit_xml(run_id: str, findings: list[dict[str, Any]]) -> str:
             ET.SubElement(tc, "failure", message=f["summary"][:240], type=f["severity"])
         else:
             ET.SubElement(tc, "skipped", message=status)
+    for node in suite.iter():
+        node.attrib = {key: _NOT_XML.sub("\ufffd", value) for key, value in node.attrib.items()}
     return ET.tostring(suite, encoding="unicode")
 
 
@@ -140,9 +161,10 @@ def generate_standalone_html_report(
     findings: list[dict[str, Any]],
     journey_analytics: dict[str, Any],
     pictures: dict[str, bytes] | None = None,
+    problem: str | None = None,
 ) -> str:
     return standalone_report(run_meta=run_meta, app_brief=app_brief, coverage_map=coverage_map, findings=findings,
-                             journey_analytics=journey_analytics, disposition=_disposition, pictures=pictures)
+                             journey_analytics=journey_analytics, disposition=_disposition, pictures=pictures, problem=problem)
 
 
 async def render_pdf_report(html_content: str) -> bytes:

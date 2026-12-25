@@ -31,6 +31,8 @@ async def test_worker_separates_independent_goal_from_private_completion_conditi
     monkeypatch.setattr(type(settings), "unified_intelligence", property(lambda _: True))
     monkeypatch.setattr(settings, "isolate_target_processes", True)
     monkeypatch.setattr(settings, "max_concurrent_browsers", 1)
+    # Earlier tests share this database and its month. The budget is not what this test is about.
+    monkeypatch.setattr(settings, "max_experiment_budget_usd", 1000.0)
     reset_engines()
     await isolation_probe()
     entry = "http://127.0.0.1:8765/affected"

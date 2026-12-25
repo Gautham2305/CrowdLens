@@ -4,7 +4,7 @@ import React from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { AppShell } from "@/components/AppShell";
-import { Ready } from "@/components/ui";
+import { Notice, Ready } from "@/components/ui";
 import { when } from "@/lib/format";
 import { useResource } from "@/lib/hooks";
 import { type RunDetail, runStatus } from "@/lib/runs";
@@ -28,6 +28,17 @@ export function RunTabs({ runId, finished }: { runId: string; finished: boolean 
   );
 }
 
+/** Why a run failed and what happened to the credits. Older runs have no recorded reason. */
+export function StoppedNotice({ run }: { run: RunDetail }) {
+  if (run.status !== "failed") return null;
+  return (
+    <Notice tone="bad" className="mb-4">
+      {run.summary?.stopped_reason ?? "This run did not finish."}{" "}
+      {run.credits_settled ? "You paid only for personas that already had a result." : "You were not charged."}
+    </Notice>
+  );
+}
+
 /** Every page of one finished run: its title, its tabs, and the run itself. */
 export function RunFrame({ runId, title, actions, children }: {
   runId: string; title: string; actions?: React.ReactNode; children: (run: RunDetail, reload: () => Promise<void>) => React.ReactNode;
@@ -39,7 +50,8 @@ export function RunFrame({ runId, title, actions, children }: {
       <Ready of={run}>
         {(data) => (
           <>
-            {data.created_at && <p className="mb-4 text-sm text-[var(--text-secondary)]">{runStatus(data.status).label}, started {when(data.created_at)}</p>}
+            {data.created_at && <p className="mb-4 text-sm text-[var(--text-secondary)]">{runStatus(data.status).label}, started {when(data.created_at)}{data.summary?.signed_in_as ? `, signed in as “${data.summary.signed_in_as}”` : ""}</p>}
+            <StoppedNotice run={data} />
             {children(data, run.reload)}
           </>
         )}

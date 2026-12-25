@@ -30,18 +30,18 @@ export function Credentials({ env }: { env: EnvironmentInfo }) {
     return "Deleted.";
   });
   return (
-    <Panel title="Test accounts" description="Use an account made for testing. Personas never see the password, and it is removed from evidence.">
+    <Panel title="Test accounts" description="CrowdLens signs in once when a run starts, and every persona then sees your site as this account. Use an account made for testing.">
       {!env.is_verified ? <p className="text-sm text-[var(--text-secondary)]">Prove ownership before you store an account.</p> : (
         <>
           <Ready of={list} rows={1}>
-            {(rows) => !rows.length ? <p className="text-sm text-[var(--text-secondary)]">No test account stored.</p> : (
+            {(rows) => !rows.length ? <p className="text-sm text-[var(--text-secondary)]">No test account stored. Runs see your site as a visitor without an account.</p> : (
               <ul className="space-y-2">
                 {rows.map((row) => (
                   <li key={row.id} className="obs-subpanel flex items-center justify-between gap-2 p-3 text-sm">
-                    <span className="min-w-0 truncate">{row.alias}<span className="block text-xs text-[var(--text-muted)]">Added {when(row.created_at)}</span></span>
+                    <span className="min-w-0 truncate">{row.alias}{row.id === rows[0].id && rows.length > 1 && <span className="ml-2"><Badge tone="good">Used by runs</Badge></span>}<span className="block text-xs text-[var(--text-muted)]">Added {when(row.created_at)}</span></span>
                     {can("credential.manage") && (
                       <Confirm trigger="Delete" label={`Delete ${row.alias}`} title={`Delete ${row.alias}?`} confirm="Delete" busy={action.busy === row.id} onConfirm={() => remove(row.id)}>
-                        Runs that need this account can no longer sign in.
+                        {rows.length > 1 ? "Runs then sign in with the newest account that is left." : "Runs then see your site as a visitor without an account."}
                       </Confirm>
                     )}
                   </li>
@@ -52,9 +52,13 @@ export function Credentials({ env }: { env: EnvironmentInfo }) {
           {can("credential.manage") && (
             <form onSubmit={save} autoComplete="off" className="mt-4 space-y-3 border-t border-[var(--border-subtle)] pt-4">
               <Field label="Name"><input required maxLength={64} value={form.alias} onChange={set("alias")} placeholder="Staging customer" /></Field>
-              <Field label="Address of the sign-in page (optional)"><input type="url" value={form.login_url} onChange={set("login_url")} /></Field>
+              <Field label="Address of the sign-in page (if empty, the entry page)"><input type="url" value={form.login_url} onChange={set("login_url")} /></Field>
               <Field label="User name or email"><input required autoComplete="off" value={form.username} onChange={set("username")} /></Field>
-              <Field label="Password"><input required type="password" autoComplete="new-password" value={form.password} onChange={set("password")} /></Field>
+              <Field label="Password"><input required minLength={6} type="password" autoComplete="new-password" value={form.password} onChange={set("password")} /></Field>
+              <p className="text-xs text-[var(--text-muted)]">
+                The sign-in form is the only form that a read-only run sends. No AI model receives the password, and it is removed from evidence. The page must be on the same host as this environment.
+                Single sign-on, one-time codes and robot checks are not supported. If the sign-in fails, the run stops before any persona starts and costs nothing. Defect pictures are not taken in signed-in runs.
+              </p>
               <Button type="submit" busy={action.busy === "save"}>Store account</Button>
             </form>
           )}

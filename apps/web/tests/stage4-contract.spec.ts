@@ -100,3 +100,31 @@ test("2,000 findings retain filtering with a bounded first render", async ({ pag
   await expect(page.getByText("Fixture issue 1999")).toBeVisible();
   await expect(page.getByText("Fixture issue 40", { exact: true })).toHaveCount(0);
 });
+
+test("a customer who returns from the checkout sees each state of the payment", async ({ page }) => {
+  let state = "awaiting_payment";
+  await page.addInitScript(() => sessionStorage.setItem("crowdlens-checkout", "checkout-1"));
+  await page.route("**/api/billing/checkouts/checkout-1", (route) => route.fulfill({ json: { state } }));
+  const back = () => page.goto("/settings/billing?checkout=returned", { waitUntil: "domcontentloaded" });
+  await back();
+  await expect(page.getByText(/^Waiting for the payment provider/)).toBeVisible({ timeout: 35_000 });
+  await expect(page.getByText(/credits are ready/)).toHaveCount(0);
+  // The page finds out by itself.
+  state = "credited";
+  await expect(page.getByText("Paid. Your credits are ready to use.")).toBeVisible();
+  for (const [next, words] of [["paid_pending_credit", /do not have to pay again/], ["failed", /no credits were added. You can try again/], ["expired", /expired without a payment. Start a new one below/]] as const) {
+    state = next;
+    await back();
+    await expect(page.getByText(words)).toBeVisible();
+  }
+});
+
+test("a failed run says why and shows no step as done", async ({ page }) => {
+  const reason = "The entry page answered with HTTP 503, so no persona could start.";
+  await serveRun(page, "history-0", { ...runs[0], status: "failed", personas: [], sessions: [], credits_settled: 0, summary: { stopped_reason: reason } }, []);
+  for (const part of ["live", "report"]) {
+    await page.goto(`/runs/history-0/${part}`, { waitUntil: "domcontentloaded" });
+    await expect(page.getByText(`${reason} You were not charged.`)).toBeVisible({ timeout: 35_000 });
+    await expect(page.getByText(", done")).toHaveCount(0);
+  }
+});

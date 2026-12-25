@@ -30,6 +30,7 @@ from backend.app.perception.serializer import (
 )
 from backend.app.security.policy_gate import EnvironmentMode, PolicyContext, ProposedAction, evaluate_action
 from backend.app.security.redactor import redact_evidence_url, redact_text
+from backend.app.stops import RunStopped
 
 
 async def _observe_panel_witness(page, spec: BrowserSessionSpec) -> str | None:
@@ -256,6 +257,17 @@ def _deterministic_fallback_brief(states: list[dict[str, Any]], entry_url: str) 
         business_model="inferred_from_observed_flows",
         risk_areas=[r for s in states for r in s["understanding"].get("risk_areas", [])][:6],
     )
+
+
+def entry_problem(reason: str) -> str:
+    """Say what a customer can check. The recorded reason may quote the browser, so only its kind is used."""
+    if status := re.search(r"HTTP (\d{3})$", reason):
+        return f"The entry page answered with HTTP {status[1]}, so no persona could start."
+    if reason.startswith("Bot protection detected"):
+        return "The site showed a robot check instead of the entry page. Allow CrowdLens in your bot protection, or test a staging copy."
+    if reason.startswith("read_scope:"):
+        return "The pages that CrowdLens may read do not include the entry page."
+    return "The entry page did not open. Check that the address is public and that the site is running."
 
 
 async def discover_application(
@@ -616,7 +628,7 @@ async def discover_application(
 
     states_list = list(states_by_sig.values())
     if not states_list:
-        raise RuntimeError(f"Failed to load entry URL {entry_url}: {blocked_routes}")
+        raise RunStopped(entry_problem(blocked_routes[0]["reason"] if blocked_routes else ""))
 
     if not bounded and llm_gateway and llm_gateway.is_live_configured:
         summary_payload = [

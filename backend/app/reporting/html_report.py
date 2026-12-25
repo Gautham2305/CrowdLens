@@ -91,6 +91,8 @@ def report_limits(run: dict[str, Any]) -> list[str]:
         rows.append(f"{missed} possible defects were not independently checked, because this run reached its limit for checks.")
     if missing := (summary.get("cross_browser_meta") or {}).get("unavailable_engines"):
         rows.append(f"These browsers were not available: {', '.join(map(str, missing))}.")
+    if name := summary.get("signed_in_as"):
+        rows.append(f"Every visitor saw the site signed in as “{name}”. Lighthouse and load tests cannot sign in, so Lighthouse did not run.")
     if untested := cohort.get("untested_seats"):
         rows.append(f"{untested} of {cohort['seats']} simulated visitors did not run to a result. You are not charged for them.")
     if (summary.get("engine_execution") or {}).get("payments", {}).get("status") == "partial":
@@ -99,7 +101,8 @@ def report_limits(run: dict[str, Any]) -> list[str]:
 
 
 def standalone_report(*, run_meta: dict[str, Any], app_brief: dict[str, Any], coverage_map: list[dict[str, Any]], findings: list[dict[str, Any]],
-                      journey_analytics: dict[str, Any], disposition, pictures: dict[str, bytes] | None = None) -> str:
+                      journey_analytics: dict[str, Any], disposition, pictures: dict[str, bytes] | None = None,
+                      problem: str | None = None) -> str:
     groups: dict[str, list[dict[str, Any]]] = {key: [] for key, _, _ in SECTIONS}
     for finding in findings:
         groups[disposition(finding)].append(finding)
@@ -127,6 +130,7 @@ def standalone_report(*, run_meta: dict[str, Any], app_brief: dict[str, Any], co
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{name}: CrowdLens report</title><style>{STYLE}</style></head><body>
 <h1>{name}</h1><p class="note">{escape(str(app_brief.get("purpose") or ""))}</p>
+{f"<p><strong>This report is not a clean result.</strong> {escape(problem)}</p>" if problem else ""}
 <dl class="facts"><div><dt>Confirmed defects</dt><dd>{len(groups["confirmed_defect"])}</dd></div>
 <div><dt>Need your review</dt><dd>{len(groups["reproduced_candidate"]) + len(groups["unconfirmed_candidate"])}</dd></div>
 <div><dt>Journeys completed</dt><dd>{journey_analytics.get("completed_verified", 0)} of {total}</dd></div></dl>

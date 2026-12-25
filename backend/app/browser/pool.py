@@ -17,8 +17,9 @@ from backend.app.browser.capabilities import NOTHING, reads
 from backend.app.browser.driver import browser_environment, start_browser_driver
 from backend.app.browser.guard import NO_SPECULATION, ReadGuard, is_static
 from backend.app.browser.network import ResourceJournal, browser_failure, origin_response, resource_identity
-from backend.app.browser.resources import MIB, BrowserSlots, available_memory
+from backend.app.browser.resources import MIB, BrowserSlots, SessionLimits, available_memory
 from backend.app.config import get_settings
+from backend.app.security.effects import state_change_signal
 from backend.app.security.egress_proxy import EgressScopePolicy, get_global_egress_proxy, isolated_egress_proxy
 from backend.app.security.process_sandbox import PROXY_PORT, target_process_isolation_required
 from backend.app.security.redactor import observed_secrets, redact_evidence_url, redact_text
@@ -45,6 +46,10 @@ class BrowserSessionSpec:
     record_har: bool = True
     record_video: bool = True
     storage_state: dict[str, Any] | None = None
+    # The visit that submits the stored sign-in form. The executor names the page just before it presses.
+    sign_in: bool = False
+    submit_from: str | None = None
+    submissions_left: int = 0
     extra_secrets: tuple[str, ...] = ()
     # Armed by the trusted executor before an observed interactive event.
     action_documents: set[str] | None = None
@@ -121,22 +126,27 @@ class ManagedBrowserSession:
                                              "outcome": outcome, "resource_type": req.resource_type,
                                              "resource_id": resource_identity(res.url)})
 
-        self.page.on(
-            "console",
-            lambda msg: self.console_events.append(
-                {"type": msg.type, "text": redact_text(msg.text, self.spec.extra_secrets)}
-            ),
-        )
-        self.page.on("pageerror", lambda exc: self.page_errors.append(redact_text(str(exc), self.spec.extra_secrets)))
+        def said(message) -> None:
+            if self._limits.allow() and len(self.console_events) < KEPT_EVENTS:
+                self.console_events.append({"type": message.type, "text": redact_text(message.text[:MESSAGE], self.spec.extra_secrets)})
+
+        def threw(error) -> None:
+            if self._limits.allow() and len(self.page_errors) < KEPT_EVENTS:
+                self.page_errors.append(redact_text(str(error)[:MESSAGE], self.spec.extra_secrets))
+
+        self.page.on("console", said)
+        self.page.on("pageerror", threw)
         self.page.on("requestfailed", failed)
         self.page.on("response", response)
 
     _denied: dict[Any, str] = field(default_factory=dict, repr=False)
+    _limits: SessionLimits = field(default_factory=lambda: SessionLimits(lambda _: None), repr=False)
     _inflight: set[Any] = field(default_factory=set, repr=False)
     _activity: int = 0
 
 
 CLOSE_SECONDS = 15
+KEPT_EVENTS, MESSAGE = 2000, 20_000
 
 
 async def _finish(operation: Callable[[], Awaitable[Any]], seconds: float = CLOSE_SECONDS) -> bool:
@@ -258,15 +268,23 @@ class BoundedBrowserPool:
     @contextlib.asynccontextmanager
     async def open_session(self, spec: BrowserSessionSpec):
         """Acquire a concurrency slot and open an isolated, SSRF-proxied BrowserContext."""
+        from backend.app.browser.signin import account, restore_session_storage
+
+        # Before the slot, because a first or renewed sign-in needs a slot itself.
+        holder = account.get()
+        lent = await holder.state() if holder and holder.hosts & spec.allowed_primary_hosts else None
         await self._semaphore.acquire()
         self._open += 1
         session: ManagedBrowserSession | None = None
         browser_acquired = False
+        browser: Browser | None = None
+        private: Playwright | None = None
+        ending: set[asyncio.Task[Any]] = set()
         context: BrowserContext | None = None
         cleanup = contextlib.AsyncExitStack()
         temp_dir = Path(tempfile.mkdtemp(prefix=f"cl_sess_{spec.session_id[:8]}_"))
         isolated = target_process_isolation_required()
-        allow_raw_capture = get_settings().raw_evidence_media and not isolated and not spec.extra_secrets
+        allow_raw_capture = get_settings().raw_evidence_media and not isolated and not spec.extra_secrets and not lent and not spec.sign_in
         tracing = allow_raw_capture
         try:
             await self.check_memory_headroom()
@@ -283,7 +301,7 @@ class BoundedBrowserPool:
             guarded = spec.read_only and spec.engine == "chromium"
             if isolated:
                 proxy, proxy_socket = await cleanup.enter_async_context(isolated_egress_proxy(policy))
-                driver = await start_browser_driver(proxy_socket)
+                driver = private = await start_browser_driver(proxy_socket)
                 cleanup.push_async_callback(_finish, driver.stop)
                 browser = await self._launch(driver, spec.engine, isolated=True)
                 cleanup.push_async_callback(_finish, browser.close)
@@ -319,8 +337,8 @@ class BoundedBrowserPool:
             if video_dir:
                 ctx_kwargs["record_video_dir"] = video_dir
                 ctx_kwargs["record_video_size"] = spec.viewport
-            if spec.storage_state:
-                ctx_kwargs["storage_state"] = spec.storage_state
+            if spec.storage_state or lent:
+                ctx_kwargs["storage_state"] = spec.storage_state or (lent or {})["storage"]
 
             context = await browser.new_context(**ctx_kwargs)
             resources = ResourceJournal(spec.extra_secrets)
@@ -330,6 +348,17 @@ class BoundedBrowserPool:
                 resources.add(origin, "session", "policy_rejected", reason=f"limit_{limit}")
 
             policy.on_limit = note_limit
+
+            def end(reason: str) -> None:
+                note_limit(reason)
+                if private is not None:
+                    private.kill()  # type: ignore[attr-defined]
+                else:
+                    ending.add(asyncio.ensure_future(_finish(browser.close if guarded else context.close)))
+
+            limits = SessionLimits(end)
+            if private is not None:
+                ending.add(asyncio.create_task(limits.watch_memory(private.pid)))  # type: ignore[attr-defined]
             guard = ReadGuard(scope, policy.primary_hosts | policy.third_party_allowlist, resources)
             denied: dict[Any, str] = {}
             if guarded:
@@ -345,7 +374,29 @@ class BoundedBrowserPool:
                 await route.abort("aborted" if req.resource_type == "document" else "blockedbyclient")
 
             async def _route_guard(route: Any) -> None:
+                if not limits.allow():
+                    return
+                try:
+                    await _judge(route)
+                except BrowserError:
+                    # Thousands of requests can wait when a flooded browser ends. None of them is worth a log entry.
+                    if not limits.reached:
+                        raise
+
+            async def _judge(route: Any) -> None:
                 req = route.request
+                if spec.sign_in and req.method not in {"GET", "HEAD"}:
+                    # Only the stored form, only on the verified host, only right after the executor pressed.
+                    own = destination_in_scope(req.url, policy.primary_hosts)
+                    try:
+                        # The page that opens afterwards is an ordinary page and may change nothing.
+                        from_form = req.frame.url == spec.submit_from
+                    except BrowserError:
+                        from_form = False
+                    if not own or not from_form or not spec.submissions_left or state_change_signal(req.url):
+                        await refuse(route, "state_change" if own else "other_origin")
+                        return
+                    spec.submissions_left -= 1
                 if not spec.read_only:
                     web = req.url.lower().startswith(("http://", "https://"))
                     if web and policy.third_party_allowlist and not destination_in_scope(req.url, policy.primary_hosts) and (
@@ -385,8 +436,12 @@ class BoundedBrowserPool:
                 return (session.page if session is not None else page).main_frame
 
             await context.route("**/*", _route_guard)
-            if spec.read_only:
+            if lent and (script := restore_session_storage(lent)):
+                await context.add_init_script(script)
+            if spec.read_only or spec.sign_in:
                 async def refuse_websocket(websocket: Any) -> None:
+                    if not limits.allow():
+                        return
                     guard.deny(websocket.url, "GET", "websocket", "socket")
                     await websocket.close(code=1008, reason="Observe mode")
 
@@ -427,10 +482,13 @@ class BoundedBrowserPool:
                 har_path=har_path,
                 resources=resources,
                 _denied=denied,
+                _limits=limits,
             )
             await session.attach_observers()
             yield session
         finally:
+            for task in ending:
+                task.cancel()
             if session is not None and not session._closed:
                 session._closed = True
                 if session.cdp:

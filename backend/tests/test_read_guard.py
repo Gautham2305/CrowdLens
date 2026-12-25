@@ -54,9 +54,9 @@ def site():
             served.append(f"{self.command} {self.path}")
             self.rfile.read(int(self.headers.get("content-length") or 0))
             path = self.path.split("?")[0]
-            if path == "/hop":
+            if path in {"/hop", "/loop"}:
                 self.send_response(302)
-                self.send_header("Location", "/x/8/delete")
+                self.send_header("Location", "/x/8/delete" if path == "/hop" else f"/loop?{len(served)}")
                 self.end_headers()
                 return
             body = pages.get(path)

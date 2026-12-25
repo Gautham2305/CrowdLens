@@ -17,7 +17,7 @@ from backend.app.db.models import AgentSession, AppModel, CoverageItem, Finding,
 from backend.app.evidence.confirmation import certify, publication_v2, summary_v2
 from backend.app.evidence.native_review import apply_review
 from backend.app.evidence.store import evidence_store, manifest_state
-from backend.app.reporting.exporters import generate_standalone_html_report
+from backend.app.reporting.exporters import export_problem, generate_standalone_html_report
 from backend.app.reporting.html_report import report_limits
 
 
@@ -35,8 +35,8 @@ def signed_evidence_digests(run: Run, verified: bool) -> set[tuple[str, str]]:
     return {(item.get("kind"), item["sha256"]) for item in (run.manifest_json or {}).get("artifacts", [])} if verified else set()
 
 
-async def manifest(run: Run, org_id: uuid.UUID) -> tuple[bool, str]:
-    return await asyncio.to_thread(manifest_state, run.manifest_json, run.manifest_signature, org_id=str(org_id), run_id=str(run.id))
+async def manifest(run: Run, org_id: uuid.UUID, *, fresh: bool = False) -> tuple[bool, str]:
+    return await asyncio.to_thread(manifest_state, run.manifest_json, run.manifest_signature, org_id=str(org_id), run_id=str(run.id), fresh=fresh)
 
 
 _DISPOSITIONS = ("confirmed_defect", "reproduced_candidate", "unconfirmed_candidate", "advisory", "qualitative_observation",
@@ -75,7 +75,7 @@ async def run_detail(run_id: uuid.UUID, org_id: uuid.UUID, db: AsyncSession, fin
     cov = (await db.execute(select(CoverageItem).where(CoverageItem.run_id == run_id))).scalars().all()
     load_tests = (await db.execute(select(LoadTest).where(LoadTest.run_id == run_id))).scalars().all()
 
-    manifest_ok, manifest_msg = await manifest(run, org_id)
+    manifest_ok, manifest_msg = await manifest(run, org_id, fresh=findings_limit is None)
     signed_digests = signed_evidence_digests(run, manifest_ok)
     labels = {f.id: finding_labels(f, signed_digests) for f in findings}
     summary = summary_v2(run.summary_json)
@@ -143,6 +143,8 @@ async def run_detail(run_id: uuid.UUID, org_id: uuid.UUID, db: AsyncSession, fin
                 "measured_latency_ms": s.measured_latency_ms,
                 "step_count": s.step_count,
                 "abandonment_cause": s.abandonment_cause,
+                "termination": (s.memory_json or {}).get("termination"),
+                "ended_at": (s.memory_json or {}).get("ended_at"),
                 "trace_artifact_sha256": s.trace_artifact_sha256,
                 "har_artifact_sha256": s.har_artifact_sha256,
                 "video_artifact_sha256": s.video_artifact_sha256,
@@ -178,6 +180,7 @@ async def report_document(detail: dict[str, Any], org_id: uuid.UUID) -> str:
                 pictures[digest] = data
     return generate_standalone_html_report(
         pictures=pictures,
+        problem=export_problem(detail),
         run_meta=detail,
         app_brief=detail.get("app_brief") or {},
         coverage_map=detail.get("coverage_map") or [],

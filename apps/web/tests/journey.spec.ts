@@ -17,6 +17,8 @@ const SHOTS = process.env.E2E_SCREENSHOTS;
 let page: Page;
 let project = "";
 let run = "";
+let finding = "";
+let persona = "";
 const faults: string[] = [];
 
 async function signIn(target: Page, email: string, role = "user") {
@@ -145,7 +147,8 @@ test("a finding explains itself, and a decision about it is kept", async () => {
   await expect(page.getByText("Saved.")).toBeVisible();
   await page.reload();
   await expect(page.getByLabel("State")).toHaveValue("accepted");
-  await audit(page, page.url(), "finding");
+  finding = page.url();
+  await audit(page, finding, "finding");
 });
 
 test("a persona shows its steps and answers a question", async () => {
@@ -160,7 +163,8 @@ test("a persona shows its steps and answers a question", async () => {
   await expect(page.getByText("I opened the collection guide first.")).toBeVisible({ timeout: 40_000 });
   await expect(page.getByText("9 questions left for this run")).toBeVisible();
   await expect(page.getByRole("button", { name: "Step 99" })).toHaveCount(0);
-  await audit(page, page.url(), "persona");
+  persona = page.url();
+  await audit(page, persona, "persona");
 });
 
 test("reports download, and a worker makes the PDF", async () => {
@@ -296,7 +300,23 @@ test("a server error stays visible for every kind of change", async () => {
     ["/settings", async () => { await page.getByLabel(/^Days/).fill("40"); await panel("How long evidence is kept").getByRole("button", { name: "Save" }).click(); }],
     ["/settings", async () => { await page.getByLabel(/Send page content/).click(); }],
     ["/settings", press("Sign out on every device")],
+    ["/settings", async () => { await page.getByLabel("Email address of their Google account").fill("new@example.test"); await press("Create invitation")(); }],
     ["/settings/billing", press(/^Link account/)],
+    [`/projects/${project}`, async () => {
+      const form = panel("Test accounts");
+      await form.getByLabel("Name", { exact: true }).fill("Demo");
+      await form.getByLabel("User name or email").fill("demo@example.test");
+      await form.getByLabel("Password").fill("not-a-real-one");
+      await press("Store account")();
+    }],
+    [`/projects/${project}`, async () => { await panel("Webhooks").getByLabel(/^Address/).fill("https://hooks.example.com/x"); await panel("Webhooks").getByRole("checkbox").first().check(); await press("Add webhook")(); }],
+    [`/projects/${project}`, async () => {
+      await panel("Add an environment").getByLabel("Name").fill("Staging");
+      await panel("Add an environment").getByLabel("Address").fill("https://staging.example.com");
+      await press("Add environment")();
+    }],
+    [finding, async () => { await page.getByLabel("State").selectOption("open"); }],
+    [persona, async () => { await page.getByLabel("Question").fill("Why did you stop?"); await press("Ask")(); }],
     ["/dashboard", press("Sign out")],
   ];
   for (const [address, change] of changes) {
@@ -309,6 +329,12 @@ test("a server error stays visible for every kind of change", async () => {
     });
   }
   await page.unroute("**/api/**");
+  // Nothing changed behind the message.
+  await page.goto(finding);
+  await expect(page.getByLabel("State")).toHaveValue("accepted");
+  await page.goto(`/projects/${project}`);
+  await expect(panel("Test accounts").getByText("No test account stored")).toBeVisible();
+  await expect(panel("Webhooks").getByText("No webhook yet")).toBeVisible();
 });
 
 test("each role sees only what it may do, and the API refuses the rest", async () => {

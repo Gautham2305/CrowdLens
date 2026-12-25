@@ -9,7 +9,7 @@ import json
 import math
 import secrets
 import uuid
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
@@ -53,6 +53,7 @@ from backend.app.orchestrator.admission import admit_funded_run
 from backend.app.orchestrator.coordination import CoordinationMode
 from backend.app.orchestrator.queue import get_job_queue
 from backend.app.reporting.exporters import (
+    export_problem,
     generate_csv_export,
     generate_junit_xml,
     generate_playwright_spec,
@@ -486,20 +487,29 @@ async def export_run_report(
     detail = await _run_detail(run_id, auth.org.id, db, None)  # An export is never cut short.
     if detail["evidence_expired_at"]:
         raise HTTPException(status_code=410, detail="The evidence of this run has expired under the workspace's retention setting.")
+    if detail["status"] in {"queued", "running"}:
+        raise HTTPException(status_code=409, detail="The run has not finished.")
     env = (await db.execute(select(Environment).where(Environment.id == uuid.UUID(detail["environment_id"])))).scalar_one()
     entry_url = env.base_url
-    findings = detail["findings"]
+    findings, problem = detail["findings"], export_problem(detail)
 
     if fmt == "json":
+        steps = defaultdict(list)
+        for st in await db.scalars(select(AgentStep).where(AgentStep.run_id == run_id).order_by(AgentStep.session_id, AgentStep.step_index)):
+            payload, control = st.action_payload_json or {}, st.locator_bundle_json or {}
+            steps[str(st.session_id)].append({"url": st.url, "action": st.action_type, "key": payload.get("key"), "outcome": payload.get("observed_outcome"),
+                                              "target": " ".join(filter(None, (control.get("role"), control.get("name")))) or None})
+        for session in detail["sessions"]:
+            session["steps"] = steps[session["id"]]
         return Response(content=json.dumps(detail, indent=2), media_type="application/json")
     if fmt == "csv":
-        return PlainTextResponse(generate_csv_export(findings), media_type="text/csv")
+        return PlainTextResponse(generate_csv_export(findings), media_type="text/csv")  # Each row names its disposition.
     if fmt == "sarif":
-        return Response(content=json.dumps(generate_sarif_report(str(run_id), entry_url, findings), indent=2), media_type="application/sarif+json")
+        return Response(content=json.dumps(generate_sarif_report(str(run_id), entry_url, findings, problem), indent=2), media_type="application/sarif+json")
     if fmt == "junit":
-        return Response(content=generate_junit_xml(str(run_id), findings), media_type="application/xml")
+        return Response(content=generate_junit_xml(str(run_id), findings, problem), media_type="application/xml")
     if fmt == "playwright":
-        return PlainTextResponse(generate_playwright_spec(findings), media_type="text/typescript")
+        return PlainTextResponse(generate_playwright_spec(findings, problem), media_type="text/typescript")
     if fmt == "k6":
         lts = detail.get("load_tests") or []
         script = next((row["k6_script_text"] for row in lts if row["k6_script_text"]), None) or "// No load test was run."

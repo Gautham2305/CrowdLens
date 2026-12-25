@@ -67,6 +67,11 @@ class ObservedSecrets:
             if len(item) >= (8 if named else 20) and not item.isalpha() and not _PUBLIC_COOKIE.match(name) and len(self.values) < 400:
                 self.values[item] = None
 
+    def add_exact(self, value: str) -> None:
+        """Keep a value that CrowdLens itself put into a page."""
+        if len(value) >= 4:
+            self.values[value] = None
+
     def add_personal(self, kind: str, value: str) -> None:
         """Keep what a form already knew about a person. A name has no pattern, so its field is the only sign of it."""
         value = " ".join(value.split())

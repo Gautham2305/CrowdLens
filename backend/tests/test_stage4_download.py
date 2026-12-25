@@ -16,6 +16,7 @@ async def test_untrusted_title_stays_escaped_in_download(workspaces, monkeypatch
 
     async def seeded(*args):
         detail = await original(*args)
+        detail["status"] = "completed"
         detail["findings"] = [dict(title=title, summary="sample", category="functional", severity="unrated",
                                    provenance="observed", contract_version=2, disposition="unconfirmed_candidate",
                                    evidence_refs=[], metrics={})]

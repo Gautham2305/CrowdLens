@@ -61,6 +61,9 @@ export interface RunDetail {
   }>;
   findings_total?: number;
   summary?: {
+    /** Written for the customer. Only a failed run has one. */
+    stopped_reason?: string | null;
+    signed_in_as?: string | null;
     finding_counts?: { total: number | null };
     finding_verification?: Record<string, number | null>;
     journey_analytics?: {

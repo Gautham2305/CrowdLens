@@ -24,6 +24,7 @@ from backend.app.appintel.explorer import DiscoveryResult, discover_application,
 from backend.app.billing.ledger import settle_run_credits
 from backend.app.browser.pool import get_browser_pool
 from backend.app.browser.resources import BrowserCapacityError
+from backend.app.browser.signin import StoredAccount, account, forgets_account
 from backend.app.config import get_settings
 from backend.app.db.models import (
     AgentSession,
@@ -85,6 +86,7 @@ from backend.app.security.http_client import http_origin
 from backend.app.security.policy_gate import EnvironmentMode
 from backend.app.security.redactor import redact_evidence, redact_evidence_url, redact_session_memory
 from backend.app.security.vault import decrypt_secret
+from backend.app.stops import RunStopped
 from backend.app.verification.service import (
     has_current_authority,
     has_fresh_authority,
@@ -151,6 +153,7 @@ logger = logging.getLogger(__name__)
 DISCOVERY_SECONDS, SEAT_SECONDS, CHECK_SECONDS, VERIFY_SECONDS = 900, 1200, 600, 900
 
 
+@forgets_account
 async def execute_full_run(
     run_id: uuid.UUID,
     *,
@@ -185,11 +188,9 @@ async def execute_full_run(
             Environment.id == run_row.environment_id, Environment.org_id == run_row.org_id,
             Environment.project_id == run_row.project_id,
         ))).scalar_one()
-        cred_rows = (
-            await db.execute(select(CredentialSet).where(
-                CredentialSet.environment_id == env_row.id, CredentialSet.org_id == run_row.org_id,
-            ))
-        ).scalars().all()
+        stored = await db.scalar(select(CredentialSet).where(
+            CredentialSet.environment_id == env_row.id, CredentialSet.org_id == run_row.org_id,
+        ).order_by(CredentialSet.created_at.desc(), CredentialSet.id).limit(1))
 
         if run_row.org_id != org_id:
             raise RuntimeError("Execution does not match the admitted tenant.")
@@ -218,7 +219,7 @@ async def execute_full_run(
             raise RuntimeError("Environment authority changed before execution.")
 
         eligible = (lease is not None and unified and coordination_mode == "deterministic" and mode == "observe"
-                    and not cred_rows and not allowed_third_party
+                    and not allowed_third_party
                     and specified_objectives is None and isolated_agent_gateway is None and isolated_adviser_gateway is None
                     and not bind_observe_actions)
         if lease and lease.packet and not eligible:
@@ -232,15 +233,11 @@ async def execute_full_run(
         if env_row.observe_scope:
             scope["observe_scope"] = env_row.observe_scope
 
-        # Decrypt vault credentials strictly inside worker memory (never serialized to DB/logs/LLMs)
-        decrypted_creds: dict[str, dict[str, str]] = {}
-        auth_ctx_hash = "anonymous"
-        for cr in cred_rows:
-            decrypted_creds[cr.alias] = {
-                "username": decrypt_secret(org_id, cr.username_ciphertext),
-                "password": decrypt_secret(org_id, cr.password_ciphertext),
-            }
-            auth_ctx_hash = cr.auth_context_hash
+        if stored is not None and not is_verified:
+            raise RunStopped("Domain ownership is no longer proven, so the stored test account cannot be used.")
+        auth_ctx_hash = stored.auth_context_hash if stored else "anonymous"
+        if stored:
+            scope["account"] = f"{stored.id}:{auth_ctx_hash}"
 
         # Load isolated StateUnderstandingCache strictly matching (org, project, env, auth_ctx_hash)
         cache_rows = (
@@ -259,8 +256,7 @@ async def execute_full_run(
 
     if coordination_mode != "legacy" and mode != "observe":
         raise RuntimeError("Coverage follow-ups require Observe mode.")
-    extra_secrets = tuple(value for pair in decrypted_creds.values() for value in pair.values())
-    allow_media = settings.raw_evidence_media and not extra_secrets
+    allow_media = settings.raw_evidence_media and stored is None
     gw = llm_gateway_override or LLMGateway(use_configured_provider=not preview)
     budget_cap = settings.max_instant_audit_cost_usd if is_instant else settings.max_run_cost_usd
 
@@ -271,12 +267,20 @@ async def execute_full_run(
         else (parsed_entry.hostname or "")
     ).lower()
     allowed_primary_hosts = {primary_host, (parsed_entry.hostname or "").lower()}
+    if stored is not None:
+        # Signing in here, before any seat, means that a wrong password costs the customer nothing.
+        held = StoredAccount(
+            alias=stored.alias, login_url=stored.login_url or entry_url, entry_url=entry_url, run_id=run_id_str,
+            username=decrypt_secret(org_id, stored.username_ciphertext), password=decrypt_secret(org_id, stored.password_ciphertext),
+            hosts=frozenset(allowed_primary_hosts))
+        await held.state()
+        account.set(held)
 
     units = await asyncio.to_thread(lease.restore, scope, store) if lease and lease.packet else None
     resumed = units is not None
     await progress.publish(org_id, run_id, {"type": "phase", "phase": "discovery"})
     await bus.publish(run_id_str, {
-        "type": "phase", "phase": "discovery", "message": f"Exploring {redact_evidence_url(entry_url, extra_secrets)}",
+        "type": "phase", "phase": "discovery", "message": f"Exploring {redact_evidence_url(entry_url)}",
     })
 
     # 1. Shared Application Discovery & Intelligence
@@ -291,7 +295,6 @@ async def execute_full_run(
         auth_context_hash=auth_ctx_hash,
         intelligence_mode="observed" if specified_objectives is not None else "opus" if unified else "observed" if preview else (
             settings.application_intelligence if mode == "observe" else "legacy"),
-        extra_secrets=extra_secrets,
         budget_cap=budget_cap,
         quality_first=not settings.unified_intelligence and settings.quality_first_personas
         and settings.application_intelligence == "opus" and mode == "observe",
@@ -324,7 +327,7 @@ async def execute_full_run(
                             environment_id=env_id,
                             auth_context_hash=auth_ctx_hash,
                             state_signature=sig_only,
-                            understanding_json=redact_evidence(u_dict, extra_secrets),
+                            understanding_json=redact_evidence(u_dict),
                         )
                     )
             app_model_row = AppModel(
@@ -332,9 +335,9 @@ async def execute_full_run(
                 project_id=project_id,
                 environment_id=env_id,
                 version=1,
-                brief_json=redact_evidence(discovery.app_brief.model_dump(), extra_secrets),
-                graph_json=redact_evidence(discovery.app_model, extra_secrets),
-                fingerprint_json=redact_evidence(discovery.fingerprint, extra_secrets),
+                brief_json=redact_evidence(discovery.app_brief.model_dump()),
+                graph_json=redact_evidence(discovery.app_model),
+                fingerprint_json=redact_evidence(discovery.fingerprint),
             )
             db.add(app_model_row)
             await db.flush()
@@ -345,9 +348,9 @@ async def execute_full_run(
         run_id_str,
         {
             "type": "app_model",
-            "states": redact_evidence(discovery.app_model["states"], extra_secrets),
-            "edges": redact_evidence(discovery.app_model["edges"], extra_secrets),
-            "brief": redact_evidence(discovery.app_brief.model_dump(), extra_secrets),
+            "states": redact_evidence(discovery.app_model["states"]),
+            "edges": redact_evidence(discovery.app_model["edges"]),
+            "brief": redact_evidence(discovery.app_brief.model_dump()),
         },
     )
 
@@ -416,7 +419,7 @@ async def execute_full_run(
                         },
                         behavioral_profile_json=p.behavioral_profile.model_dump(),
                         domain_attributes_json=p.domain_attributes,
-                        mission_json=redact_evidence(p.mission.model_dump(), extra_secrets),
+                        mission_json=redact_evidence(p.mission.model_dump()),
                     )
                 )
 
@@ -454,10 +457,10 @@ async def execute_full_run(
                     "persona_name": p.name,
                     "step_index": step_rec.step_index,
                     "state_signature": step_rec.state_signature,
-                    "url": redact_evidence_url(step_rec.url, extra_secrets),
+                    "url": redact_evidence_url(step_rec.url),
                     "action_type": step_rec.action_type,
                     "frustration": step_rec.frustration_after,
-                    "think_aloud": redact_evidence(step_rec.think_aloud, extra_secrets),
+                    "think_aloud": redact_evidence(step_rec.think_aloud),
                     "klm_ms": step_rec.klm_ms,
                 },
             )
@@ -476,7 +479,6 @@ async def execute_full_run(
             allowed_third_party_hosts=allowed_third_party,
             payment_sandbox_verified=payment_sandbox_verified,
             live_payment_detected=live_payment_detected,
-            credentials=decrypted_creds,
             llm_gateway=isolated_agent_gateway or gw,
             cancel_check=_check_cancel,
             step_callback=_on_step,
@@ -503,8 +505,8 @@ async def execute_full_run(
             record = redact_evidence({
                 "session_id": o.session_id, "persona_id": o.persona_id, "status": o.status,
                 "outcome": o.outcome, "outcome_verified": o.outcome_verified, "step_count": len(o.steps),
-            }, extra_secrets)
-            record["memory"] = redact_session_memory(o.memory, extra_secrets)
+            })
+            record["memory"] = redact_session_memory(o.memory)
             checkpoint = await asyncio.to_thread(store.put_bytes, org_id=str(org_id), run_id=run_id_str, kind="journey_checkpoint_json", content_type="application/json",
                 data=json.dumps(record, sort_keys=True).encode(),
             )
@@ -540,7 +542,7 @@ async def execute_full_run(
                     run_id=run_id,
                     persona_id=uuid.UUID(o.persona_id),
                     status=o.status,
-                    outcome=redact_evidence(o.outcome, extra_secrets),
+                    outcome=redact_evidence(o.outcome),
                     outcome_verified=o.outcome_verified,
                     frustration_score=o.frustration_score,
                     modeled_human_ms=o.modeled_human_ms,
@@ -550,7 +552,7 @@ async def execute_full_run(
                     har_artifact_sha256=har_sha,
                     video_artifact_sha256=video_sha,
                     memory_json=record["memory"],
-                    abandonment_cause=redact_evidence(o.abandonment_cause, extra_secrets),
+                    abandonment_cause=redact_evidence(o.abandonment_cause),
                 )
             )
             await db.flush()
@@ -574,19 +576,19 @@ async def execute_full_run(
                         session_id=sess_uuid,
                         step_index=st.step_index,
                         state_signature=st.state_signature,
-                        url=redact_evidence_url(st.url, extra_secrets),
+                        url=redact_evidence_url(st.url),
                         action_type=st.action_type,
-                        action_payload_json=redact_evidence(st.action_payload, extra_secrets),
-                        locator_bundle_json=redact_evidence(st.locator_bundle, extra_secrets),
-                        policy_decision_json=redact_evidence(st.policy_decision, extra_secrets),
-                        think_aloud=redact_evidence(st.think_aloud, extra_secrets),
+                        action_payload_json=redact_evidence(st.action_payload),
+                        locator_bundle_json=redact_evidence(st.locator_bundle),
+                        policy_decision_json=redact_evidence(st.policy_decision),
+                        think_aloud=redact_evidence(st.think_aloud),
                         frustration_after=st.frustration_after,
                         klm_ms=st.klm_ms,
                         page_latency_ms=st.page_latency_ms,
                         is_mutating=st.is_mutating,
                         screenshot_sha256=shot_sha,
                         som_screenshot_sha256=som_sha,
-                        detectors_triggered=redact_evidence(st.detectors_triggered, extra_secrets),
+                        detectors_triggered=redact_evidence(st.detectors_triggered),
                     )
                 )
 
@@ -704,7 +706,7 @@ async def execute_full_run(
     all_candidates: list[CandidateFinding] = []
     discovery_states = discovery.app_model["states"]
     states_list = specialist_states(entry_url, discovery_states, agent_outcomes) if mode == "observe" else discovery_states
-    recipes = recipe_states(discovery.app_model.get("operators") or []) if mode == "observe" and not extra_secrets else []
+    recipes = recipe_states(discovery.app_model.get("operators") or []) if mode == "observe" else []
 
     functional_meta: dict[str, Any] = {}
     if cov_by_engine["functional"].status == "scheduled":
@@ -717,7 +719,7 @@ async def execute_full_run(
                 agent_outcomes=agent_outcomes,
                 mode=mode,
                 stats=stats,
-                policy=objective_policy if unified and not extra_secrets else None,
+                policy=objective_policy if unified else None,
                 recipes=recipes,
             )
             return findings, stats
@@ -729,7 +731,7 @@ async def execute_full_run(
     if cov_by_engine["usability"].status == "scheduled":
         usability_findings, journey_analytics = await measured_unit("usability", lambda: run_usability_engine(
             run_id=run_id_str, org_id=str(org_id), app_model=discovery.app_model, agent_outcomes=agent_outcomes,
-            llm_gateway=gw if grounded_intelligence and not extra_secrets else None,
+            llm_gateway=gw if grounded_intelligence else None,
         ))
         all_candidates.extend(usability_findings)
 
@@ -768,7 +770,8 @@ async def execute_full_run(
     if cov_by_engine["performance"].status == "scheduled":
         perf_findings, perf_meta = await measured_unit("performance", lambda: run_performance_engine(
             run_id=run_id_str, entry_url=entry_url, discovered_states=states_list,
-            include_external_checks=do_lighthouse, recipes=recipes,
+            # Lighthouse starts its own browser. Without the session it would grade the sign-in page.
+            include_external_checks=do_lighthouse and stored is None, recipes=recipes,
         ))
         all_candidates.extend(perf_findings)
 
@@ -907,7 +910,7 @@ async def execute_full_run(
     adviser = DeterministicAdviser()
     adviser_gateway = isolated_adviser_gateway or gw
     if coordination_mode == "sonnet" and adviser_gateway.is_live_configured:
-        adviser = SonnetAdviser(adviser_gateway, org_id=str(org_id), run_id=run_id_str, budget=budget_cap, secrets=extra_secrets)
+        adviser = SonnetAdviser(adviser_gateway, org_id=str(org_id), run_id=run_id_str, budget=budget_cap)
 
     async def inspect_objective(task: Objective, state: State) -> Inspection:
         if task.check == "links":
@@ -947,7 +950,6 @@ async def execute_full_run(
                 *tuple(State(row["url"], "Expanded interaction state", 1, row["selector"], ("responsive",))
                        for row in a11y_meta.get("interaction_states", []) if row["status"] == "observed")),
         trusted_origins={http_origin(entry_url)}, execute=inspect_objective, cancel=lambda: queue.is_run_cancelled(run_id),
-        extra_secrets=extra_secrets,
     )
     if coordination_mode == "sonnet" and not adviser_gateway.is_live_configured:
         coordination.fallback = "adviser_unavailable"
@@ -964,7 +966,7 @@ async def execute_full_run(
         stats: dict[str, int] = {}
         # Read when it is used: an owner who switches this off while a run works must not find a picture afterwards.
         async with get_tenant_session(org_id) as db:
-            pictures = bool(await db.scalar(select(Organization.evidence_pictures).where(Organization.id == org_id)))
+            pictures = stored is None and bool(await db.scalar(select(Organization.evidence_pictures).where(Organization.id == org_id)))
         findings, artifacts = await verify_and_assemble_findings(
             run_id=run_id_str,
             org_id=str(org_id),
@@ -978,7 +980,6 @@ async def execute_full_run(
             allow_media=allow_media,
             pictures=pictures,
             verify_browser_controls=fresh_browser,
-            extra_secrets=extra_secrets,
             stats=stats,
             routes_inspected=len({row["url"] for row in states_list}),
             journey_contexts=frozenset({page_context(entry_url)} | {
@@ -998,7 +999,7 @@ async def execute_full_run(
         verified_findings, finding_artifacts, verification_stats = await verify_candidates(fresh_browser=False)
         verification_stats["verification_timed_out"] = 1
 
-    coordination_report = redact_evidence(coordination.report(), extra_secrets)
+    coordination_report = redact_evidence(coordination.report())
     if coordination_mode != "legacy":
         artifact = await asyncio.to_thread(store.put_bytes, org_id=str(org_id), run_id=run_id_str, kind="coverage_json", content_type="application/json",
                                    data=json.dumps(coordination_report, sort_keys=True).encode())
@@ -1027,7 +1028,7 @@ async def execute_full_run(
     manifest_payload = {
         "run_id": run_id_str,
         "org_id": str(org_id),
-        "entry_url": redact_evidence_url(entry_url, extra_secrets),
+        "entry_url": redact_evidence_url(entry_url),
         "completed_at": datetime.now(UTC).isoformat(),
         "artifacts": [
             {"sha256": a.sha256, "kind": a.kind, "storage_key": a.storage_key, "byte_size": a.byte_size}
@@ -1158,6 +1159,7 @@ async def execute_full_run(
             "coordination": coordination_report,
             "finding_verification": verification_stats,
             "evidence_pictures": pictures,
+            "signed_in_as": stored.alias if stored else None,
             "objective_coverage": objective_coverage,
             "model_routing": [
                 {"session_id": session.session_id, "persona_id": session.persona_id,

@@ -106,7 +106,16 @@ async def start_browser_driver(proxy_socket: Path | None = None) -> Playwright:
                 process.kill()
                 await process.wait()
         raise
+    def kill() -> None:
+        """End the driver and, through its sandbox, every browser process that it started."""
+        process = getattr(client._transport, "_proc", None)
+        if process is not None and process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+
     driver.stop = stop
+    driver.kill = kill  # type: ignore[attr-defined]
+    driver.pid = client._transport._proc.pid  # type: ignore[attr-defined]
     # Playwright marks its connection closed when the process ends, whatever ended it.
     driver.running = lambda: client._connection._closed_error is None  # type: ignore[attr-defined]
     return driver

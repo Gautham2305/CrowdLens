@@ -25,6 +25,7 @@ from backend.app.orchestrator.admission import lock_job_run, release_run
 from backend.app.orchestrator.lease_guard import LeaseGuard
 from backend.app.orchestrator.recovery import KEY as UNITS_KEY
 from backend.app.security.egress_proxy import WorkerNetworkLease
+from backend.app.stops import INTERNAL, RunStopped
 
 _CRON_ALIASES = {
     "@hourly": "0 * * * *", "@daily": "0 0 * * *", "@midnight": "0 0 * * *",
@@ -227,7 +228,7 @@ class DurableJobQueue:
                 stmt = stmt.where(DurableJob.attempts == attempt)
             await db.execute(stmt.values(status="completed", lease_expires_at=None))
 
-    async def fail_job(self, job_id: uuid.UUID, error_msg: str, attempt: int) -> None:
+    async def fail_job(self, job_id: uuid.UUID, error_msg: str, attempt: int, told: str | None = None) -> None:
         async with get_admin_session() as db:
             res = await db.execute(select(DurableJob).where(
                 DurableJob.id == job_id, DurableJob.status == "running",
@@ -247,14 +248,15 @@ class DurableJobQueue:
                 job.status = "pending"
                 job.available_at = datetime.now(UTC) + timedelta(seconds=5 * job.attempts)
             elif job.attempts >= job.max_attempts or (run is not None and run.status != "queued"):
-                await self._mark_terminal_failure(db, job, error_msg, run=run)
+                await self._mark_terminal_failure(db, job, error_msg, run=run, told=told)
             else:
                 job.status = "pending"
                 job.available_at = datetime.now(UTC) + timedelta(seconds=5 * job.attempts)
             job.lease_expires_at = None
 
     @staticmethod
-    async def _mark_terminal_failure(db: AsyncSession, job: DurableJob, error_msg: str, *, run: Run | None = None) -> None:
+    async def _mark_terminal_failure(db: AsyncSession, job: DurableJob, error_msg: str, *, run: Run | None = None,
+                                     told: str | None = None) -> None:
         job.status = "failed"
         job.payload_json = {k: v for k, v in job.payload_json.items() if k != UNITS_KEY}
         job.last_error = error_msg[:2000]
@@ -268,6 +270,8 @@ class DurableJobQueue:
                 job.status = status
                 run.cancel_requested = True
                 await release_run(db, run, status=status)
+                if status == "failed":
+                    run.summary_json = {**(run.summary_json or {}), "stopped_reason": told or INTERNAL}
 
     async def request_run_cancellation(self, run_id: uuid.UUID, *, org_id: uuid.UUID) -> str:
         """Cancel inside the owning workspace. The caller has already resolved who owns the run."""
@@ -404,7 +408,8 @@ class DurableJobQueue:
                 frames = traceback.extract_tb(cause.__traceback__)
                 frame = next((frame for frame in reversed(frames) if "/backend/app/" in frame.filename.replace("\\", "/")), None)
                 location = f" in {Path(frame.filename).name}:{frame.lineno}" if frame else ""
-                await self.fail_job(job_id, f"Job execution failed ({type(cause).__name__}){location}.", job.attempts)
+                await self.fail_job(job_id, f"Job execution failed ({type(cause).__name__}){location}.", job.attempts,
+                                    str(cause) if isinstance(cause, RunStopped) else None)
             finally:
                 stop_ev.set()
                 if guard:

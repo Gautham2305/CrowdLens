@@ -255,16 +255,16 @@ def verify_run_manifest(
 _CHECKED: dict[str, float] = {}
 
 
-def manifest_state(manifest: dict[str, Any] | None, signature: str | None, *, org_id: str, run_id: str) -> tuple[bool, str]:
+def manifest_state(manifest: dict[str, Any] | None, signature: str | None, *, org_id: str, run_id: str, fresh: bool = False) -> tuple[bool, str]:
     """Verify a run's own manifest and every file it names. A success is reused briefly, because a page load asks several times.
 
-    A failure is never reused, and serving one artifact always checks its own bytes.
+    A failure is never reused. An export (`fresh`) and the serving of one artifact always read the bytes.
     """
     if not manifest or not signature or manifest.get("org_id") != org_id or manifest.get("run_id") != run_id:
         return False, "Pending"
     now, keep = time.monotonic(), get_settings().manifest_recheck_seconds
     key = hashlib.sha256(signature.encode() + json.dumps(manifest, sort_keys=True).encode()).hexdigest()
-    if _CHECKED.get(key, 0) > now:
+    if not fresh and _CHECKED.get(key, 0) > now:
         return verify_run_manifest(manifest, signature)
     ok, message = verify_run_manifest(manifest, signature, evidence_store())
     if ok and keep:

@@ -28,6 +28,7 @@ from backend.app.db.session import (
 )
 from backend.app.detectors.accessibility import _find_axe_script, install_axe
 from backend.app.llm.gateway import CassetteAdapter, LLMGateway
+from backend.app.llm.spending import _exposure
 from backend.app.orchestrator import runner
 from backend.app.orchestrator.queue import DurableJobQueue
 from backend.app.perception.serializer import capture_observation
@@ -208,6 +209,9 @@ async def test_independent_product_cohort(monkeypatch):
     monkeypatch.setattr(settings, "max_concurrent_browsers", 1)
     monkeypatch.setattr(settings, "max_experiment_budget_usd", 0.25)
     reset_engines()
+    async with get_admin_session() as db:  # What earlier tests of this month left behind does not count.
+        used = (await _exposure(db, uuid.uuid4(), uuid.uuid4())).global_micros
+    monkeypatch.setattr(settings, "max_experiment_budget_usd", 0.25 + used / 1_000_000)
     await isolation_probe()
     cohort = await exchange({"operation": "cohort"})
     if cohort["workload"]:

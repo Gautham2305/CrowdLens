@@ -4,7 +4,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { AppShell } from "@/components/AppShell";
-import { RunTabs } from "@/components/RunFrame";
+import { RunTabs, StoppedNotice } from "@/components/RunFrame";
 import { type GraphEdgeData, StateGraphCanvas, type StateNodeData } from "@/components/StateGraphCanvas";
 import { Badge, ButtonLink, Confirm, Empty, Notice, Panel, Ready } from "@/components/ui";
 import { post } from "@/lib/api";
@@ -85,7 +85,8 @@ function Live({ runId }: { runId: string }) {
             <div className="space-y-6">
               <StopResult error={cancel.error} notice={cancel.notice} />
               {!finished && <Notice tone="warn">{stream}</Notice>}
-              <Panel title={status.label} description={data.status === "queued" ? "The run starts when a worker is free. You can leave this page." : finished ? undefined : "You can leave this page. The run goes on."}>
+              <StoppedNotice run={data} />
+              {data.status !== "failed" && <Panel title={status.label} description={data.status === "queued" ? "The run starts when a worker is free. You can leave this page." : finished ? undefined : "You can leave this page. The run goes on."}>
                 <ol className="grid gap-2 sm:grid-cols-4">
                   {order.map((key, index) => (
                     <li key={key} aria-current={index === reached ? "step" : undefined} className={`border-t-2 pt-2 text-sm ${index < reached ? "border-[var(--good)]" : index === reached ? "border-[var(--accent)] font-medium" : "border-[var(--border-strong)] text-[var(--text-muted)]"}`}>
@@ -93,7 +94,7 @@ function Live({ runId }: { runId: string }) {
                     </li>
                   ))}
                 </ol>
-              </Panel>
+              </Panel>}
               <Panel title="Pages found">
                 {data.app_graph?.states?.length ? <StateGraphCanvas states={data.app_graph.states} edges={data.app_graph.edges ?? []} activeAgents={places} /> : <Empty title={finished ? "No page was recorded" : "No page yet"} />}
               </Panel>

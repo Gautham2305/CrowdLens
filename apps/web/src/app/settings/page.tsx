@@ -45,7 +45,7 @@ function ModelProcessing({ me, editable }: { me: AuthMe; editable: boolean }) {
   });
   return (
     <Panel title="Model processing"
-      description="Personas need a language model from Anthropic. It receives page text, addresses and, for difficult steps, a drawing of the layout with small pieces of the page. Email addresses, card numbers and values from forms are removed first.">
+      description="Personas need a language model from Anthropic. It receives page text, addresses and, for difficult steps, a drawing of the layout without its text or pictures. Email addresses, card numbers and values from forms are removed first.">
       <Check checked={on} disabled={!editable || !!action.busy} onChange={(event) => change(event.target.checked)} label="Send page content to the language model"
         hint="Without it no new run with personas can start. Earlier reports stay readable." />
       <Outcome of={action} />

@@ -8,7 +8,7 @@ For whoever continues this work. Update it with each push. What can be said abou
 | 4B Site understanding and goals | Done offline. Quality with real models unknown |
 | 4C Nine specialists | Done offline |
 | 4D Evidence and reports | Done |
-| 4E Operation | Done offline. Two images and two browsers need CI |
+| 4E Operation | Done. The four images are built, started and scanned in CI |
 | 4F Working frontend and browser tests | Done |
 | 5 Fresh audit | Done as a self-review, see [audit.md](audit.md) |
 | 6 Live validation | Prepared, **not run**. Needs an approved cost limit |

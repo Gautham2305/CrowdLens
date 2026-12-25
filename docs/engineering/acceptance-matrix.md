@@ -5,9 +5,9 @@ test that shows each result. `backend/tests/test_documentation.py` fails if a na
 
 Read it with these limits in mind:
 
-- Every proof here ran offline, with scripted model answers, disposable databases and test credentials.
+- Every proof here ran on a test machine or in CI, with scripted model answers, disposable databases and test credentials.
   No real model, payment provider, Google sign-in or deployed host took part.
-- The same author wrote the changes and the tests. Nobody else has reviewed them yet.
+- The same author wrote the changes and the tests. Automated reviewers read the pull request. No other person has yet.
 - "Still needs" names the proof that no offline test can give. A finding with an entry there is not closed.
 
 | | Count |
@@ -15,7 +15,7 @@ Read it with these limits in mind:
 | Findings with an offline proof | 129 of 131 |
 | Findings without one | 2: IND-07 is a decision, IND-11 cannot be recovered |
 | Criteria verified offline | 66 of 90 |
-| Criteria that need CI | 2 |
+| Criteria verified in CI | 2 |
 | Criteria that need a real service, a deployment or a person | 22 |
 
 ## Findings
@@ -44,7 +44,7 @@ Read it with these limits in mind:
 | SPE-01 | Every specialist replays recorded steps, so it also checks dialogs, tabs and wizards | `specialists_reach_states_that_have_no_address`<br>`exported_tests_fail_on_the_defect_and_pass_once_it_is_fixed` | blinded corpus |
 | SPE-02 | Prices are compared between pages on any site, without entering a card | `only_the_plan_that_contradicts_itself_is_reported`<br>`a_link_that_promises_another_price_than_its_page_asks_is_a_conflict`<br>`amounts_and_periods_are_read_in_more_than_one_notation` | blinded corpus |
 | SPE-03 | Measurements belong to the page and press that caused them. Interaction delay is measured | `performance_is_attributed_to_the_route_and_press_that_cause_it` | blinded corpus |
-| SPE-04 | Browsers are compared by layout and by class of error | `browsers_differ_only_when_a_visitor_would_notice`<br>`firefox_uses_an_authenticated_scope` | a run with real Firefox and WebKit |
+| SPE-04 | Browsers are compared by layout and by class of error | `browsers_differ_only_when_a_visitor_would_notice`<br>`firefox_uses_an_authenticated_scope` | nothing |
 | SPE-05 | Dead controls, exceptions, failed requests and endless spinners are told apart from working controls | `each_control_is_judged_by_what_it_does`<br>`functional_replay_uses_the_triggering_step` | blinded corpus |
 | SPE-06 | Friction is tied to one element, a count and at least two personas. An unknown path has no score | `friction_is_tied_to_an_element_and_never_to_our_own_boundary`<br>`simulated_friction_survives_only_with_a_place_a_count_and_people`<br>`unreachable_paths_never_report_perfect_efficiency` | human usability labels |
 | SPE-07 | Only a cover that stops a real press counts | `occlusion_and_small_screen_controls`<br>`phone_overflow_dead_buttons_beside_fields_and_shared_covers_are_reported_once` | blinded corpus |
@@ -157,7 +157,7 @@ Read it with these limits in mind:
 | ID | What holds now | Proof | Still needs |
 |---|---|---|---|
 | OPS-01 | Each unsafe setting stops the start and is named | `each_misconfiguration_stops_the_start_with_its_name` | nothing |
-| OPS-02 | Dependencies have hashes, images have digests, and CI scans them | `the_locks_satisfy_every_declared_dependency`<br>`every_image_is_named_by_digest`<br>`every_ci_action_is_named_by_commit` | the first CI run |
+| OPS-02 | Dependencies have hashes, images have digests, and CI scans them | `the_locks_satisfy_every_declared_dependency`<br>`every_image_is_named_by_digest`<br>`every_ci_action_is_named_by_commit` | signed images, once releases are published |
 | OPS-03 | Evidence can live in S3 storage | `write_read_verify_and_missing`<br>`a_key_cannot_leave_its_workspace`<br>`orphans_beyond_the_first_part_are_removed` | a real S3 server. Only an emulator was used |
 | OPS-04 | Backups restore to a chosen minute, and evidence expires on schedule | `a_lost_database_returns_to_the_minute_before_the_loss`<br>`evidence_expires_on_the_workspaces_own_schedule` | a drill in staging |
 | OPS-05 | The proxy passes the real client address, and large bodies are refused early | `only_a_trusted_proxy_may_name_the_client`<br>`an_oversized_body_is_refused_before_it_is_parsed` | TLS scan |
@@ -324,8 +324,8 @@ Read it with these limits in mind:
 | ID | Criterion | State | Proof or missing step |
 |---|---|---|---|
 | H-01 | Unsafe settings | verified offline | `each_misconfiguration_stops_the_start_with_its_name` |
-| H-02 | Two clean builds with the same parts list | open: CI | Written in the workflow, never run |
-| H-03 | Scan with a seeded vulnerable package, and no open serious vulnerability | open: CI | Written in the workflow, never run |
+| H-02 | Two clean builds hold the same parts | verified in CI | CI step "A second clean build holds the same parts", for all four images |
+| H-03 | The scan refuses a package with a known weakness | verified in CI | CI step "The same check refuses a package with a known weakness", and no serious weakness with a fix in the four images |
 | H-04 | Database upgrades | verified offline | `an_upgraded_installation_equals_a_fresh_one_and_the_models`<br>`additive_membership_upgrade` |
 | H-05 | Readiness | verified offline | `unavailable_database_fails_readiness` |
 | H-06 | Alerts | verified offline | `each_fault_shows_in_the_figures`<br>`every_alert_rule_fires_for_its_fault_and_is_quiet_otherwise` |

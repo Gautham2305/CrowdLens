@@ -15,13 +15,16 @@ def test_every_proof_in_the_matrix_exists():
     text = (DOCS / "acceptance-matrix.md").read_text(encoding="utf-8")
     rows = re.findall(r"^\| ([A-Z]{1,3}-\d+) \| (.*) \|$", text, re.M)
     assert len({name for name, _ in rows}) == len(rows) == 131 + 90
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     missing, unproven = [], []
     for name, row in rows:
         named = re.findall(r"`(\w+)`", row)
         shown = re.findall(r"browser: ([^|]+?)(?=<br>| \||$)", row)
         missing += [(name, proof) for proof in named if proof not in backend]
         missing += [(name, proof) for proof in shown if proof not in browser]
-        if not named and not shown and "| open: " not in row:
+        steps = re.findall(r'CI step "([^"]+)"', row)
+        missing += [(name, step) for step in steps if f"- name: {step}\n" not in workflow]
+        if not named and not shown and not steps and "| open: " not in row:
             unproven.append(name)
     assert not missing
     assert not unproven

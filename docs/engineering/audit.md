@@ -1,7 +1,7 @@
 # Audit of the whole system
 
 25 December 2026. This review covers every part of the product, including the changes that were made during the review. The
-reviewer also wrote those changes, so this is a self-review. An automated outside review of the pull request found four more
+reviewer also wrote those changes, so this is a self-review. Automated outside reviews of the pull request found five more
 problems, which are marked. An outside penetration test and an outside accuracy test are
 still needed.
 
@@ -73,7 +73,7 @@ These are known and accepted for now, or need something that this review did not
 |---|---|---|
 | Accuracy with real models | Unknown | [Live validation](live-validation.md), with an approved cost limit |
 | Whop, Google and S3 themselves | All tests used imitations | The sandbox checklist and the real accounts |
-| Images of the worker and the database, Firefox, WebKit | Not built or run here, because the network of the test machine did not allow the downloads | The first CI run |
+| CrowdLens itself in Firefox and Safari | Its interface was tested in Chromium only. The browser comparison of visited sites ran in all three | A look by hand, or the browser tests in the other two |
 | Speculation rules inside a closed shadow root are not removed from a page | A browser could prefetch a link of the same site. The proxy still refuses addresses outside the scope | Accepted |
 | Names in ordinary page text | They stay visible unless a form on the site revealed them | Test data. Stated in the privacy policy |
 | Benchmark answers were tuned on the same pages, and the set that was once held out is no longer blind | The benchmark shows regressions only | New holdouts in the live validation |

@@ -103,7 +103,7 @@ Write down the date and the result of each line. Stop at the first that fails.
 
 | # | Test | Passed when |
 |---|---|---|
-| 1 | CI on the pull request | All jobs are green, including the four images, Firefox and WebKit. CI has never run on this version |
+| 1 | CI on the pull request | All jobs are green, including the four images, Firefox and WebKit |
 | 2 | Sign in with two Google accounts | Each sees only its own workspace |
 | 3 | Restore drill on a **copy** (runbook, "Restore the database") | `verify_restore` prints `"ok": true`. Note the time |
 | 4 | Store evidence in the real bucket: `CROWDLENS_TEST_S3=<endpoint>` with `backend/tests/test_object_store.py` and a test bucket | The tests pass. So far they ran against an imitation of S3 |

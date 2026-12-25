@@ -15,7 +15,7 @@ x-runtime-environment: &runtime-environment
 
 services:
   caddy:
-    image: docker.io/library/caddy:2.9-alpine
+    image: docker.io/library/caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     restart: unless-stopped
     ports:
       - "${CROWDLENS_BIND_IP:-127.0.0.1}:80:80"
@@ -31,7 +31,7 @@ services:
       - web
 
   postgres:
-    image: docker.io/library/postgres:16-alpine
+    image: docker.io/library/postgres:16.16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_ADMIN_USER:-crowdlens_admin}
@@ -127,7 +127,7 @@ services:
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       MAX_CONCURRENT_BROWSERS: ${MAX_CONCURRENT_BROWSERS:-1}
       INFERENCE_LAYOUT_MAPS: ${INFERENCE_LAYOUT_MAPS:-false}
-      K6_BINARY_PATH: /usr/bin/k6
+      K6_BINARY_PATH: /usr/local/bin/k6
     depends_on:
       postgres:
         condition: service_healthy

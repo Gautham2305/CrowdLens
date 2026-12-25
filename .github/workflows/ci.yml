@@ -5,136 +5,130 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  schedule:
+    # New advisories appear without a commit.
+    - cron: "17 5 * * 1"
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   secret-scan:
-    name: Secret & Hygiene Scan
-    runs-on: ubuntu-latest
+    name: Secret and hygiene scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - name: Verify no .env files committed and scan tracked files for leaked keys
-        run: |
-          python3 - <<'PY'
-          import re, subprocess, sys
+          persist-credentials: false
+      - run: python3 scripts/secret_scan.py
 
-          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
-          forbidden_files = [f for f in tracked if f == ".env" or f.endswith("/.env") or f.endswith(".pem") or f.endswith(".key")]
-          if forbidden_files:
-              print("Forbidden secret files tracked:", forbidden_files)
-              sys.exit(1)
-
-          patterns = [
-              ("Anthropic API key", re.compile(r"sk-ant-api[0-9a-zA-Z_-]{20,}")),
-              ("Stripe live key", re.compile(r"(sk|rk)_live_[0-9a-zA-Z]{20,}")),
-              ("AWS access key", re.compile(r"AKIA[0-9A-Z]{16}")),
-              ("GitHub PAT", re.compile(r"gh[pousr]_[A-Za-z0-9_]{30,}")),
-              ("Private key block", re.compile(r"-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----")),
-              ("Google OAuth secret", re.compile(r"GOCSPX-[A-Za-z0-9_-]{20,}")),
-          ]
-          hits = []
-          for path in tracked:
-              if path.endswith((".png", ".jpg", ".ico", ".woff2", ".pdf")):
-                  continue
-              try:
-                  text = open(path, encoding="utf-8", errors="ignore").read()
-              except OSError:
-                  continue
-              for label, pat in patterns:
-                  if pat.search(text):
-                      hits.append((path, label))
-          if hits:
-              print("Secret pattern hits detected:", hits)
-              sys.exit(1)
-          print(f"Secret scan passed across {len(tracked)} tracked files.")
-          PY
-
-  backend-quality-and-tests:
-    name: Backend Lint, Typecheck & Postgres RLS/Billing Tests
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: crowdlens_admin
-          POSTGRES_PASSWORD: ci_admin_password
-          POSTGRES_DB: crowdlens
-        ports:
-          - 5433:5432
-        options: >-
-          --health-cmd="pg_isready -U crowdlens_admin -d crowdlens"
-          --health-interval=5s
-          --health-timeout=5s
-          --health-retries=10
+  dependencies:
+    name: Known vulnerabilities in locked dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.13"
-      - name: Install Python dependencies & Playwright Chromium
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
-          playwright install --with-deps chromium
-      - name: Create non-superuser RLS app role and run Alembic migrations
-        env:
-          DATABASE_URL: postgresql+asyncpg://crowdlens_app:ci_app_password@127.0.0.1:5433/crowdlens
-          DATABASE_ADMIN_URL: postgresql+asyncpg://crowdlens_admin:ci_admin_password@127.0.0.1:5433/crowdlens
-        run: |
-          python - <<'PY'
-          import asyncio, asyncpg
-          async def setup():
-              conn = await asyncpg.connect("postgresql://crowdlens_admin:ci_admin_password@127.0.0.1:5433/crowdlens")
-              await conn.execute("""
-                DO $$
-                BEGIN
-                  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'crowdlens_app') THEN
-                    CREATE ROLE crowdlens_app LOGIN PASSWORD 'ci_app_password' NOSUPERUSER NOBYPASSRLS;
-                  END IF;
-                END
-                $$;
-              """)
-              await conn.close()
-          asyncio.run(setup())
-          PY
-          alembic upgrade head
-      - name: Ruff lint
-        run: ruff check backend
-      - name: Pyright static type check
-        run: pyright backend/app
-      - name: Run unit, security, Whop billing & Postgres RLS integration tests
-        env:
-          APP_ENV: test
-          DATABASE_URL: postgresql+asyncpg://crowdlens_app:ci_app_password@127.0.0.1:5433/crowdlens
-          DATABASE_ADMIN_URL: postgresql+asyncpg://crowdlens_admin:ci_admin_password@127.0.0.1:5433/crowdlens
-          SESSION_SECRET: ci-session-secret-key-at-least-32-bytes-long
-          VAULT_MASTER_KEY: ci-master-encryption-key-at-least-32-bytes
-          MANIFEST_SIGNING_KEY: ci-manifest-signing-key-at-least-32-bytes
-        run: |
-          pytest -v backend/tests/test_security_and_isolation.py backend/tests/test_billing_whop.py backend/tests/test_db_rls_and_billing_integration.py backend/tests/test_agent_and_appintel.py
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22"
+      - run: pip install uv==0.11.32
+      - run: python scripts/supply_chain.py
+      - name: The gate refuses a seeded vulnerable dependency
+        run: python scripts/supply_chain.py --drill
 
-  frontend-quality-and-build:
-    name: Frontend Typecheck, ESLint & Production Build
-    runs-on: ubuntu-latest
+  backend:
+    name: Backend lint, types and the whole suite
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      PLAYWRIGHT_BROWSERS_PATH: /opt/ms-playwright
+      # All three browser engines are installed here, so a skipped engine is a failure.
+      CROWDLENS_REQUIRE_ALL_BROWSERS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22"
+      - name: Install the locked toolchain
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --require-hashes --only-binary=:all: -r requirements/dev.lock
+          npm ci --prefix packages/node-engines
+          sudo -E env "PATH=$PATH" .venv/bin/python -m playwright install --with-deps chromium firefox webkit
+          sudo apt-get install -y --no-install-recommends bubblewrap postgresql-16
+          sudo .venv/bin/python deploy/fetch_k6.py /usr/local/bin/k6
+          sudo useradd --create-home crowdtest
+          # The target sandbox needs unprivileged user namespaces, as the worker's own seccomp profile allows.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          chmod -R a+rX "$HOME" "$GITHUB_WORKSPACE" /opt/ms-playwright 2>/dev/null || true
+      - run: .venv/bin/ruff check backend scripts deploy
+      - run: .venv/bin/pyright backend/app
+      - name: Whole suite on isolated PostgreSQL clusters with the production roles
+        run: sudo -E env "PATH=$PATH" scripts/test_stack.sh shards 4
+      - name: Show the logs of a failed run
+        if: failure()
+        run: tail -n 200 /tmp/crowdlens-test-logs/*.log
+
+  web:
+    name: Web types, lint, build and contracts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: apps/web
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: "22"
-          cache: "npm"
+          cache: npm
           cache-dependency-path: apps/web/package-lock.json
-      - name: Install dependencies
-        run: npm ci
-      - name: TypeScript check
-        run: npm run typecheck
-      - name: ESLint check
-        run: npm run lint
-      - name: Production Next.js build
-        run: npm run build
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm run build
+
+  images:
+    name: Images, inventory and scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [backend, worker, web]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build --file Dockerfile.${{ matrix.image }} --tag crowdlens-${{ matrix.image }}:ci .
+      - name: Install the pinned scanner
+        run: |
+          curl -fsSL -o trivy.tgz https://github.com/aquasecurity/trivy/releases/download/v0.72.0/trivy_0.72.0_Linux-64bit.tar.gz
+          echo "bbb64b9695866ce4a7a8f5c9592002c5961cab378577fa3f8a040df362b9b2ea  trivy.tgz" | sha256sum --check
+          tar xzf trivy.tgz trivy
+      - name: Write the software inventory
+        run: ./trivy image --quiet --format cyclonedx --output sbom-${{ matrix.image }}.json crowdlens-${{ matrix.image }}:ci
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: sbom-${{ matrix.image }}
+          path: sbom-${{ matrix.image }}.json
+      - name: Refuse fixable high and critical vulnerabilities
+        run: ./trivy image --quiet --scanners vuln,secret --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 crowdlens-${{ matrix.image }}:ci

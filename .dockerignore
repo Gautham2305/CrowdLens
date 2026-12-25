@@ -23,3 +23,13 @@ test-results
 **/*.sqlite*
 **/*.dump
 **/*.zip
+.github
+.claude
+.superpowers
+docs
+backend/tests
+backend/evals
+backend/proving_ground
+apps/web/tests
+*.tsbuildinfo
+**/*.tsbuildinfo

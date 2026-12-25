@@ -4,6 +4,8 @@ const backendInternal = process.env.BACKEND_INTERNAL_URL || "http://127.0.0.1:80
 
 const nextConfig: NextConfig = {
   reactStrictMode: true,
+  // The container image carries only the traced server files.
+  output: process.env.NEXT_OUTPUT === "standalone" ? "standalone" : undefined,
   images: {
     unoptimized: true,
   },

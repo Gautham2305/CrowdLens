@@ -12,6 +12,8 @@ from enum import IntEnum
 from typing import Literal
 from urllib.parse import unquote, urlparse
 
+from backend.app.security.ssrf import destination_in_scope
+
 
 class ActionRisk(IntEnum):
     READ = 0
@@ -96,15 +98,8 @@ def _origin_matches(target_url: str, allowed_origins: set[str]) -> bool:
     parsed = urlparse(target_url)
     if not parsed.scheme:
         return not parsed.netloc and not target_url.startswith("//")
-    if parsed.scheme.lower() not in {"http", "https"}:
-        return False
-    host = (parsed.hostname or "").lower()
-    host_port = f"{host}:{parsed.port}" if parsed.port else host
-    return (
-        host in allowed_origins
-        or host_port in allowed_origins
-        or any(host.endswith("." + o) for o in allowed_origins if ":" not in o)
-    )
+    # The network proxy decides with this same function, so the two can never disagree about a host.
+    return destination_in_scope(target_url, allowed_origins)
 
 
 def classify_action_risk(action: ProposedAction, ctx: PolicyContext) -> ActionRisk:

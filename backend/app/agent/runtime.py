@@ -627,7 +627,7 @@ async def run_persona_session(
     )
     policy_ctx = PolicyContext(
         mode=mode,
-        allowed_origins=set(allowed_primary_hosts) | set(allowed_third_party_hosts),
+        allowed_origins=set(allowed_primary_hosts),
         test_inbox_domains={"inbox.crowdlens.local"},
         payment_sandbox_verified=payment_sandbox_verified and payment_fixture,
         live_payment_detected=live_payment_detected,

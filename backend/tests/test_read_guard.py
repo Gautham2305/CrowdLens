@@ -298,3 +298,32 @@ async def test_only_a_verified_owner_can_set_the_scope(workspaces, site):  # noq
     manager = await sign_in_as(org, "admin")
     assert (await client.put(url, headers=manager, json=body)).status_code == 403
     await asyncio.sleep(0)
+
+
+async def test_an_asset_host_serves_assets_and_is_never_visited_or_changed(site):
+    other = "http://localhost:8765"
+    site.pages.update({"/": f"<h1>Home</h1><img src='{other}/logo.png'><iframe src='{other}/frame'></iframe><form method=post action='{other}/pay'><button>Send</button></form>",
+                       "/logo.png": "x", "/frame": "<p>frame</p>", "/pay": "<p>paid</p>", "/post": "<p>own</p>"})
+    spec = BrowserSessionSpec(str(uuid4()), "assets", allowed_primary_hosts={"127.0.0.1:8765"}, allowed_third_party_hosts={"localhost:8765"},
+                              read_only=False, record_har=False, record_video=False)
+    try:
+        async with get_browser_pool().open_session(spec) as session:
+            await session.page.goto(ORIGIN + "/")
+            await session.page.click("button")
+            await session.page.evaluate(f"fetch('{other}/pay', {{method: 'POST', mode: 'no-cors'}}).catch(() => 0)")
+            await session.page.evaluate("fetch('/post', {method: 'POST'}).then(reply => reply.text())")
+            await asyncio.sleep(0.5)
+    finally:
+        await get_browser_pool().shutdown()
+    assert "GET /logo.png" in site.served and "POST /post" in site.served
+    assert not [row for row in site.served if row.endswith(("/frame", "/pay"))], site.served
+
+
+@pytest.mark.parametrize("mode", ["observe", "standard", "sandbox"])
+def test_the_gate_and_the_proxy_agree_on_every_host(mode):
+    from backend.app.security.policy_gate import ActionRisk, ProposedAction, classify_action_risk
+    context = PolicyContext(mode=mode, allowed_origins={"primary.test"}, test_inbox_domains=set(), payment_sandbox_verified=False, live_payment_detected=False)
+    for url in ("https://sub.primary.test/", "https://primary.test:8443/", "https://primary.test.evil.test/", "https://user@primary.test/", "//primary.test/x"):
+        assert classify_action_risk(ProposedAction("navigate", url), context) == ActionRisk.OFF_SCOPE, url
+    for url in ("https://primary.test/a", "https://PRIMARY.test:443/a", "/a", "#a"):
+        assert classify_action_risk(ProposedAction("navigate", url), context) != ActionRisk.OFF_SCOPE, url

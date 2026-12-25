@@ -23,6 +23,7 @@ from backend.app.config import get_settings
 from backend.app.security.egress_proxy import EgressScopePolicy, get_global_egress_proxy, isolated_egress_proxy
 from backend.app.security.process_sandbox import PROXY_PORT, target_process_isolation_required
 from backend.app.security.redactor import observed_secrets, redact_evidence_url, redact_text
+from backend.app.security.ssrf import destination_in_scope
 
 
 @dataclass
@@ -345,6 +346,12 @@ class BoundedBrowserPool:
             async def _route_guard(route: Any) -> None:
                 req = route.request
                 if not spec.read_only:
+                    web = req.url.lower().startswith(("http://", "https://"))
+                    if web and policy.third_party_allowlist and not destination_in_scope(req.url, policy.primary_hosts) and (
+                            req.method not in {"GET", "HEAD"} or req.resource_type == "document"):
+                        # Another host may supply assets to a page. It is never a place to visit or to change.
+                        await refuse(route, "other_origin")
+                        return
                     reason = None if req.url.lower().startswith(("ws://", "wss://")) else \
                         ReadGuard(None, guard.hosts, resources).refusal(req.url, "GET", req.resource_type)
                     await (refuse(route, reason) if reason else route.continue_())

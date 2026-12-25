@@ -1,0 +1,72 @@
+# Audit of the whole system
+
+25 December 2026. This review covers every part of the product, including the changes that were made during the review. The
+reviewer also wrote those changes, so this is a self-review. An outside penetration test and an outside accuracy test are
+still needed.
+
+The 131 earlier findings and 90 acceptance criteria are in [the matrix](acceptance-matrix.md). This file lists what the fresh
+review found **beyond** them. Every item is fixed and has a test, unless it stands under "Open".
+
+## What could have cost money
+
+| Found | Now |
+|---|---|
+| The documented model allowance per credit refused every paid run, from 1 to 20 people. The product could not have sold anything | The budget has a fixed part per run and a part per person. Production does not start with a price that cannot pay for a run |
+| After an update of model prices, a call reserved at the old price could never be settled | Each call is settled at the price list it was reserved with |
+| A model charge without a clear result had no operator command | List, release and accept commands, with a reference and an audit entry |
+| Adapters for other model providers with invented prices were still selectable | Removed |
+| Load tests in the production setup could not run, and neither could the PDF export | Both are jobs of the worker |
+
+## What could have harmed a customer's site or data
+
+| Found | Now |
+|---|---|
+| Nine kinds of browser requests and WebSockets opened by a page's own workers passed around the read-only guard | All go through one guard, tested one by one in a real browser |
+| Load tests trusted a proof of ownership that was up to 30 days old, and a run did not notice a cancelled load test | The proof is checked again at the start and during the test. Cancelling stops the traffic within seconds |
+| The limit on open connections could be passed by a fast burst | Counted before the connection opens |
+| The API answered "done" before the database had saved, on about 50 routes | The answer is sent after the commit |
+| Keyboard choices could name controls outside the allowed pages | Filtered like links |
+| Whether raw recordings of pages are allowed depended on the name of the environment | An explicit setting that production refuses |
+| A mail server for a removed feature ran inside the production API and kept every message in memory | Removed |
+| Direct page reads had no size limit, and a page could flood the worker with events, requests or memory | Limits per visit. A visit that passes one ends, and visits beside it continue |
+| Load permissions shared the key that signs evidence | Separate keys |
+
+## What could have misled a customer
+
+| Found | Now |
+|---|---|
+| Machine-readable exports of a failed or damaged run looked like a clean result. This turns a build green | They carry an error, and an unfinished run has no export |
+| A failed run showed all its phases in green and gave no reason | The reason is shown, with what to do |
+| The accuracy figures in the README were wrong | Corrected scorer, answer key and pages. See the README |
+| An interview could return an invented answer when no model was available | It says that no answer is available |
+| First runs marked every finding as "new since the last run" | Compared only if there is an earlier run |
+| Content that moves more than 0.7 seconds after loading was often missed | The measurement waits until the page is quiet, up to 4 seconds |
+| Stored test accounts were accepted, encrypted and never used | Runs sign in with them, once, through a guarded form |
+| Lighthouse measured the sign-in page of a signed-in site | Skipped for signed-in runs, and the report says so |
+
+## What could have stopped the business
+
+| Found | Now |
+|---|---|
+| New signing keys had no way into the production containers | A documented rotation, tested with old data |
+| The key for signing in from inside Whop had no way into production | A setting, and the app page works only with it |
+| One person per workspace, and sign-in chose any workspace | Invitations, roles, removal and a workspace switch |
+| The development start in the README could not work, because nothing created the database account | Fixed, and tried from an empty database to a healthy API |
+| Nothing told an operator how to make the worker's system call profile, which production requires | In the deployment guide, tried with the script's own check |
+
+## Open
+
+These are known and accepted for now, or need something that this review did not have.
+
+| | Effect | What it needs |
+|---|---|---|
+| Accuracy with real models | Unknown | [Live validation](live-validation.md), with an approved cost limit |
+| Whop, Google and S3 themselves | All tests used imitations | The sandbox checklist and the real accounts |
+| Images of the worker and the database, Firefox, WebKit | Not built or run here, because the network of the test machine did not allow the downloads | The first CI run |
+| Speculation rules inside a closed shadow root are not removed from a page | A browser could prefetch a link of the same site. The proxy still refuses addresses outside the scope | Accepted |
+| Names in ordinary page text | They stay visible unless a form on the site revealed them | Test data. Stated in the privacy policy |
+| Benchmark answers were tuned on the same pages, and the set that was once held out is no longer blind | The benchmark shows regressions only | New holdouts in the live validation |
+| Request limits count per API copy | Two copies allow twice as much | A shared counter when there is a second copy |
+| One database, one server | A failure means a restore | See "Growing" in the deployment guide |
+| Legal pages and retention periods | Not reviewed by a lawyer | A lawyer |
+| Minimum people per run, price of the 500 pack | A run with one person can cost more than its credit at the worst case | A decision after measuring |

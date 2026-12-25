@@ -48,6 +48,7 @@ from backend.app.orchestrator.queue import DurableJobQueue
 from backend.app.security.egress_proxy import EgressScopePolicy, isolated_egress_proxy
 from backend.app.security.process_sandbox import isolated_command
 from backend.evals.intelligence_pilot import _unwrap
+from backend.evals.live_trial import sheet
 from backend.evals.product_bridge import ProductGateway
 from sqlalchemy import delete, select, text
 
@@ -231,6 +232,7 @@ async def test_unified_worker_runs_twenty_scheduled_personas_offline(workspaces,
     assert not settings.anthropic_api_key
     monkeypatch.setattr(type(settings), "unified_intelligence", property(lambda _: True))
     monkeypatch.setattr(settings, "isolate_target_processes", True)
+    monkeypatch.setattr(settings, "inference_micros_per_credit", 200_000)  # The documented price, as in production.
 
     class Fixture(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -409,6 +411,14 @@ async def test_unified_worker_runs_twenty_scheduled_personas_offline(workspaces,
     assert report["summary"]["finding_verification"]["unnamed_controls_reproduced"] >= 1
     assert any(finding["metrics"].get("fresh_browser_replay") == "same_unnamed_control"
                and finding["evidence_status"] == "browser_reproduced" for finding in report["findings"])
+    # The review sheet for a live trial is made from this very export.
+    exported = (await client.get(report_url + "/export/json", headers=headers)).raise_for_status().json()
+    shown, key = sheet({"id": "desk", "journeys": [f"s{n}" for n in range(20)]}, exported)
+    assert len(shown["journeys"]) == 20 and all(row["goal"] and row["ended_at"] == {
+        "url": "http://127.0.0.1:8765/guide", "headings": ["Collection guide"]} for row in shown["journeys"]), shown["journeys"][0]
+    assert any("Collection guide" in str(step["target"]) for row in shown["journeys"] for step in row["record"]), shown["journeys"][0]
+    assert len(shown["findings"]) + sum(key["not_claims"].values()) == exported["findings_total"] and shown["findings"], key
+    assert all(row["url"] and row["title"] for row in shown["findings"]), shown["findings"]
     async with get_tenant_session(org_id) as db:
         assert len((await db.scalars(select(Artifact).where(Artifact.run_id == run_id,
             Artifact.kind == "journey_checkpoint_json"))).all()) == 20

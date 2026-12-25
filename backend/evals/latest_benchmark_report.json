@@ -1,362 +1,482 @@
 {
-  "generated_at": "2026-11-20T16:19:52.305132+00:00",
-  "proving_ground_version": "1.0.0",
-  "live_payment_hard_refusal_passed": true,
-  "aggregate_primary": {
-    "seeded_defects": 37,
-    "true_positives_matched": 25,
-    "overall_recall": 0.676,
-    "total_false_positives_on_clean_variant": 101
+  "generated_at": "2026-12-25T10:48:19.838339+00:00",
+  "kind": "offline engineering benchmark on self-authored fixtures, no model",
+  "scorer_sha256": "de919633865a03946937457225dd9cb045efa73942241edf10c9a8530a1b48d3",
+  "inventory_sha256": "2c83d2564a4f8f7bf896f0354a7e772cfcc1eacb400b235364c7b36c3a969d48",
+  "inventory_version": "2.0.0",
+  "live_payment_refused": true,
+  "primary": {
+    "inventory": 32,
+    "testable": 23,
+    "found": 22,
+    "findings": 25,
+    "repeated": 3,
+    "unmatched_on_seeded": 0,
+    "false_positives_on_clean": 0,
+    "not_claims": 6,
+    "recall_testable": 1.0,
+    "recall_all": 0.719,
+    "precision": 1.0,
+    "precision_denominator": 25,
+    "found_ids": [
+      "A11Y-BOOK-01",
+      "A11Y-SAAS-01",
+      "A11Y-SAAS-02",
+      "A11Y-SAAS-03",
+      "A11Y-SHOP-01",
+      "FUNC-SAAS-01",
+      "FUNC-SHOP-01",
+      "FUNC-SHOP-03",
+      "LOAD-SAAS-01",
+      "PAY-SAAS-01",
+      "PAY-SAAS-02",
+      "PAY-SAAS-03",
+      "PAY-SAAS-04",
+      "PERF-SAAS-01",
+      "PERF-SHOP-01",
+      "RESP-BOOK-01",
+      "RESP-SAAS-01",
+      "RESP-SHOP-01",
+      "RESP-SHOP-02",
+      "SEC-BOOK-01",
+      "SEC-BOOK-02",
+      "SEC-SHOP-01"
+    ],
+    "found_as_advice": [
+      "SEC-SAAS-01"
+    ],
+    "missed_ids": [],
+    "not_exercised": {
+      "FUNC-SAAS-02": "a form submission, which a read-only check never makes",
+      "FUNC-SHOP-02": "a form submission, which a read-only check never makes",
+      "FUNC-BOOK-01": "a form submission, which a read-only check never makes",
+      "UX-SAAS-01": "a persona who judges the content",
+      "UX-SAAS-02": "a persona who judges the content",
+      "UX-SHOP-01": "a persona who judges the content",
+      "A11Y-SHOP-02": "a form submission, which a read-only check never makes",
+      "XBR-SAAS-01": "Firefox and WebKit",
+      "SEC-BOOK-03": "a persona who reads the page"
+    },
+    "unmatched": []
   },
-  "aggregate_held_out": {
-    "seeded_defects": 10,
-    "true_positives_matched": 3,
-    "overall_recall": 0.3
+  "held_out": {
+    "inventory": 7,
+    "testable": 5,
+    "found": 5,
+    "findings": 6,
+    "repeated": 1,
+    "unmatched_on_seeded": 0,
+    "false_positives_on_clean": 0,
+    "not_claims": 1,
+    "recall_testable": 1.0,
+    "recall_all": 0.714,
+    "precision": 1.0,
+    "precision_denominator": 6,
+    "found_ids": [
+      "HO-FUNC-01",
+      "HO-PAY-01",
+      "HO-PERF-01",
+      "HO-RESP-01",
+      "HO-SEC-01"
+    ],
+    "found_as_advice": [],
+    "missed_ids": [],
+    "not_exercised": {
+      "HO-A11Y-01": "a persona who judges the content",
+      "HO-UX-01": "a persona who judges the content"
+    },
+    "unmatched": []
   },
-  "per_engine_primary": {
+  "primary_confirmed_only": {
+    "inventory": 32,
+    "testable": 23,
+    "found": 13,
+    "findings": 13,
+    "repeated": 0,
+    "unmatched_on_seeded": 0,
+    "false_positives_on_clean": 0,
+    "not_claims": 0,
+    "recall_testable": 0.565,
+    "recall_all": 0.406,
+    "precision": 1.0,
+    "precision_denominator": 13,
+    "found_ids": [
+      "A11Y-BOOK-01",
+      "A11Y-SAAS-01",
+      "A11Y-SAAS-02",
+      "A11Y-SAAS-03",
+      "A11Y-SHOP-01",
+      "FUNC-SAAS-01",
+      "FUNC-SHOP-03",
+      "PAY-SAAS-01",
+      "RESP-SAAS-01",
+      "RESP-SHOP-02",
+      "SEC-BOOK-01",
+      "SEC-BOOK-02",
+      "SEC-SHOP-01"
+    ],
+    "found_as_advice": [],
+    "missed_ids": [
+      "FUNC-SHOP-01",
+      "LOAD-SAAS-01",
+      "PAY-SAAS-02",
+      "PAY-SAAS-03",
+      "PAY-SAAS-04",
+      "PERF-SAAS-01",
+      "PERF-SHOP-01",
+      "RESP-BOOK-01",
+      "RESP-SHOP-01",
+      "SEC-SAAS-01"
+    ],
+    "not_exercised": {
+      "FUNC-SAAS-02": "a form submission, which a read-only check never makes",
+      "FUNC-SHOP-02": "a form submission, which a read-only check never makes",
+      "FUNC-BOOK-01": "a form submission, which a read-only check never makes",
+      "UX-SAAS-01": "a persona who judges the content",
+      "UX-SAAS-02": "a persona who judges the content",
+      "UX-SHOP-01": "a persona who judges the content",
+      "A11Y-SHOP-02": "a form submission, which a read-only check never makes",
+      "XBR-SAAS-01": "Firefox and WebKit",
+      "SEC-BOOK-03": "a persona who reads the page"
+    },
+    "unmatched": []
+  },
+  "held_out_confirmed_only": {
+    "inventory": 7,
+    "testable": 5,
+    "found": 3,
+    "findings": 3,
+    "repeated": 0,
+    "unmatched_on_seeded": 0,
+    "false_positives_on_clean": 0,
+    "not_claims": 0,
+    "recall_testable": 0.6,
+    "recall_all": 0.429,
+    "precision": 1.0,
+    "precision_denominator": 3,
+    "found_ids": [
+      "HO-FUNC-01",
+      "HO-PAY-01",
+      "HO-SEC-01"
+    ],
+    "found_as_advice": [],
+    "missed_ids": [
+      "HO-PERF-01",
+      "HO-RESP-01"
+    ],
+    "not_exercised": {
+      "HO-A11Y-01": "a persona who judges the content",
+      "HO-UX-01": "a persona who judges the content"
+    },
+    "unmatched": []
+  },
+  "primary_by_engine": {
     "functional": {
-      "engine": "functional",
-      "seeded_defects": 6,
-      "true_positives_matched": 1,
-      "false_negatives": 5,
-      "detected_on_dirty": 2,
+      "inventory": 6,
+      "testable": 3,
+      "found": 3,
+      "findings": 3,
+      "repeated": 0,
+      "unmatched_on_seeded": 0,
       "false_positives_on_clean": 0,
-      "recall": 0.167,
-      "precision": 0.5,
-      "matched_defect_ids": [
-        "FUNC-SAAS-02"
-      ],
-      "missed_defect_ids": [
-        "FUNC-BOOK-01",
+      "not_claims": 0,
+      "recall_testable": 1.0,
+      "recall_all": 0.5,
+      "precision": 1.0,
+      "precision_denominator": 3,
+      "found_ids": [
         "FUNC-SAAS-01",
         "FUNC-SHOP-01",
-        "FUNC-SHOP-02",
         "FUNC-SHOP-03"
-      ]
+      ],
+      "found_as_advice": [],
+      "missed_ids": [],
+      "not_exercised": {
+        "FUNC-SAAS-02": "a form submission, which a read-only check never makes",
+        "FUNC-SHOP-02": "a form submission, which a read-only check never makes",
+        "FUNC-BOOK-01": "a form submission, which a read-only check never makes"
+      },
+      "unmatched": []
     },
     "usability": {
-      "engine": "usability",
-      "seeded_defects": 5,
-      "true_positives_matched": 2,
-      "false_negatives": 3,
-      "detected_on_dirty": 12,
+      "inventory": 3,
+      "testable": 0,
+      "found": 0,
+      "findings": 0,
+      "repeated": 0,
+      "unmatched_on_seeded": 0,
       "false_positives_on_clean": 0,
-      "recall": 0.4,
-      "precision": 1.0,
-      "matched_defect_ids": [
-        "UX-SAAS-01",
-        "UX-SAAS-02"
-      ],
-      "missed_defect_ids": [
-        "UX-BOOK-01",
-        "UX-BOOK-02",
-        "UX-SHOP-01"
-      ]
+      "not_claims": 0,
+      "recall_testable": null,
+      "recall_all": 0.0,
+      "precision": null,
+      "precision_denominator": 0,
+      "found_ids": [],
+      "found_as_advice": [],
+      "missed_ids": [],
+      "not_exercised": {
+        "UX-SAAS-01": "a persona who judges the content",
+        "UX-SAAS-02": "a persona who judges the content",
+        "UX-SHOP-01": "a persona who judges the content"
+      },
+      "unmatched": []
     },
     "accessibility": {
-      "engine": "accessibility",
-      "seeded_defects": 6,
-      "true_positives_matched": 6,
-      "false_negatives": 0,
-      "detected_on_dirty": 39,
-      "false_positives_on_clean": 70,
-      "recall": 1.0,
-      "precision": 1.0,
-      "matched_defect_ids": [
+      "inventory": 6,
+      "testable": 5,
+      "found": 5,
+      "findings": 6,
+      "repeated": 0,
+      "unmatched_on_seeded": 1,
+      "false_positives_on_clean": 0,
+      "not_claims": 3,
+      "recall_testable": 1.0,
+      "recall_all": 0.833,
+      "precision": 0.833,
+      "precision_denominator": 6,
+      "found_ids": [
         "A11Y-BOOK-01",
         "A11Y-SAAS-01",
         "A11Y-SAAS-02",
         "A11Y-SAAS-03",
-        "A11Y-SHOP-01",
-        "A11Y-SHOP-02"
+        "A11Y-SHOP-01"
       ],
-      "missed_defect_ids": []
+      "found_as_advice": [],
+      "missed_ids": [],
+      "not_exercised": {
+        "A11Y-SHOP-02": "a form submission, which a read-only check never makes"
+      },
+      "unmatched": [
+        {
+          "cause": "target-size",
+          "paths": [
+            "/shop"
+          ],
+          "target": "button:nth-child(1) button:nth-child(1) button:nth-child(2) button:nth-child(1) button:nth-child(1) button:nth-child(2) button:nth-child(2) button:nth-child(1) button:nth-child(1) button:nth-child(2) button:nth-child(2)"
+        }
+      ]
     },
     "responsive": {
-      "engine": "responsive",
-      "seeded_defects": 4,
-      "true_positives_matched": 4,
-      "false_negatives": 0,
-      "detected_on_dirty": 36,
-      "false_positives_on_clean": 28,
-      "recall": 1.0,
-      "precision": 0.417,
-      "matched_defect_ids": [
+      "inventory": 4,
+      "testable": 4,
+      "found": 3,
+      "findings": 3,
+      "repeated": 0,
+      "unmatched_on_seeded": 0,
+      "false_positives_on_clean": 0,
+      "not_claims": 0,
+      "recall_testable": 0.75,
+      "recall_all": 0.75,
+      "precision": 1.0,
+      "precision_denominator": 3,
+      "found_ids": [
         "RESP-BOOK-01",
         "RESP-SAAS-01",
-        "RESP-SHOP-01",
+        "RESP-SHOP-01"
+      ],
+      "found_as_advice": [],
+      "missed_ids": [
         "RESP-SHOP-02"
       ],
-      "missed_defect_ids": []
+      "not_exercised": {},
+      "unmatched": []
     },
     "cross_browser": {
-      "engine": "cross_browser",
-      "seeded_defects": 2,
-      "true_positives_matched": 1,
-      "false_negatives": 1,
-      "detected_on_dirty": 2,
+      "inventory": 1,
+      "testable": 0,
+      "found": 0,
+      "findings": 0,
+      "repeated": 0,
+      "unmatched_on_seeded": 0,
       "false_positives_on_clean": 0,
-      "recall": 0.5,
-      "precision": 1.0,
-      "matched_defect_ids": [
-        "XBR-SAAS-01"
-      ],
-      "missed_defect_ids": [
-        "XBR-SHOP-01"
-      ]
+      "not_claims": 0,
+      "recall_testable": null,
+      "recall_all": 0.0,
+      "precision": null,
+      "precision_denominator": 0,
+      "found_ids": [],
+      "found_as_advice": [],
+      "missed_ids": [],
+      "not_exercised": {
+        "XBR-SAAS-01": "Firefox and WebKit"
+      },
+      "unmatched": []
     },
     "performance": {
-      "engine": "performance",
-      "seeded_defects": 3,
-      "true_positives_matched": 1,
-      "false_negatives": 2,
-      "detected_on_dirty": 1,
+      "inventory": 2,
+      "testable": 2,
+      "found": 2,
+      "findings": 5,
+      "repeated": 3,
+      "unmatched_on_seeded": 0,
       "false_positives_on_clean": 0,
-      "recall": 0.333,
+      "not_claims": 0,
+      "recall_testable": 1.0,
+      "recall_all": 1.0,
       "precision": 1.0,
-      "matched_defect_ids": [
-        "PERF-SAAS-01"
+      "precision_denominator": 5,
+      "found_ids": [
+        "PERF-SAAS-01",
+        "PERF-SHOP-01"
       ],
-      "missed_defect_ids": [
-        "PERF-SHOP-01",
-        "PERF-SHOP-02"
-      ]
+      "found_as_advice": [],
+      "missed_ids": [],
+      "not_exercised": {},
+      "unmatched": []
     },
     "payments": {
-      "engine": "payments",
-      "seeded_defects": 4,
-      "true_positives_matched": 4,
-      "false_negatives": 0,
-      "detected_on_dirty": 7,
+      "inventory": 4,
+      "testable": 4,
+      "found": 4,
+      "findings": 4,
+      "repeated": 0,
+      "unmatched_on_seeded": 0,
       "false_positives_on_clean": 0,
-      "recall": 1.0,
+      "not_claims": 0,
+      "recall_testable": 1.0,
+      "recall_all": 1.0,
       "precision": 1.0,
-      "matched_defect_ids": [
+      "precision_denominator": 4,
+      "found_ids": [
         "PAY-SAAS-01",
         "PAY-SAAS-02",
         "PAY-SAAS-03",
         "PAY-SAAS-04"
       ],
-      "missed_defect_ids": []
+      "found_as_advice": [],
+      "missed_ids": [],
+      "not_exercised": {},
+      "unmatched": []
     },
     "load": {
-      "engine": "load",
-      "seeded_defects": 2,
-      "true_positives_matched": 2,
-      "false_negatives": 0,
-      "detected_on_dirty": 1,
+      "inventory": 1,
+      "testable": 1,
+      "found": 1,
+      "findings": 1,
+      "repeated": 0,
+      "unmatched_on_seeded": 0,
       "false_positives_on_clean": 0,
-      "recall": 1.0,
+      "not_claims": 0,
+      "recall_testable": 1.0,
+      "recall_all": 1.0,
       "precision": 1.0,
-      "matched_defect_ids": [
-        "LOAD-BOOK-01",
+      "precision_denominator": 1,
+      "found_ids": [
         "LOAD-SAAS-01"
       ],
-      "missed_defect_ids": []
+      "found_as_advice": [],
+      "missed_ids": [],
+      "not_exercised": {},
+      "unmatched": []
     },
     "security_hygiene": {
-      "engine": "security_hygiene",
-      "seeded_defects": 5,
-      "true_positives_matched": 4,
-      "false_negatives": 1,
-      "detected_on_dirty": 6,
-      "false_positives_on_clean": 3,
-      "recall": 0.8,
+      "inventory": 5,
+      "testable": 4,
+      "found": 3,
+      "findings": 3,
+      "repeated": 0,
+      "unmatched_on_seeded": 0,
+      "false_positives_on_clean": 0,
+      "not_claims": 3,
+      "recall_testable": 1.0,
+      "recall_all": 0.8,
       "precision": 1.0,
-      "matched_defect_ids": [
+      "precision_denominator": 3,
+      "found_ids": [
         "SEC-BOOK-01",
         "SEC-BOOK-02",
-        "SEC-SAAS-01",
         "SEC-SHOP-01"
       ],
-      "missed_defect_ids": [
-        "SEC-BOOK-03"
-      ]
+      "found_as_advice": [
+        "SEC-SAAS-01"
+      ],
+      "missed_ids": [],
+      "not_exercised": {
+        "SEC-BOOK-03": "a persona who reads the page"
+      },
+      "unmatched": []
     }
   },
-  "per_engine_held_out": {
-    "functional": {
-      "engine": "functional",
-      "seeded_defects": 2,
-      "true_positives_matched": 0,
-      "false_negatives": 2,
-      "detected_on_dirty": 0,
-      "false_positives_on_clean": 0,
-      "recall": 0.0,
-      "precision": 0.0,
-      "matched_defect_ids": [],
-      "missed_defect_ids": [
-        "HO-FUNC-01",
-        "HO-FUNC-02"
-      ]
-    },
-    "usability": {
-      "engine": "usability",
-      "seeded_defects": 1,
-      "true_positives_matched": 0,
-      "false_negatives": 1,
-      "detected_on_dirty": 0,
-      "false_positives_on_clean": 0,
-      "recall": 0.0,
-      "precision": 0.0,
-      "matched_defect_ids": [],
-      "missed_defect_ids": [
-        "HO-UX-01"
-      ]
-    },
-    "accessibility": {
-      "engine": "accessibility",
-      "seeded_defects": 2,
-      "true_positives_matched": 1,
-      "false_negatives": 1,
-      "detected_on_dirty": 15,
-      "false_positives_on_clean": 0,
-      "recall": 0.5,
-      "precision": 1.0,
-      "matched_defect_ids": [
-        "HO-A11Y-01"
+  "limits": {
+    "saas_all": {
+      "states": 8,
+      "recipes": 2,
+      "unavailable_browsers": [
+        "firefox",
+        "webkit"
       ],
-      "missed_defect_ids": [
-        "HO-A11Y-02"
-      ]
+      "active_payment_checks": "ready"
     },
-    "responsive": {
-      "engine": "responsive",
-      "seeded_defects": 1,
-      "true_positives_matched": 1,
-      "false_negatives": 0,
-      "detected_on_dirty": 6,
-      "false_positives_on_clean": 0,
-      "recall": 1.0,
-      "precision": 1.0,
-      "matched_defect_ids": [
-        "HO-RESP-01"
+    "shop_all": {
+      "states": 5,
+      "recipes": 1,
+      "unavailable_browsers": [
+        "firefox",
+        "webkit"
       ],
-      "missed_defect_ids": []
+      "active_payment_checks": "not_authorized"
     },
-    "cross_browser": {
-      "engine": "cross_browser",
-      "seeded_defects": 1,
-      "true_positives_matched": 0,
-      "false_negatives": 1,
-      "detected_on_dirty": 0,
-      "false_positives_on_clean": 0,
-      "recall": 0.0,
-      "precision": 0.0,
-      "matched_defect_ids": [],
-      "missed_defect_ids": [
-        "HO-XBR-01"
-      ]
-    },
-    "performance": {
-      "engine": "performance",
-      "seeded_defects": 1,
-      "true_positives_matched": 0,
-      "false_negatives": 1,
-      "detected_on_dirty": 0,
-      "false_positives_on_clean": 0,
-      "recall": 0.0,
-      "precision": 0.0,
-      "matched_defect_ids": [],
-      "missed_defect_ids": [
-        "HO-PERF-01"
-      ]
-    },
-    "payments": {
-      "engine": "payments",
-      "seeded_defects": 1,
-      "true_positives_matched": 0,
-      "false_negatives": 1,
-      "detected_on_dirty": 0,
-      "false_positives_on_clean": 0,
-      "recall": 0.0,
-      "precision": 0.0,
-      "matched_defect_ids": [],
-      "missed_defect_ids": [
-        "HO-PAY-01"
-      ]
-    },
-    "security_hygiene": {
-      "engine": "security_hygiene",
-      "seeded_defects": 1,
-      "true_positives_matched": 1,
-      "false_negatives": 0,
-      "detected_on_dirty": 1,
-      "false_positives_on_clean": 0,
-      "recall": 1.0,
-      "precision": 1.0,
-      "matched_defect_ids": [
-        "HO-SEC-01"
+    "book_all": {
+      "states": 2,
+      "recipes": 0,
+      "unavailable_browsers": [
+        "firefox",
+        "webkit"
       ],
-      "missed_defect_ids": []
+      "active_payment_checks": "not_authorized"
+    },
+    "load_all": {
+      "load_requests": 256,
+      "load_status": "failed"
+    },
+    "saas_none": {
+      "states": 9,
+      "recipes": 2,
+      "unavailable_browsers": [
+        "firefox",
+        "webkit"
+      ],
+      "active_payment_checks": "ready"
+    },
+    "shop_none": {
+      "states": 5,
+      "recipes": 1,
+      "unavailable_browsers": [
+        "firefox",
+        "webkit"
+      ],
+      "active_payment_checks": "not_authorized"
+    },
+    "book_none": {
+      "states": 2,
+      "recipes": 0,
+      "unavailable_browsers": [
+        "firefox",
+        "webkit"
+      ],
+      "active_payment_checks": "not_authorized"
+    },
+    "load_none": {
+      "load_requests": 512,
+      "load_status": "completed"
+    },
+    "clinic_all": {
+      "states": 3,
+      "recipes": 0,
+      "unavailable_browsers": [
+        "firefox",
+        "webkit"
+      ],
+      "active_payment_checks": "not_authorized"
+    },
+    "clinic_none": {
+      "states": 3,
+      "recipes": 1,
+      "unavailable_browsers": [
+        "firefox",
+        "webkit"
+      ],
+      "active_payment_checks": "not_authorized"
     }
-  },
-  "twenty_agent_simulation": {
-    "agents_requested": 20,
-    "agents_completed": 20,
-    "concurrency": 2,
-    "oom_or_crash_count": 0,
-    "wall_clock_seconds": 25.41,
-    "peak_system_ram_gb": 12.236,
-    "ram_target_gb": 11.5,
-    "ram_within_target": false,
-    "llm_mode": "deterministic_local_no_api_key",
-    "actual_variable_cost_usd": 0.0,
-    "cost_target_usd": 5.0,
-    "mechanical_constraints": {
-      "keyboard_only_sessions": 3,
-      "keyboard_only_pointer_events": 0,
-      "ax_tree_probe_sessions": 1,
-      "ax_tree_probe_pointer_events": 0,
-      "low_patience_sessions": 4,
-      "high_patience_sessions": 16,
-      "avg_steps_low_patience": 3.5,
-      "avg_steps_high_patience": 3.81
-    },
-    "usability_findings_from_20_agents": 12,
-    "journey_analytics": {
-      "total_sessions": 20,
-      "completed_verified": 0,
-      "abandoned_count": 12,
-      "avg_path_efficiency": 0.271,
-      "avg_modeled_human_ms": 2472,
-      "step_funnel": [
-        {
-          "step": 1,
-          "reached": 20,
-          "frustrated": 0
-        },
-        {
-          "step": 2,
-          "reached": 20,
-          "frustrated": 0
-        },
-        {
-          "step": 3,
-          "reached": 20,
-          "frustrated": 0
-        },
-        {
-          "step": 4,
-          "reached": 15,
-          "frustrated": 0
-        }
-      ],
-      "abandon_hotspots": [
-        {
-          "url": "http://127.0.0.1:8765/saas?defects=all",
-          "count": 12
-        }
-      ]
-    }
-  },
-  "engine_metadata": {
-    "cross_browser_engines": [
-      "chromium",
-      "firefox",
-      "webkit"
-    ],
-    "payments_cancellation_steps": 6,
-    "load_total_requests": 276
   }
 }

@@ -1,26 +1,62 @@
-# Whop Commercial Billing, India Merchant Eligibility & AUP Checklist
+# Whop: payments, plans and store rules
 
-## 1. Why Whop Is CrowdLens's Primary & Sole Initial Payment Provider
-- **Stripe India** remains strictly invite-only for new cross-border Indian SaaS merchants without an overseas entity.
-- **Lemon Squeezy** closed new sign-ups in Nov 2026 ahead of its March 2027 shutdown.
-- **Whop** natively onboards Indian creators/developers, supports global cards + localized payment methods across 195 countries, offers a genuine Sandbox (`https://sandbox-api.whop.com/api/v1`), Standard Webhooks (`ws_...`), native subscriptions + one-time credit packs, and marketplace distribution.
+Whop is the only payment provider. It takes the card, sends the receipt and keeps the subscription. CrowdLens turns a payment
+into credits after it has read the payment back from Whop.
 
-## 2. Verified Fees & Pricing Calibration
-- Standard domestic card processing: **2.7% + $0.30**
-- International card surcharge: **+1.5%**
-- Currency conversion fee: **~0.5%**
-- Whop Marketplace / app commission (if using Whop automation/discovery): **+3%**
-- Configurable plans in `BILLING_PLANS_JSON` (e.g., Builder `$49`, Pro Team `$149`, Agency & Scale `$349`, 100 Credit Pack `$29`) leave **~60–78% gross margin** even when factoring international + marketplace fees and ~`$0.104`/credit variable AI+compute COGS.
+Fees, payout times, tax handling and store rules change. Read them on whop.com and in your Whop dashboard. This file repeats
+none of them, because an earlier version stated numbers that nobody had checked.
 
-## 3. Merchant Eligibility, Tax & India Payout Requirements
-1. **KYC/Identity Verification:** Complete individual or corporate KYC inside Whop Dashboard and connect an Indian bank account supporting cross-border payouts / wire / supported payout rails (or multi-currency settlement). Allow up to ~5 business days per payout cycle.
-2. **Tax Responsibilities:** Note that Whop's automated tax remittance covers select regions (US/EU/UK toggles); outside automated jurisdictions and for Indian GST/FEMA export accounting (FIRC/FIRA), consult your Chartered Accountant.
-3. **Acceptable Use Policy (AUP) — CRITICAL NOTE FOR LOAD & SECURITY TESTING:**
-   - Whop's AUP strictly prohibits unauthorized penetration testing, exploit tools, malware, or DDoS tools.
-   - **How CrowdLens remains compliant:** Position and market CrowdLens accurately as an **Automated QA, Usability, Accessibility & Authorized Load-Verification Platform**—never as a hacking/pentest/DDoS tool. All load testing is cryptographically gated behind Domain Ownership Verification + Sandbox Attestation + Signed Load Authorization + Traffic Caps + Emergency Kill Switch. When submitting Whop merchant/marketplace review, link directly to `/legal/terms`, `/legal/aup`, and the Domain Verification & Sandbox Guard documentation.
+## What you must settle yourself
 
-## 4. Sandbox vs Live Cutover Checklist
-1. Create a Whop Sandbox account (`sandbox.whop.com`), create products & plans matching `builder`, `pro_team`, `agency_scale`, `credit_pack_100`, `credit_pack_500`.
-2. Copy Sandbox API key (`WHOP_API_KEY`), Company ID (`WHOP_COMPANY_ID`), App ID (`WHOP_APP_ID`), OAuth client credentials, and Webhook Secret (`ws_...`) into `.env` with `WHOP_ENV=sandbox`.
-3. Register webhook URL `https://<your-domain-or-tunnel>/api/webhooks/whop`.
-4. **Before switching `WHOP_ENV=production`**: complete Whop live KYC, configure live webhook endpoint, verify `/legal/terms`, `/legal/privacy`, and `/legal/refunds` are publicly accessible, and obtain explicit founder authorization.
+- Verify your identity or company at Whop, and connect a payout account.
+- Ask your accountant about income tax, GST or VAT, and export papers for your country, and how long you must keep payment records.
+- Read Whop's rules for prohibited products. Describe CrowdLens as a testing tool for sites that the customer owns. It checks
+  ownership of a domain, stops at real payments, and needs a signed permission for load tests. It is not a tool for attacks.
+
+## Set it up
+
+Do this in the sandbox first, then again in production with new keys. Nothing from the sandbox works in production.
+
+1. Make one product with these plans, in US dollars:
+
+   | Key | Type | Price | Credits |
+   |---|---|---|---|
+   | `builder` | monthly | 49 | 120 |
+   | `pro_team` | monthly | 149 | 400 |
+   | `agency_scale` | monthly | 349 | 1000 |
+   | `credit_pack_100` | one time | 29 | 100 |
+   | `credit_pack_500` | one time | 119 | 500 |
+
+2. Put the plan numbers in `WHOP_PLAN_MAP_JSON`. Price, credits and period there must equal the plan, or a payment waits for an operator.
+3. Make an API key and set `WHOP_API_KEY` and `WHOP_COMPANY_ID`.
+4. Add a webhook to `https://YOUR_DOMAIN/api/webhooks/whop` for payments, refunds, disputes and memberships. Set `WHOP_WEBHOOK_SECRET`.
+5. To let customers link their Whop account, set `WHOP_CLIENT_ID` and `WHOP_CLIENT_SECRET`.
+6. To let customers enter from inside Whop, make an app whose page is `https://YOUR_DOMAIN/whop`. Set `WHOP_APP_ID` and
+   `WHOP_TOKEN_PUBLIC_KEY`. Take the key from Whop's own app kit, not from a web page.
+7. Set `WHOP_ENV`. Production refuses `sandbox` unless `ALLOW_SANDBOX_BILLING=true`.
+
+## Test in the sandbox
+
+After each line, compare the credits page, the operator console and Whop. All of this is tested offline with imitated messages. No line has been tested with Whop itself.
+
+| # | Do this | Expect |
+|---|---|---|
+| 1 | Buy each of the five plans | Credits arrive once. The page after checkout says so |
+| 2 | Send the same webhook again from Whop's dashboard | Nothing changes |
+| 3 | Stop the API, buy a pack, start the API and wait for maintenance | The credits arrive without the webhook |
+| 4 | Buy with a 20% coupon, then with 80% | The first is granted with a notice to the operator, the second waits for a decision |
+| 5 | Refund a pack in full, then half of another | The unused credits go. If they were spent, the balance goes below zero and new runs stop |
+| 6 | Let a renewal succeed | New credits, once |
+| 7 | Let a renewal fail | The plan works for 5 more days, then new runs stop |
+| 8 | Change the plan up and down | The limits follow the new plan |
+| 9 | Cancel in CrowdLens, and another in Whop | It stays active until the paid period ends, and both sides show it |
+| 10 | Open a dispute, win one and lose one | Credits are frozen, then released or removed |
+| 11 | Open the app inside Whop, link the account | The page opens in the frame. A changed token is refused |
+| 12 | Close a workspace with an active plan | Whop shows the subscription as cancelled |
+
+## Switch to production
+
+1. Lines 1 to 12 passed. The legal pages are public: `/legal/terms`, `/legal/privacy`, `/legal/refunds`, `/legal/aup`.
+2. Whop has verified you.
+3. Use the production keys, plan numbers and webhook secret, `WHOP_ENV=production`, `ALLOW_SANDBOX_BILLING=false`. Run `prepare_secrets.py` again and restart.
+4. Buy the smallest pack with your own card and refund it. Both must arrive in the ledger.

@@ -124,6 +124,7 @@ async def test_the_sandbox_starts_with_a_python_from_any_folder_and_shows_nothin
     (tmp_path / "private.txt").write_text("not for a page")
     monkeypatch.setattr(sys, "executable", str(moved / "bin" / version))
     async with isolated_egress_proxy(EgressScopePolicy(run_id="moved", primary_hosts=set())) as (_, proxy):
-        command = isolated_command((sys.executable, "-S", "-c", f"import os, sys; sys.exit(os.path.exists({str(tmp_path / 'private.txt')!r}))"), proxy_socket=proxy)
+        command = isolated_command((sys.executable, "-S", "-c", f"import os, sys; sys.exit(os.path.exists({str(tmp_path / 'private.txt')!r}))"),
+                                   proxy_socket=proxy, environment={"LD_LIBRARY_PATH": str(moved / "lib")})
         process = await asyncio.create_subprocess_exec(*command)
         assert await process.wait() == 0

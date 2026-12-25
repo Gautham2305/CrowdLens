@@ -238,6 +238,8 @@ async def test_the_preview_tells_how_long_the_queue_is(workspaces):
 
     async with get_admin_session() as db:
         await db.execute(text("DELETE FROM service_heartbeats"))
+        # The estimate looks at everyone's latest runs, so those of other tests may not count here.
+        await db.execute(text("UPDATE runs SET started_at = NULL WHERE completed_at IS NOT NULL"))
     assert await wait() is None  # No worker reports, so nobody can tell.
     async with get_admin_session() as db:
         await db.execute(text("INSERT INTO service_heartbeats(service, instance) VALUES ('worker', 'test')"))

@@ -18,6 +18,8 @@ from fastapi import HTTPException
 from backend.app.billing.provider import CheckoutSessionResult, VerifiedWebhookEvent
 from backend.app.config import get_settings
 
+ENDED = frozenset({"canceled", "expired", "completed"})
+
 
 class WebhookSignatureError(ValueError):
     """Raised when Whop Standard Webhooks signature or replay timestamp validation fails."""
@@ -192,6 +194,12 @@ class WhopBillingProvider:
                 json={"cancel_at_period_end": True},
             )
             if resp.status_code not in {200, 201, 204}:
+                if resp.is_client_error:
+                    # A membership that has already ended cannot be cancelled again, and needs no cancellation.
+                    current = await client.get(f"{self.settings.whop_base_url}/memberships/{external_membership_id}", headers=self._headers())
+                    facts = current.json() if current.is_success else {}
+                    if isinstance(facts, dict) and facts.get("id") == external_membership_id and facts.get("status") in ENDED:
+                        return {"status": facts["status"]}
                 raise HTTPException(
                     status_code=502,
                     detail=f"Whop membership cancel failed ({resp.status_code}).",

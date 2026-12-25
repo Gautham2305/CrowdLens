@@ -13,7 +13,7 @@ import httpx
 import pytest
 from backend.app.billing.ledger import whop_full_refund
 from backend.app.billing.whop import WebhookSignatureError, WhopBillingProvider, verify_whop_webhook_signature
-from backend.app.config import Settings
+from backend.app.config import Settings, get_settings
 from backend.app.llm.gateway import calculate_cost_usd
 from fastapi import HTTPException
 
@@ -149,3 +149,20 @@ async def test_whop_scheduled_cancellation_and_full_refund_wire_contract() -> No
             await provider.refund_payment("pay_unscoped/other")
     assert methods == [("GET", "/api/v1/payments/pay_123"), ("PATCH", "/api/v1/memberships/mem_123"),
                        ("POST", "/api/v1/payments/pay_123/refund")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "ended"), [("canceled", True), ("expired", True), ("completed", True), ("past_due", False), ("active", False)])
+async def test_a_membership_that_already_ended_counts_as_cancelled(monkeypatch, status, ended):
+    monkeypatch.setattr(get_settings(), "whop_api_key", "synthetic")
+
+    def answer(request):
+        return httpx.Response(422) if request.method == "PATCH" else httpx.Response(200, json={"id": "mem_123", "status": status})
+
+    make_client = httpx.AsyncClient
+    with patch("backend.app.billing.whop.httpx.AsyncClient", side_effect=lambda **kwargs: make_client(transport=httpx.MockTransport(answer), **kwargs)):
+        if ended:
+            assert (await WhopBillingProvider().cancel_subscription("mem_123"))["status"] == status
+        else:
+            with pytest.raises(HTTPException):
+                await WhopBillingProvider().cancel_subscription("mem_123")

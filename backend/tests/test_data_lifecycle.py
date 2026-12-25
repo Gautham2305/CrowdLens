@@ -185,6 +185,21 @@ async def test_closing_a_workspace_cancels_erases_and_keeps_the_books(workspaces
     assert await rows(User, id=person) == 0 and (await client.get("/api/auth/me", headers=peer_headers)).status_code == 200
 
 
+@pytest.mark.parametrize(("status", "ending", "asked"), [("past_due", False, True), ("revoked", False, True), ("expired", False, False), ("active", True, False)])
+async def test_closing_a_workspace_ends_every_membership_that_could_still_charge(workspaces, tmp_path, status, ending, asked):
+    client, [(org, _, _, headers), _] = workspaces
+    member = f"mem_{uuid.uuid4().hex}"
+    async with get_admin_session() as db:
+        name = (await db.get(Organization, org)).name
+        db.add(Subscription(org_id=org, external_membership_id=member, external_plan_id="plan", plan_slug="builder", status=status,
+                            cancel_at_period_end=ending))
+    assert (await client.request("DELETE", "/api/auth/account", headers=headers, json={"confirm_name": name})).json()["closing"]
+    provider = Provider()
+    await closure(org)
+    await lifecycle.advance_closures(EvidenceStore(tmp_path), provider=provider)
+    assert provider.calls == [member] * asked and (await closure(org))["state"] == "retained"
+
+
 async def test_only_the_owner_can_close(workspaces):
     client, [(org, _, _, headers), _] = workspaces
     async with get_admin_session() as db:

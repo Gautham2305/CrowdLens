@@ -160,10 +160,11 @@ async def _stop_runs(org_id: uuid.UUID) -> bool:
 
 async def _cancel_memberships(org_id: uuid.UUID, provider: Any) -> None:
     """Record each acknowledged cancellation at once, so a later failure never repeats it."""
+    # After a failed or refunded payment the provider may still renew. Only "expired" is its own word that nothing follows.
     async with get_admin_session() as db:
         receipts = await db.scalar(text("SELECT provider_receipts FROM public.workspace_closures WHERE org_id = :org"), {"org": org_id})
         open_memberships = (await db.scalars(select(Subscription.external_membership_id).where(
-            Subscription.org_id == org_id, Subscription.status == "active", Subscription.cancel_at_period_end.is_(False)))).all()
+            Subscription.org_id == org_id, Subscription.status != "expired", Subscription.cancel_at_period_end.is_(False)))).all()
     for membership in open_memberships:
         if membership in receipts:
             continue

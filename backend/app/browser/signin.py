@@ -145,13 +145,13 @@ class StoredAccount:
             await page.fill("[data-cl-signin=user]", self.username)
         if not found["secret"]:
             # Some sites ask for the name first and for the password on the next screen.
-            await self._send(page, spec, "user")
+            await self._send(page, spec, "user", self.username)
             found = await self._fields(page, lambda row: row["secret"])
             if not found["secret"]:
                 raise self._stop("The site did not ask for a password after the user name. Links by email, "
                                  "single sign-on and one-time codes are not supported.")
         await page.fill("[data-cl-signin=secret]", self.password)
-        await self._send(page, spec, "secret")
+        await self._send(page, spec, "secret", self.password)
         left = await self._fields(page, lambda row: not row["passwords"])
         if left["passwords"]:
             raise self._stop("The site still asked for the password afterwards. Check the stored name and password.")
@@ -196,14 +196,14 @@ class StoredAccount:
         return row
 
     @staticmethod
-    async def _send(page: Page, spec: Any, name: str) -> None:
+    async def _send(page: Page, spec: Any, name: str, typed: str) -> None:
         """Press Enter as a person would, and use the button only when that sent nothing."""
         address = page.url
-        spec.submissions_left, spec.submit_from = 6, address
+        spec.typed, spec.submit_from = typed, address
         await page.press(f"[data-cl-signin={name}]", "Enter")
         for _ in range(15):
             await asyncio.sleep(0.1)
-            if spec.submissions_left < 6 or page.url != address:
+            if spec.typed is None or page.url != address:
                 return
         button = page.locator("[data-cl-signin=press]")
         if await button.count() and await page.locator(f"[data-cl-signin={name}]").count():

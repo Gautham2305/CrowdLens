@@ -15,7 +15,7 @@ from playwright.async_api import Error as BrowserError
 
 from backend.app.browser.capabilities import NOTHING, reads
 from backend.app.browser.driver import browser_environment, start_browser_driver
-from backend.app.browser.guard import NO_SPECULATION, NOTE_UNSEEN, ReadGuard, SignInGuard, is_static
+from backend.app.browser.guard import NO_SPECULATION, NOTE_UNSEEN, ReadGuard, SignInGuard, carries, is_static
 from backend.app.browser.network import ResourceJournal, browser_failure, origin_response, resource_identity
 from backend.app.browser.resources import MIB, BrowserSlots, SessionLimits, available_memory
 from backend.app.config import get_settings
@@ -48,10 +48,10 @@ class BrowserSessionSpec:
     record_har: bool = True
     record_video: bool = True
     storage_state: dict[str, Any] | None = None
-    # The visit that submits the stored sign-in form. The executor names the page just before it presses.
+    # The visit that submits the stored sign-in form. Just before it presses, the executor names the page and what it typed.
     sign_in: str | None = None
     submit_from: str | None = None
-    submissions_left: int = 0
+    typed: str | None = field(default=None, repr=False)
     extra_secrets: tuple[str, ...] = ()
     # Armed by the trusted executor before an observed interactive event.
     action_documents: set[str] | None = None
@@ -391,14 +391,15 @@ class BoundedBrowserPool:
                 if isinstance(guard, SignInGuard):
                     admission = (req.method, req.url) if req.method not in {"GET", "HEAD"} else None
                     if admission:
-                        # Only the stored form, only on the verified host, only right after the executor pressed.
+                        # One request for each press, on the verified host, and only the one that carries what was typed.
+                        # The site knows no session before it arrives, so a page gains nothing by adding requests of its own.
                         try:
                             # The page that opens afterwards is an ordinary page and may change nothing.
                             from_form = req.frame.url == spec.submit_from
                         except BrowserError:
                             from_form = False
-                        if from_form and spec.submissions_left:
-                            spec.submissions_left -= 1
+                        if from_form and req.method == "POST" and spec.typed and carries(req.post_data_buffer, spec.typed):
+                            spec.typed = None
                             guard.admitted.append(admission)
                     if reason := guard.refusal(req.url, req.method, req.resource_type):
                         await refuse(route, reason)

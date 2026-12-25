@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 from typing import Any
-from urllib.parse import urldefrag, urljoin, urlsplit
+from urllib.parse import unquote_plus, urldefrag, urljoin, urlsplit
 
 from playwright.async_api import Browser, CDPSession
 from playwright.async_api import Error as BrowserError
@@ -136,6 +137,13 @@ class ReadGuard:
         headers["content-security-policy"] = ", ".join(filter(None, (own, NO_SOCKETS, NOTHING_UNSEEN)))
         await route.fulfill(response=response, headers=headers)
         return None
+
+
+def carries(body: bytes | None, typed: str) -> bool:
+    """Tell whether a request holds a typed value, as a form, as JSON or as plain text."""
+    sent = (body or b"").decode("utf-8", "replace")
+    forms = (typed, json.dumps(typed)[1:-1], json.dumps(typed, ensure_ascii=False)[1:-1])
+    return bool(typed) and (any(form in sent for form in forms) or typed in unquote_plus(sent))
 
 
 class SignInGuard(ReadGuard):

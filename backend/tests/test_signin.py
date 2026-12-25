@@ -15,6 +15,7 @@ from backend.app import main
 from backend.app.appintel.explorer import entry_problem
 from backend.app.browser import signin
 from backend.app.browser.capabilities import authorized_reads, read_scope
+from backend.app.browser.guard import carries
 from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
 from backend.app.db.models import CredentialSet, DomainVerification, Environment, Organization, Run
 from backend.app.db.session import get_admin_session
@@ -85,7 +86,7 @@ def members():
                 self.answer(303, Location="/login")
             else:
                 self.answer(200 if path in state.pages else 404, state.pages.get(path, ""))
-        do_GET = do_POST = handle_any
+        do_GET = do_POST = do_PUT = do_DELETE = handle_any
 
         def log_message(self, *_):
             pass
@@ -191,6 +192,33 @@ async def test_the_pages_after_a_sign_in_cannot_use_the_new_session_to_change_an
         assert [row[:2] for row in members.served if row[0] == "POST"] == [("POST", "/login")]
     finally:
         await get_browser_pool().shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_sign_in_page_cannot_send_its_own_requests_beside_the_form(members):
+    members.login = ONE_STEP + """<script>document.forms[0].onsubmit = async event => {
+        event.preventDefault();
+        const typed = new URLSearchParams(new FormData(event.target)), send = (path, method, body) => fetch(path, {method, body}).catch(() => 0);
+        await Promise.all([send('/invoices/new', 'POST'), send('/invoices/41', 'DELETE'), send('/invoices/41', 'PUT', typed)]);
+        await send('/login', 'POST', typed);
+        await Promise.all([send('/invoices/new', 'POST'), send('/invoices/new', 'POST', typed), send('/invoices/41', 'DELETE')]);
+        location.href = '/';
+    };</script>"""
+    try:
+        with redact_observed_secrets():
+            state = await stored().state()
+        assert any(cookie["name"] == "member_session" for cookie in state["storage"]["cookies"])
+        assert [row[:2] for row in members.served if row[0] != "GET"] == [("POST", "/login")]
+    finally:
+        await get_browser_pool().shutdown()
+
+
+@pytest.mark.parametrize(("body", "found"), [
+    (b"email=a%40b.io&password=p%C3%A4ss+%22w%22%7E%261", True), ('{"password":"p\u00e4ss \\"w\\"~&1"}'.encode(), True),
+    (b'{"password":"p\\u00e4ss \\"w\\"~&1"}', True), ('--b\r\n\r\np\u00e4ss "w"~&1\r\n--b--'.encode(), True),
+    (b"email=a%40b.io", False), (b"", False), (None, False)])
+def test_the_form_is_known_by_what_was_typed(body, found):
+    assert carries(body, 'p\u00e4ss "w"~&1') is found
 
 
 @pytest.mark.asyncio

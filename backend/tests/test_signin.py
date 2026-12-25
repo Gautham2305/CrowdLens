@@ -40,6 +40,7 @@ def members():
     """A site that shows its product only to a browser with a session it issued."""
     class State:
         served: list[tuple[str, str, bool]] = []
+        asked: list[str] = []
         sessions: set[str] = set()
         login = ONE_STEP
         accept = True
@@ -47,7 +48,7 @@ def members():
         pages = {"/": APP, "/invoices": "<title>Invoices</title><h1>Invoices</h1><p>Invoice 41 is overdue.</p><a href=/>Home</a>"}
 
     state = State()
-    state.served, state.sessions, state.pages = [], set(), dict(State.pages)
+    state.served, state.asked, state.sessions, state.pages = [], [], set(), dict(State.pages)
 
     class Handler(BaseHTTPRequestHandler):
         def answer(self, status, body="", **headers):
@@ -64,6 +65,7 @@ def members():
             form = {key: value[0] for key, value in parse_qs(self.rfile.read(int(self.headers.get("content-length") or 0)).decode()).items()}
             path = self.path.split("?")[0]
             state.served.append((self.command, path, known))
+            state.asked.append(self.path)
             if path in {"/login", "/login/password"} and self.command == "GET":
                 self.answer(200, state.login if path == "/login" else ONE_STEP.replace("name=email type=email", "name=hidden type=hidden"))
             elif path == "/login" and self.command == "POST":
@@ -174,7 +176,7 @@ async def test_other_ways_to_ask_and_to_remember(members):
 async def test_the_pages_after_a_sign_in_cannot_use_the_new_session_to_change_anything(members):
     members.pages |= {"/": """<title>Studio</title><h1>Dashboard</h1><img src=/logout><img src=/hop><script>
         fetch('/invoices/41/delete'); fetch('/invoices/new', {method: 'POST'}); fetch('/admin/export');
-        new SharedWorker('/worker.js');</script><iframe src=/logout></iframe>""",
+        fetch('/login?action=delete'); fetch('/profile?code=1&action=delete'); new SharedWorker('/worker.js');</script><iframe src=/logout></iframe>""",
         "/worker.js": "fetch('/from-worker', {method: 'POST'}); fetch('/invoices/42/delete');", "/invoices": "<h1>Invoices</h1>"}
     # A page that a guard sees as harmless, and that sends the browser on to a change.
     members.moved = {"/hop": "/logout"}
@@ -185,6 +187,7 @@ async def test_the_pages_after_a_sign_in_cannot_use_the_new_session_to_change_an
         paths = [row[1] for row in members.served]
         assert "/hop" in paths and "/worker.js" in paths, "the page has to try"
         assert not {"/logout", "/invoices/41/delete", "/invoices/42/delete", "/admin/export"} & set(paths)
+        assert not [path for path in members.asked if "action=delete" in path]
         assert [row[:2] for row in members.served if row[0] == "POST"] == [("POST", "/login")]
     finally:
         await get_browser_pool().shutdown()

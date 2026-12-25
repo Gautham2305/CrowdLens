@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urldefrag, urljoin, urlsplit
 
 from playwright.async_api import Browser, CDPSession
 from playwright.async_api import Error as BrowserError
@@ -133,7 +133,7 @@ class SignInGuard(ReadGuard):
 
     def __init__(self, scope: ReadScope | None, hosts: set[str], own: set[str], login_url: str, resources: ResourceJournal) -> None:
         super().__init__(scope, hosts, resources)
-        self.own, self.login_path = own, urlsplit(login_url).path or "/"
+        self.own, self.login_url, self.login_path = own, urldefrag(login_url).url, urlsplit(login_url).path or "/"
         # Page-level routing sees each request first and puts the one form here. A worker's request never gets there.
         self.admitted: list[tuple[str, str]] = []
 
@@ -150,10 +150,13 @@ class SignInGuard(ReadGuard):
             if (method, url) not in self.admitted:
                 return "state_change"
             self.admitted.remove((method, url))
+        if url == self.login_url:
+            return None
         path = urlsplit(url).path or "/"
         if path == self.login_path:
-            return None
-        if self.scope is not None and self.scope.excludes(path):
+            # The owner named this page, so its path may hold a word like "confirm". Its query is judged like any other.
+            url = urlsplit(url)._replace(path="/").geturl()
+        elif self.scope is not None and self.scope.excludes(path):
             return "excluded"
         return "state_change" if state_change_signal(url, resource_type) not in {None, "single_use"} else None
 

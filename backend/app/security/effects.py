@@ -80,10 +80,12 @@ def state_change_signal(url: str, resource_type: str = "document") -> str | None
         verbs = ACTIONS if any(map(_is_identifier, records)) else FOLDED_VERBS
         if any(_is_verb(segment, verbs) for segment in segments):
             return "path"
+    single_use = False
     for key, value in parse_qsl(parts.query, keep_blank_values=True):
         name = "".join(_words(key))
         if name in ACTIONS or (name in SELECTORS and _is_verb(value, ACTIONS)):
             return "query"
-        if resource_type == "document" and name in SINGLE_USE:
-            return "single_use"
-    return None
+        if name == "query" and "mutation" in value and "{" in value:
+            return "query"
+        single_use = single_use or (resource_type == "document" and name in SINGLE_USE)
+    return "single_use" if single_use else None

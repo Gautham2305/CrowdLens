@@ -15,6 +15,9 @@ from backend.app.security.effects import STATIC_TYPES, state_change_signal
 PATH = re.compile(r"/[A-Za-z0-9_./~%@:+,-]{0,511}")
 HOST = re.compile(r"(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]")
 MAX_READ_BODY = 64 * 1024
+# The tokens of the GraphQL specification: block strings, strings, comments, blanks, braces, names, and numbers with punctuation.
+GRAPHQL = re.compile(r'''"""(?:\\"""|[^"]|"(?!""))*+"""|"(?!"")(?:\\[^\r\n]|[^"\\\r\n])*+"|#[^\r\n]*+|[ \t\r\n,\ufeff]++'''
+                     r'''|(?P<brace>[{}])|(?P<name>[_A-Za-z][_0-9A-Za-z]*+)|[-+.0-9!$&():=@\[\]|]''')
 
 
 def _path(value: str) -> str:
@@ -28,34 +31,42 @@ def _under(path: str, prefix: str) -> bool:
     return prefix == "/" or path == prefix.rstrip("/") or path.startswith(prefix.rstrip("/") + "/")
 
 
+def _only_queries(document: str) -> bool:
+    """Read the document as GraphQL does. Text that the grammar does not know is refused, never skipped."""
+    position = depth = 0
+    while position < len(document):
+        token = GRAPHQL.match(document, position)
+        if token is None:
+            return False
+        position = token.end()
+        if token["brace"]:
+            depth += 1 if token["brace"] == "{" else -1
+            if depth < 0:
+                return False
+        elif depth == 0 and token["name"] in {"mutation", "subscription"}:
+            return False
+    return depth == 0
+
+
+def _single_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    if len({key for key, _ in pairs}) < len(pairs):
+        raise ValueError("Servers differ in which of two equal keys they read")
+    return dict(pairs)
+
+
 def graphql_read(body: bytes | str | None) -> bool:
     """Accept a body only when every GraphQL operation in it is a plain query."""
     if not body or len(body) > MAX_READ_BODY:
         return False
     try:
-        payload = json.loads(body)
-    except ValueError:
+        payload = json.loads(body.decode() if isinstance(body, bytes) else body, object_pairs_hook=_single_keys)
+    except (ValueError, RecursionError):
         return False
     operations = payload if isinstance(payload, list) else [payload]
-    if not operations or not all(isinstance(item, dict) for item in operations):
-        return False
-    for item in operations:
-        document = item.get("query")
-        if not isinstance(document, str):
-            # A persisted operation hides what it does.
-            return False
-        code = re.sub(r'"""[\s\S]*?"""|"(?:\\.|[^"\\\n])*"|#[^\n]*', " ", document)
-        depth, outside = 0, []
-        for char in code:
-            if char == "{":
-                depth += 1
-            if depth == 0:
-                outside.append(char)
-            if char == "}":
-                depth -= 1
-        if depth or re.search(r"\b(?:mutation|subscription)\b", "".join(outside)):
-            return False
-    return True
+    # A persisted operation, named by an id beside or instead of the document, hides what it does.
+    return bool(operations) and all(
+        isinstance(item, dict) and not set(item) - {"query", "operationName", "variables", "extensions"}
+        and isinstance(item.get("query"), str) and _only_queries(item["query"]) for item in operations)
 
 
 @dataclass(frozen=True)

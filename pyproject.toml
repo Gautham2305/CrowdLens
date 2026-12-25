@@ -16,7 +16,6 @@ dependencies = [
     "httpx>=0.28.1,<1.0",
     "anthropic>=2.10.0,<3.0",
     "playwright==1.65.2",
-    "aiosmtpd>=1.4.6,<2.0",
     "cryptography>=50.0.0,<52.0",
     "PyJWT[crypto]>=2.15.0,<3.0",
     "dnspython>=2.9.0,<3.0",

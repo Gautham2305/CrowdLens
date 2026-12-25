@@ -120,7 +120,7 @@ def classify_action_risk(action: ProposedAction, ctx: PolicyContext) -> ActionRi
         if action.action_type == "hover":
             return ActionRisk.SUBMIT
 
-    if action.action_type in {"scroll", "wait_for", "inspect_text", "back", "read_inbox", "finish", "abandon", "report_issue"}:
+    if action.action_type in {"scroll", "wait_for", "inspect_text", "back", "finish", "abandon", "report_issue"}:
         return ActionRisk.READ
 
     combined_text = f"{action.element_label} {action.element_role}".strip()

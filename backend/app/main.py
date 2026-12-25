@@ -38,7 +38,6 @@ from backend.app.db.session import (
     get_tenant_session,
 )
 from backend.app.evidence.store import evidence_store
-from backend.app.inbox.service import get_inbox_service
 from backend.app.orchestrator import customer_jobs
 from backend.app.orchestrator.admission import (
     admit_funded_run,
@@ -109,6 +108,7 @@ async def _handle_execute_run(job: DurableJob) -> None:
             current.lease_expires_at = None
             run.cancel_requested = True
             await release_run(db, run, status="failed")
+            run.summary_json = {**(run.summary_json or {}), "stopped_reason": str(exc.detail)}
             return
         run.status = "running"
         if not resume:
@@ -164,8 +164,6 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     if settings.service_role in {"worker", "maintenance"}:
         raise RuntimeError("This service role uses its dedicated entry point.")
     await get_global_egress_proxy()
-    if settings.app_env != "test":
-        get_inbox_service().start_smtp()
     halt, upkeep = asyncio.Event(), None
     q = get_job_queue()
     q.register_handler("execute_run", _handle_execute_run)
@@ -181,7 +179,6 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         await upkeep
     await q.stop_background()
     await changes.stop()
-    get_inbox_service().stop_smtp()
     await get_browser_pool().shutdown()
     proxy = await get_global_egress_proxy()
     await proxy.stop()

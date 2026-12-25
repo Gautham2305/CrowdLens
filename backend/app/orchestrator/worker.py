@@ -11,7 +11,6 @@ from pathlib import Path
 from backend.app.browser.driver import start_browser_driver
 from backend.app.browser.pool import get_browser_pool
 from backend.app.config import get_settings
-from backend.app.inbox.service import get_inbox_service
 from backend.app.main import _handle_execute_run, _handle_scheduled_trigger
 from backend.app.orchestrator import customer_jobs, liveness
 from backend.app.orchestrator.queue import get_job_queue
@@ -70,7 +69,6 @@ async def main() -> None:
     finally:
         reporter.cancel()
         await queue.stop_background(drain_seconds=120 if shutdown.is_set() else 0)
-        get_inbox_service().stop_smtp()
         await get_browser_pool().shutdown()
 
 

@@ -1,4 +1,4 @@
-"""Evidence Verification Pipeline: 3x zero-LLM deterministic replay, Judge, Dedupe & Severity Rubric."""
+"""Group observations into defects, repeat and independently check them, and publish what survives. No model takes part."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ from typing import Any, Literal
 from urllib.parse import urljoin, urlparse
 
 from playwright.async_api import Error as BrowserError
-from pydantic import BaseModel, Field
 
 from backend.app.agent.journey import element_identity, fingerprint, page_context
 from backend.app.agent.observations import ObservedControl, unnamed_controls
@@ -42,19 +41,11 @@ from backend.app.evidence.store import EvidenceStore, StoredArtifact
 from backend.app.evidence.verifier import KIND as VERDICT_KIND
 from backend.app.evidence.verifier import ORACLES, Claim, Verifier, claim_kind, error_identity, seal
 from backend.app.evidence.verifier import STATUSES as VERDICT_STATUSES
-from backend.app.llm.gateway import LLMGateway
-from backend.app.perception.serializer import capture_observation, wrap_untrusted_content
+from backend.app.perception.serializer import capture_observation
 from backend.app.security.http_client import http_origin
 from backend.app.security.policy_gate import PolicyContext, ProposedAction, evaluate_action
 from backend.app.security.redactor import redact_evidence, redact_evidence_url, redact_text
 from backend.app.security.ssrf import SSRFBlockedError
-
-
-class JudgeVerdict(BaseModel):
-    supported_by_evidence: bool
-    reason: str
-    cited_evidence_keys: list[str] = Field(default_factory=list)
-    adjusted_confidence: float = Field(ge=0.0, le=1.0)
 
 
 @dataclass
@@ -92,7 +83,7 @@ def compute_cluster_signature(cf: CandidateFinding) -> str:
         return cf.canonical_defect
     cause = detail.get("root_cause") or detail.get("rule_id") or " ".join(cf.title.casefold().split())
     affected = {key: detail[key] for key in (
-        "selector", "targets", "locator", "nodes", "elements", "url", "image_src", "map_url", "param", "cookie",
+        "selector", "targets", "locator", "nodes", "elements", "url", "image_src", "map_url", "param", "cookie_name",
         "engine", "cycle", "error", "errors", "pageerror", "missing_headers", "snippet", "target_path", "viewport", "disclosure",
     ) if key in detail}
     for key in ("nodes", "elements", "missing_headers"):
@@ -111,8 +102,9 @@ def _has_grounded_evidence(cf: CandidateFinding) -> bool:
                 and evidence.reference == "ev-" + evidence.defect and cf.category == expected_category
                 and bool(evidence.element))
     if cf.provenance == "synthetic_behavioral":
-        # Aggregate friction is a measurement. An LLM recommendation plus a visited URL is not evidence.
-        return bool(cf.evidence_detail.get("total_sessions") and cf.evidence_detail.get("step_funnel"))
+        # Friction needs a place, a count and the personas who met it. A model's opinion about a page is not evidence.
+        detail = cf.evidence_detail
+        return bool(detail.get("times") and detail.get("personas") and (detail.get("element") or detail.get("visited")))
     return bool(cf.evidence_detail or cf.screenshot_png)
 
 
@@ -120,6 +112,9 @@ def defect_signature(group: list[CandidateFinding]) -> str:
     """Name the defect rather than the place. The same component or the same failing request is one defect on any route."""
     detail = next((c.evidence_detail for c in group if c.evidence_detail.get("component")), group[0].evidence_detail)
     cause, category = cause_of(group[0].category, detail), group[0].category
+    if detail.get("occluder_component"):
+        # One bar that covers three buttons is one thing to fix.
+        return fingerprint("defect", cause, detail["occluder_component"])
     if detail.get("component"):
         return fingerprint("defect", cause, detail["component"])
     if category == "functional":
@@ -336,7 +331,6 @@ async def verify_and_assemble_findings(
     total_personas: int,
     allowed_primary_hosts: set[str],
     store: EvidenceStore,
-    llm_gateway: LLMGateway | None = None,
     do_live_replay: bool = True,
     allow_media: bool = True,
     extra_secrets: tuple[str, ...] = (),
@@ -376,17 +370,17 @@ async def verify_and_assemble_findings(
 
     verdicts: dict[str, tuple[str, dict[str, Any], str | None]] = {}
     claims: dict[str, Claim] = {}
+    verifier = Verifier(run_id, allowed_primary_hosts, open_state)
     if checking and report_version == 2:
         for signature, primary in chosen.items():
             kind = claim_kind(primary.category, primary.evidence_detail)
             if kind and not primary.evidence_detail.get("testing_limitation") and not primary.evidence_detail.get("advisory"):
                 claims[signature] = Claim(signature, primary.url, kind, primary.engine, primary.evidence_detail)
-        verifier = Verifier(run_id, allowed_primary_hosts, open_state)
         verdicts = await verifier.review(list(claims.values()))
 
     if stats is not None:
         stats.update(candidates=len(candidates), rejected_without_evidence=len(candidates) - len(grounded),
-                     duplicates=len(grounded) - len(places), distinct_defects=len(defects), rejected_by_judge=0,
+                     duplicates=len(grounded) - len(places), distinct_defects=len(defects),
                      unnamed_controls_replayed=len(checked_controls), unnamed_controls_reproduced=len(reproduced_controls),
                      visual_ratings_reproduced=len(reproduced_ratings), exact_probe_candidates=sum(
                          exact_probe_kind(candidate) is not None for candidate in samples), exact_probes_reproduced=len(verified_probes),
@@ -487,29 +481,6 @@ async def verify_and_assemble_findings(
                                          primary.category, evidence_detail, evidence_refs)
 
         confidence = primary.confidence
-        # Independent evidence-only Judge check for synthetic behavioral claims
-        if provenance == "synthetic_behavioral" and llm_gateway and llm_gateway.is_live_configured:
-            verdict, _ = await llm_gateway.generate_structured(
-                tier="smart",
-                bucket="judge",
-                system_prompt=(
-                    "You are an independent Verification Judge. Reject any claim not directly supported by the provided evidence JSON. "
-                    "Never approve ungrounded assumptions."
-                ),
-                user_text=wrap_untrusted_content(f"Claim: {redact_evidence(primary.title, extra_secrets)} — "
-                          f"{redact_evidence(primary.summary, extra_secrets)}\nEvidence: {detail_bytes.decode('utf-8')}"),
-                schema_model=JudgeVerdict,
-                org_id=org_id,
-                run_id=run_id,
-                max_tokens=300,
-            )
-            if not verdict.supported_by_evidence:
-                if stats is not None:
-                    stats["rejected_by_judge"] += 1
-                outcomes[signature] = ("rejected_by_judge", json_art.sha256)
-                continue
-            confidence = verdict.adjusted_confidence
-
         status = None
         if signature in verdicts:
             status, seen, session = verdicts[signature]
@@ -518,6 +489,10 @@ async def verify_and_assemble_findings(
             proof = store.put_bytes(org_id=org_id, run_id=run_id, kind=VERDICT_KIND, content_type="application/json", data=body)
             all_artifacts.append(proof)
             evidence_refs.append({"kind": VERDICT_KIND, "sha256": proof.sha256, "url": evidence_url, "verdict": body.decode()})
+            if allow_media and not extra_secrets and (picture := verifier.pictures.get(signature)):
+                crop = store.put_bytes(org_id=org_id, run_id=run_id, kind="element_crop", content_type="image/png", data=picture)
+                all_artifacts.append(crop)
+                evidence_refs.append({"kind": "element_crop", "sha256": crop.sha256, "url": evidence_url})
             if status == "contradicted":
                 # The independent check looked at the same element and disagreed. Keep the record and do not publish the claim.
                 outcomes[signature] = ("contradicted", proof.sha256)

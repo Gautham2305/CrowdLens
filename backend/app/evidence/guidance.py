@@ -11,6 +11,7 @@ _IMPACT = {
     "button-name": BLOCKS, "link-name": BLOCKS, "label": BLOCKS, "select-name": BLOCKS, "aria-input-field-name": BLOCKS,
     "aria-command-name": BLOCKS, "input-button-name": BLOCKS, "aria-toggle-field-name": BLOCKS, "unnamed_control": BLOCKS,
     "control_occluded": BLOCKS, "unresponsive_control": BLOCKS, "stuck_busy": BLOCKS, "keyboard_focus_dropped": BLOCKS,
+    "keyboard_focus_trap": BLOCKS, "price_conflict": BLOCKS, "entitlement_not_granted": BLOCKS, "silent_decline": BLOCKS,
     "document-title": COSMETIC, "html-has-lang": COSMETIC, "target-size": COSMETIC, "focus_style_observation": COSMETIC,
 }
 
@@ -32,8 +33,8 @@ def severity_of(category: str, detail: dict[str, Any], *, confirmed: bool, sprea
     impact = _IMPACT.get(cause, DEGRADES)
     if cause == "failed_request":
         impact = BLOCKS if int(detail.get("status") or 0) >= 500 or detail.get("resource_type") == "document" else DEGRADES
-    if category == "security_hygiene" and not detail.get("map_url"):
-        impact = COSMETIC
+    if category == "security_hygiene":
+        impact = DEGRADES if cause in {"prompt_injection", "secret_in_address"} or cause == "cookie_flags" else COSMETIC
     wide = spread >= 3 and spread >= 0.3 * max(1, routes)
     score = impact + (0.5 if wide else 0) + (1 if on_journey else 0)
     level = "critical" if score >= 4.5 else "high" if score >= 3.5 else "medium" if score >= 2 else "low"
@@ -107,6 +108,38 @@ def recommendation(category: str, detail: dict[str, Any], standards: list[str]) 
                              "The median time from the press to the next paint is under 200 ms."),
         "keyboard_focus_dropped": (f"Find the script that blurs {at} on focus and remove it. If the element is replaced, move focus to its replacement.",
                                    f"After Tab reaches {at}, focus stays there until the next Tab press."),
+        "symbol_only_name": (f"Add an aria-label to {at} that says what it does, for example \"Settings\" or \"Close\".", f"{at} has a name made of words in the accessibility tree."),
+        "placeholder_only_label": (f"Give {at} a visible label and connect it with `for` and `id`. Keep the placeholder for an example only.",
+                                   f"The label stays visible while someone types in {at}, and clicking it focuses the field."),
+        "keyboard_focus_trap": (f"Let Tab and Shift+Tab leave the group that holds {at}. If it is a dialog, close it with Escape and return focus to the control that opened it.",
+                                "Pressing Tab repeatedly reaches every control on the page, and Escape closes an open dialog."),
+        "price_conflict": (f"Decide which price of \"{detail.get('plan')}\" is right, and read it from one source on every page.",
+                           f"Every page that shows \"{detail.get('plan')}\" states the same price for the same period."),
+        "silent_decline": ("Show why the card was declined next to the card field, keep what the buyer typed and let them try another card.",
+                           "A declined test card produces a message that screen readers announce."),
+        "entitlement_not_granted": ("Trace the payment event from the provider to the account's plan. Grant the plan from the signed event, not from the return page.",
+                                    f"After a successful test payment the page shows \"{detail.get('expected_text')}\"."),
+        "cancellation_friction": ("Let people cancel in as few steps as it took to subscribe. One confirmation is enough.", "Cancelling takes at most two steps."),
+        "missing_security_headers": (f"Send these headers on every page: {', '.join(detail.get('missing_headers') or [])}. Set them once at the proxy or framework level.",
+                                     "Every listed address returns them."),
+        "weak_content_security_policy": ("Replace inline scripts with files or nonces, then remove 'unsafe-inline', 'unsafe-eval' and wildcard hosts from script-src.",
+                                         "The policy allows no inline script without a nonce or a hash."),
+        "cookie_flags": (f"Set {', '.join(detail.get('missing') or [])} on the cookie \"{detail.get('cookie_name')}\".", "A fresh visit stores the cookie with these attributes."),
+        "secret_in_address": (f"Move \"{detail.get('param')}\" out of the address: use a cookie, a header or a one-time code. Replace every value that was already exposed.",
+                              f"No link or address carries \"{detail.get('param')}\"."),
+        "public_source_map": ("Stop publishing source maps, or upload them only to your error tracker. This matters most if comments or paths reveal internals.",
+                              f"{_path(detail.get('map_url'))} returns 404."),
+        "prompt_injection": ("Find out who put this hidden instruction on the page and remove it. If users can submit content, strip hidden text from it.",
+                             "The page holds no hidden text that addresses automated readers."),
+        "friction_dead_click": (f"Make \"{detail.get('element')}\" respond, or stop it from looking like a control.{' ' + detail['suggestion'] if detail.get('suggestion') else ''}",
+                                f"Pressing \"{detail.get('element')}\" gives visible feedback."),
+        "friction_backtrack": (f"Check what people expect to find on {_path(detail.get('visited'))} and rename the link or add the missing information."
+                               f"{' ' + detail['suggestion'] if detail.get('suggestion') else ''}", "Fewer visitors return at once from that page."),
+        "engine_specific_error": (f"Reproduce the error in {str(detail.get('engine')).title()} and replace the feature that this browser does not support.",
+                                  "The page loads there without the error."),
+        "engine_specific_layout": (f"Compare the element in {str(detail.get('engine')).title()} with the other browsers and fix the rule that they read differently.",
+                                   "The element has the same place and a similar size in every browser."),
+        "degrades_under_smoke_load": ("Profile the slowest route in the results and add caching or a query index there first.", "The same smoke load stays within its thresholds."),
         "rating_missing_alternative": (f"Give {at} a text equivalent such as \"Rated 4 out of 5\".", f"{at} exposes its value in the accessibility tree."),
         "visual_heading_no_role": (f"If {at} introduces a section, use the matching heading element.", f"{at} appears in the page's heading outline."),
     }

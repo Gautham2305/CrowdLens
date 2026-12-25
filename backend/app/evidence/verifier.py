@@ -19,9 +19,9 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from itertools import zip_longest
 from typing import Any
-from urllib.parse import urldefrag, urljoin, urlsplit
+from urllib.parse import parse_qsl, urldefrag, urljoin, urlsplit
 
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageDraw
 from playwright.async_api import Error as BrowserError
 
 from backend.app.browser.network import resource_identity
@@ -81,6 +81,8 @@ def claim_kind(category: str, detail: dict[str, Any]) -> str | None:
              "meta-viewport": "zoom_disabled"}
     if rule in fixed:
         return fixed[rule]
+    if cause in {"symbol_only_name", "placeholder_only_label", "keyboard_focus_trap", "keyboard_focus_dropped", "price_conflict", "cookie_flags", "public_source_map", "secret_in_address"}:
+        return cause
     if cause in {"horizontal_overflow", "control_occluded", "missing_fragment_target", "unresponsive_control", "stuck_busy", "alert_after_action"}:
         return cause
     if category == "functional" and isinstance(detail.get("status"), int) and detail["status"] >= 400:
@@ -136,9 +138,30 @@ async def _pixels(page, clip: tuple[float, float, float, float]) -> Image.Image 
     return Image.open(io.BytesIO(data)).convert("RGB")
 
 
+async def picture_of(session, selector: str) -> bytes | None:
+    """The element with a little of the page around it, outlined, taken in a signed-out browser."""
+    await session.page.locator(selector).first.scroll_into_view_if_needed(timeout=1500)
+    box = await session.page.locator(selector).first.bounding_box(timeout=1500)
+    if not box:
+        return None
+    left, top = max(0, box["x"] - 90), max(0, box["y"] - 70)
+    view = await _pixels(session.page, (left, top, min(left + 760, box["x"] + box["width"] + 90), min(top + 460, box["y"] + box["height"] + 70)))
+    if view is None:
+        return None
+    ImageDraw.Draw(view).rectangle([max(0, box["x"] - left - 3), max(0, box["y"] - top - 3), min(view.width - 1, box["x"] - left + box["width"] + 3),
+                                    min(view.height - 1, box["y"] - top + box["height"] + 3)], outline="#d11a2a", width=2)
+    out = io.BytesIO()
+    view.save(out, format="PNG", optimize=True)
+    return out.getvalue()
+
+
 async def _content_width(cdp) -> tuple[float, float]:
     metrics = await cdp.send("Page.getLayoutMetrics")
-    return metrics["cssContentSize"]["width"], metrics["cssLayoutViewport"]["clientWidth"]
+    # A phone zooms out until wide content fits, and then its layout viewport is as wide as that content. The width that the
+    # page was laid out for stays with the root element.
+    root = (await cdp.send("Runtime.evaluate", {"expression": "document.documentElement.clientWidth", "returnByValue": True}))["result"].get("value")
+    view = metrics["cssLayoutViewport"]["clientWidth"]
+    return metrics["cssContentSize"]["width"], min(view, root) if root else view
 
 
 # --- Oracles -------------------------------------------------------------------------------------------------------------------------
@@ -161,6 +184,31 @@ async def accessible_name(look: Look) -> Verdict:
         return "contradicted", seen
     properties = {item["name"]: item["value"].get("value") for item in ax.get("properties", [])}
     return ("unconfirmed", {**seen, "disabled": True}) if properties.get("disabled") else ("independently_verified", seen)
+
+
+async def symbol_only_name(look: Look) -> Verdict:
+    """The name that assistive technology receives has no letter and no digit in it."""
+    node = await _node(look.cdp, look.claim.detail.get("selector"))
+    if node is None or await _box(look.cdp, node) is None:
+        return "unconfirmed", {"reason": "element_not_unique"}
+    ax = await _ax(look.cdp, node)
+    name = str((ax.get("name") or {}).get("value") or "").strip()
+    if ax.get("ignored") is not False or not name:
+        return "unconfirmed", {"ignored": ax.get("ignored")}
+    readable = any(character.isalnum() for character in name + str((ax.get("description") or {}).get("value") or ""))
+    return ("contradicted" if readable else "independently_verified"), {"name": name[:20]}
+
+
+async def placeholder_only_label(look: Look) -> Verdict:
+    """Chromium says where the field's name came from."""
+    node = await _node(look.cdp, look.claim.detail.get("selector"))
+    if node is None or await _box(look.cdp, node) is None:
+        return "unconfirmed", {"reason": "element_not_unique"}
+    name = (await _ax(look.cdp, node)).get("name") or {}
+    used = [source["type"] for source in name.get("sources", []) if (source.get("value") or {}).get("value") and not source.get("superseded")]
+    if not used:
+        return "unconfirmed", {"reason": "no_name_source"}
+    return ("independently_verified" if used == ["placeholder"] else "contradicted"), {"named_by": used}
 
 
 def _luminance(color: tuple[int, ...]) -> float:
@@ -462,15 +510,121 @@ async def alert_after_action(look: Look) -> Verdict:
     return ("independently_verified" if wanted and any(wanted in value for value in alerts) else "unconfirmed"), {"alerts": len(alerts)}
 
 
+async def _focused(cdp) -> int | None:
+    """The element that Chromium's accessibility tree calls focused, by its stable node id."""
+    for node in (await cdp.send("Accessibility.getFullAXTree"))["nodes"]:
+        focused = any(item["name"] == "focused" and (item["value"] or {}).get("value") for item in node.get("properties", []))
+        if focused and (node.get("role") or {}).get("value") != "RootWebArea":
+            return node.get("backendDOMNodeId")
+    return None
+
+
+async def _key(cdp, key: str, code: int, modifiers: int = 0) -> None:
+    for kind in ("keyDown", "keyUp"):
+        await cdp.send("Input.dispatchKeyEvent", {"type": kind, "key": key, "code": key, "windowsVirtualKeyCode": code, "modifiers": modifiers})
+
+
+async def keyboard_focus_trap(look: Look) -> Verdict:
+    """Put focus on the control, then try Tab, Shift+Tab and Escape. A trap is a small set of controls that none of them leaves."""
+    node = await _node(look.cdp, look.claim.detail.get("selector"))
+    if node is None:
+        return "unconfirmed", {"reason": "control_not_found"}
+    reachable = {row.get("backendDOMNodeId") for row in (await look.cdp.send("Accessibility.getFullAXTree"))["nodes"]
+                 if any(item["name"] == "focusable" and (item["value"] or {}).get("value") for item in row.get("properties", []))
+                 and (row.get("role") or {}).get("value") != "RootWebArea"}
+    await look.cdp.send("DOM.focus", {"nodeId": node})
+    visited: set[int | None] = {await _focused(look.cdp)}
+    for key, code, shift, times in (("Tab", 9, 0, 6), ("Tab", 9, 8, 6), ("Escape", 27, 0, 1), ("Tab", 9, 0, 4)):
+        for _ in range(times):
+            await _key(look.cdp, key, code, shift)
+            visited.add(await _focused(look.cdp))
+    seen = {"controls_reached": len(visited), "controls_on_page": len(reachable)}
+    if None in visited or len(visited) > 3 or len(reachable - visited) < 2:
+        return "contradicted", seen
+    modal = await look.page.evaluate("s => !!document.querySelector(s)?.closest('dialog:modal,[aria-modal=true]')", look.claim.detail["selector"])
+    # A modal may hold focus on purpose, when it offers a way out that this check did not press.
+    return ("unconfirmed" if modal else "independently_verified"), {**seen, "inside_modal": modal}
+
+
+async def keyboard_focus_dropped(look: Look) -> Verdict:
+    """Focus the control through the protocol and ask the accessibility tree, a moment later, who has focus."""
+    node = await _node(look.cdp, look.claim.detail.get("selector"))
+    if node is None:
+        return "unconfirmed", {"reason": "control_not_found"}
+    wanted = (await look.cdp.send("DOM.describeNode", {"nodeId": node}))["node"]["backendNodeId"]
+    await look.cdp.send("DOM.focus", {"nodeId": node})
+    await look.page.wait_for_timeout(250)
+    holder = await _focused(look.cdp)
+    if holder == wanted:
+        return "contradicted", {"kept_focus": True}
+    return ("independently_verified" if holder is None else "unconfirmed"), {"kept_focus": False, "moved_elsewhere": holder is not None}
+
+
+async def price_conflict(look: Look) -> Verdict:
+    """Read each page through the accessibility tree and look for the plan's name and its stated price."""
+    rows, shown = look.claim.detail.get("prices") or [], []
+    plan = " ".join(str(look.claim.detail.get("plan") or "").split()).casefold()
+    for row in rows[:4]:
+        await look.page.goto(row["url"], wait_until="load", timeout=12_000)
+        names = " | ".join(" ".join(str((node.get("name") or {}).get("value") or "").split())
+                           for node in (await look.cdp.send("Accessibility.getFullAXTree"))["nodes"] if not node.get("ignored"))
+        digits = re.sub(r"(?<=\d)[\s,.\u00a0](?=\d{3}(?!\d))", "", names).replace(",", ".")
+        amount = f"{row['amount']:g}"
+        shown.append(bool(plan and plan in names.casefold() and re.search(rf"(?<![\d.]){re.escape(amount)}(?:\.0+|0)?(?![\d]|\.\d)", digits)))
+    if look.claim.detail.get("link") and len(rows) == 2 and shown[0]:
+        # The page behind the link has its own wording, so ask only that it shows its amount and never the promised one.
+        first, second = (re.search(rf"(?<![\d.]){re.escape(f'{row["amount"]:g}')}(?:\.0+|0)?(?![\d]|\.\d)", digits) for row in rows)
+        shown[1] = bool(second and not first)
+    distinct = len({row["amount"] for row in rows[:4]})
+    return ("independently_verified" if distinct > 1 and len(shown) > 1 and all(shown) else "unconfirmed"), {"pages_that_show_the_price": sum(shown), "pages": len(shown)}
+
+
+async def cookie_flags(look: Look) -> Verdict:
+    """The browser's own cookie store, not the text of a response header."""
+    stored = [row for row in (await look.cdp.send("Network.getCookies"))["cookies"] if row["name"] == look.claim.detail.get("cookie_name")]
+    if len(stored) != 1:
+        return "unconfirmed", {"reason": "cookie_not_stored"}
+    absent = {"Secure": not stored[0]["secure"], "HttpOnly": not stored[0]["httpOnly"], "SameSite": "sameSite" not in stored[0]}
+    claimed = look.claim.detail.get("missing") or []
+    hit = [name for name in claimed if absent.get(name)]
+    return ("independently_verified" if claimed and hit == claimed else "contradicted" if not hit else "unconfirmed"), {"missing": hit}
+
+
+async def public_source_map(look: Look) -> Verdict:
+    """A browser that opens the address receives a map that names source files."""
+    response = await look.page.goto(str(look.claim.detail.get("map_url") or ""), wait_until="load", timeout=12_000)
+    if response is None or not response.ok:
+        return "contradicted", {"status": response.status if response else None}
+    try:
+        body = json.loads(await response.text())
+    except ValueError:
+        return "contradicted", {"readable": False}
+    good = isinstance(body, dict) and body.get("version") == 3 and bool(body.get("sources"))
+    return ("independently_verified" if good else "contradicted"), {"sources": len(body.get("sources") or []) if isinstance(body, dict) else 0}
+
+
+async def secret_in_address(look: Look) -> Verdict:
+    """The parsed document holds a link or a location with that parameter. Its value is never recorded."""
+    root = (await look.cdp.send("DOM.getDocument", {"depth": 0}))["root"]["nodeId"]
+    param = str(look.claim.detail.get("param") or "")
+    found = [look.page.url]
+    for node in (await look.cdp.send("DOM.querySelectorAll", {"nodeId": root, "selector": f"a[href*={json.dumps(param + '=')}]"}))["nodeIds"][:20]:
+        found.append((await _attributes(look.cdp, node)).get("href", ""))
+    values = [value for address in found for key, value in parse_qsl(urlsplit(address).query) if key == param]
+    return ("independently_verified" if any(len(value) >= 16 for value in values) else "contradicted"), {"addresses": len(values)}
+
+
 ORACLES: dict[str, Callable[[Look], Awaitable[Verdict]]] = {
-    "accessible_name": accessible_name, "contrast": contrast, "target_size": target_size, "document_title": document_title,
+    "accessible_name": accessible_name, "symbol_only_name": symbol_only_name, "placeholder_only_label": placeholder_only_label, "contrast": contrast, "target_size": target_size, "document_title": document_title,
     "page_language": page_language, "zoom_disabled": zoom_disabled, "horizontal_overflow": horizontal_overflow,
     "control_occluded": control_occluded, "failed_request": failed_request, "uncaught_exception": uncaught_exception,
     "missing_fragment_target": missing_fragment_target, "unresponsive_control": unresponsive_control, "stuck_busy": stuck_busy,
-    "alert_after_action": alert_after_action,
+    "alert_after_action": alert_after_action, "keyboard_focus_trap": keyboard_focus_trap, "keyboard_focus_dropped": keyboard_focus_dropped,
+    "price_conflict": price_conflict, "cookie_flags": cookie_flags, "public_source_map": public_source_map, "secret_in_address": secret_in_address,
 }
 # These alter the page or navigate, so each needs a session of its own.
-SOLITARY = {"horizontal_overflow", "control_occluded", "missing_fragment_target", "unresponsive_control", "stuck_busy"}
+SOLITARY = {"horizontal_overflow", "control_occluded", "missing_fragment_target", "unresponsive_control", "stuck_busy", "keyboard_focus_trap", "keyboard_focus_dropped",
+            "price_conflict", "public_source_map"}
 # A blocked input of these types leaves the evidence without a basis.
 NEEDS = {"contrast": {"stylesheet", "image"}, "target_size": {"stylesheet", "font"}, "horizontal_overflow": {"stylesheet", "font", "image", "script"},
          "control_occluded": {"stylesheet", "script"}, "accessible_name": {"script"}, "uncaught_exception": {"script", "stylesheet", "document"},
@@ -513,6 +667,7 @@ class Verifier:
         self.run_id, self.hosts, self.open_state = run_id, set(hosts), open_state
         self.remaining, self.seconds = sessions, seconds
         self.counts: Counter[str] = Counter()
+        self.pictures: dict[str, bytes] = {}
         self.contexts = 0
 
     async def review(self, claims: list[Claim]) -> dict[str, tuple[str, dict[str, Any], str | None]]:
@@ -585,6 +740,10 @@ class Verifier:
                     except (BrowserError, KeyError, ValueError) as exc:
                         status, seen = "unconfirmed", {"reason": type(exc).__name__}
                     result[claim.identity] = status, seen, identity
+                    if status == "independently_verified" and claim.detail.get("selector"):
+                        with contextlib.suppress(BrowserError, KeyError, ValueError, OSError):
+                            if picture := await picture_of(session, claim.detail["selector"]):
+                                self.pictures[claim.identity] = picture
         except (BrowserError, BrowserCapacityError, TimeoutError):
             return result
         return result

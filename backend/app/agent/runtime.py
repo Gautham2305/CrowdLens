@@ -797,7 +797,7 @@ async def run_persona_session(
                         device_name=bp.device.name,
                         modality=bp.input_modality,
                         screenshot_png=obs.raw_screenshot_png,
-                        evidence_detail={"snippet": inj},
+                        evidence_detail={"root_cause": "prompt_injection", "snippet": inj},
                     )
                 )
 

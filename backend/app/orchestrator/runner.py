@@ -6,6 +6,7 @@ import asyncio
 import base64
 import contextlib
 import json
+import logging
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -134,6 +135,10 @@ _event_bus = LiveRunEventBus()
 
 def get_run_event_bus() -> LiveRunEventBus:
     return _event_bus
+
+logger = logging.getLogger(__name__)
+# A page can hold the browser for ever. Each stage has its own limit, far above what a healthy one needs.
+DISCOVERY_SECONDS, SEAT_SECONDS, CHECK_SECONDS, VERIFY_SECONDS = 900, 1200, 600, 900
 
 
 async def execute_full_run(
@@ -265,7 +270,7 @@ async def execute_full_run(
     })
 
     # 1. Shared Application Discovery & Intelligence
-    discovery: DiscoveryResult = (units.discovery if units else await discover_application(
+    discovery: DiscoveryResult = (units.discovery if units else await asyncio.wait_for(discover_application(
         entry_url=entry_url,
         run_id=run_id_str,
         org_id=str(org_id),
@@ -282,7 +287,7 @@ async def execute_full_run(
         and settings.application_intelligence == "opus" and mode == "observe",
         allow_layout=settings.inference_layout_maps,
         unified_intelligence=unified, is_instant_audit=is_instant,
-    ))
+    ), DISCOVERY_SECONDS))
     if not resumed:
         # Persist isolated state understanding cache entries & AppModel
         async with get_tenant_session(org_id) as db:
@@ -635,8 +640,9 @@ async def execute_full_run(
                         memory={}, abandonment_cause=None, termination="no_objective",
                     )
                 else:
-                    with persona_wallet(persona.id):
-                        outcome = await _run_one_agent(index, persona, session_id)
+                    async with asyncio.timeout(SEAT_SECONDS):
+                        with persona_wallet(persona.id):
+                            outcome = await _run_one_agent(index, persona, session_id)
             except BudgetExceededError:
                 outcome = AgentSessionOutcome(
                     session_id=session_id, persona_id=persona.id, persona_name=persona.name,
@@ -645,7 +651,7 @@ async def execute_full_run(
                     measured_latency_ms=0, steps=[], candidate_findings=[], recorded_actions=[],
                     memory={"inference_admission_closed": True}, abandonment_cause=None, termination="allowance_exhausted",
                 )
-            except (BrowserCapacityError, BrowserError):
+            except (BrowserCapacityError, BrowserError, TimeoutError):
                 outcome = AgentSessionOutcome(
                     session_id=session_id, persona_id=persona.id, persona_name=persona.name,
                     status="failed", outcome="The persona's browser session became unavailable.",
@@ -667,9 +673,26 @@ async def execute_full_run(
     # 4. Run All Applicable Deterministic Quality Engines
     await progress.publish(org_id, run_id, {"type": "phase", "phase": "engines"})
     await bus.publish(run_id_str, {"type": "phase", "phase": "engines", "message": "Running deterministic testing engines"})
+    broken_checks: dict[str, str] = {}
+
+    async def bounded_check(engine: str, operation):
+        """A check that breaks or never ends costs the report one section. It must not cost the customer every finished seat."""
+        try:
+            async with asyncio.timeout(CHECK_SECONDS):
+                return await operation()
+        except Exception as exc:
+            logger.warning("The %s check stopped (%s).", engine, type(exc).__name__)
+            return [], {"check_stopped": "time_limit" if isinstance(exc, TimeoutError) else "internal_error"}
+
     async def measured_unit(engine: str, operation):
+        found = await saved_unit(engine, operation)
+        if reason := found[1].get("check_stopped"):
+            broken_checks[engine] = reason
+        return found
+
+    async def saved_unit(engine: str, operation):
         if not units:
-            return await operation()
+            return await bounded_check(engine, operation)
         if engine in units.specialists:
             saved = units.specialists[engine]
             return saved.findings, saved.metadata
@@ -678,7 +701,7 @@ async def execute_full_run(
             await lease.lock(db)
         if await queue.is_run_cancelled(run_id):
             raise RuntimeError("Cancelled before specialist execution.")
-        findings, metadata = await operation()
+        findings, metadata = await bounded_check(engine, operation)
         units.specialists[engine] = EngineResult(
             findings=[replace(f, screenshot_png=None) for f in findings], metadata=metadata)
         await lease.persist(units)
@@ -737,8 +760,8 @@ async def execute_full_run(
             return findings, {"urls": sorted(urls), "limits": limits}
 
         responsive_findings, viewport_results = await measured_unit("responsive", responsive_probe)
-        responsive_urls = set(viewport_results["urls"])
-        responsive_limits = viewport_results["limits"]
+        responsive_urls = set(viewport_results.get("urls", []))
+        responsive_limits = viewport_results.get("limits", [])
         all_candidates.extend(responsive_findings)
 
     xbr_meta: dict[str, Any] = {}
@@ -863,6 +886,10 @@ async def execute_full_run(
         engine_execution["load"] = {"status": load_meta.get("status", "inconclusive"),
                                     "reason": "See the recorded load execution outcome."}
 
+    for engine, reason in broken_checks.items():
+        engine_execution[engine] = {"status": "inconclusive", "reason": "This check ran out of time." if reason == "time_limit" else
+                                    "This check stopped because of a fault on our side. It says nothing about the site."}
+
     first_wave = {
         "navigation": {scope for outcome in agent_outcomes for scope in outcome.memory.get("observed_scope_ids", [])},
         "accessibility": {fingerprint(url) for url in a11y_meta.get("observed_urls", [])},
@@ -871,9 +898,9 @@ async def execute_full_run(
     }
     checks: list[Check] = []
     for engine in ("accessibility", "responsive", "performance"):
-        if cov_by_engine[engine].status == "scheduled":
+        if cov_by_engine[engine].status == "scheduled" and engine not in broken_checks:
             checks.append(engine)
-    if cov_by_engine["functional"].status == "scheduled":
+    if cov_by_engine["functional"].status == "scheduled" and "functional" not in broken_checks:
         checks.append("links")
     adviser = DeterministicAdviser()
     adviser_gateway = isolated_adviser_gateway or gw
@@ -928,7 +955,7 @@ async def execute_full_run(
     await progress.publish(org_id, run_id, {"type": "phase", "phase": "verification"})
     await bus.publish(run_id_str, {"type": "phase", "phase": "verification", "message": "Verifying and deduplicating findings"})
 
-    async def verify_candidates():
+    async def verify_candidates(*, fresh_browser: bool):
         stats: dict[str, int] = {}
         findings, artifacts = await verify_and_assemble_findings(
             run_id=run_id_str,
@@ -939,10 +966,9 @@ async def execute_full_run(
             total_personas=len(personas),
             allowed_primary_hosts=allowed_primary_hosts,
             store=store,
-            llm_gateway=None if grounded_intelligence else gw,
             do_live_replay=do_live_replay,
             allow_media=allow_media,
-            verify_browser_controls=unified and mode == "observe" and do_live_replay,
+            verify_browser_controls=fresh_browser,
             extra_secrets=extra_secrets,
             stats=stats,
             routes_inspected=len({row["url"] for row in states_list}),
@@ -952,7 +978,16 @@ async def execute_full_run(
         )
         return findings, artifacts, stats
 
-    verified_findings, finding_artifacts, verification_stats = await verify_candidates()
+    try:
+        async with asyncio.timeout(VERIFY_SECONDS):
+            verified_findings, finding_artifacts, verification_stats = await verify_candidates(
+                fresh_browser=unified and mode == "observe" and do_live_replay)
+    except TimeoutError:
+        # Publish what was measured and call none of it confirmed.
+        logger.warning("Independent verification ran out of time.")
+        do_live_replay = False
+        verified_findings, finding_artifacts, verification_stats = await verify_candidates(fresh_browser=False)
+        verification_stats["verification_timed_out"] = 1
 
     coordination_report = redact_evidence(coordination.report(), extra_secrets)
     if coordination_mode != "legacy":

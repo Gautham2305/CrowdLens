@@ -170,7 +170,7 @@ async def run_security_hygiene_engine(
                "weak_content_security_policy", next(iter(weak)), advisory=True, weaknesses=reasons, affected_urls=sorted(weak)[:20])
     for name, row in cookies.items():
         report(f"Cookie '{name}' lacks {', '.join(row['missing'])}", f"The response for {row['url']} sets this cookie without {', '.join(row['missing'])}.",
-               "cookie_flags", row["url"], hint="medium" if row["session"] else "low", cookie=name, missing=row["missing"], **({} if row["session"] else {"advisory": True}))
+               "cookie_flags", row["url"], hint="medium" if row["session"] else "low", cookie_name=name, missing=row["missing"], **({} if row["session"] else {"advisory": True}))
     for (path, key), page in leaks.items():
         report(f"A link carries the secret '{key}' in its address", f"An address under {path} contains '{key}'. Addresses end up in logs, history and referrer headers.",
                "secret_in_address", page, param=key, path=path)
@@ -178,7 +178,7 @@ async def run_security_hygiene_engine(
         report("A source map is public", f"{address} lets anyone read the original source of this script.", "public_source_map", address, hint="low", map_url=address)
     return findings, {
         "headers_checked": bool(headers_by_page), "missing_headers": sorted(absent_on), "document_headers": headers_by_page, "weak_policies": weak,
-        "insecure_cookies": [{"cookie": name, "missing": row["missing"]} for name, row in cookies.items()],
+        "insecure_cookies": [{"cookie_name": name, "missing": row["missing"]} for name, row in cookies.items()],
         "query_leaks": [{"url": page, "param": key} for (_, key), page in leaks.items()], "exposed_source_maps": maps, "pages_unread": unread,
         "prompt_injections": len(injections),
     }

@@ -135,7 +135,10 @@ def classify_action_risk(action: ProposedAction, ctx: PolicyContext) -> ActionRi
         if re.search(r"\b(logout|unsubscribe|signout|delete|remove|confirm|submit)\b", combined_text, re.I):
             return ActionRisk.ACCOUNT_MUTATION
 
-    if action.is_payment_field or FINANCIAL_KEYWORDS.search(combined_text):
+    # "Annual billing" names a subject, not a payment. While the network boundary refuses every write, the subject alone is no reason
+    # to leave a control untested. Words that announce a payment still deny the press.
+    stated = re.sub(r"\bbilling\b", " ", combined_text, flags=re.I) if action.effects_contained and ctx.mode == "observe" else combined_text
+    if action.is_payment_field or FINANCIAL_KEYWORDS.search(stated):
         return ActionRisk.FINANCIAL
 
     if DESTRUCTIVE_KEYWORDS.search(combined_text):

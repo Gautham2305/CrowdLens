@@ -74,9 +74,9 @@ async def test_header_problems_are_one_finding_that_names_the_pages(monkeypatch)
     missing = by_cause["missing_security_headers"].evidence_detail
     assert missing["pages_by_header"] == {"content-security-policy": [root + "/b"], "x-frame-options": [root + "/b"]} and missing["advisory"]
     assert by_cause["weak_content_security_policy"].evidence_detail["affected_urls"] == [root + "/c"]
-    assert by_cause["cookie_flags"].evidence_detail["cookie"] == "sessionid"
+    assert by_cause["cookie_flags"].evidence_detail["cookie_name"] == "sessionid"
     assert by_cause["secret_in_address"].evidence_detail["param"] == "token" and meta["insecure_cookies"] == [
-        {"cookie": "sessionid", "missing": ["Secure", "HttpOnly", "SameSite"]}]
+        {"cookie_name": "sessionid", "missing": ["Secure", "HttpOnly", "SameSite"]}]
 
 
 def test_policy_quality_follows_browser_rules():

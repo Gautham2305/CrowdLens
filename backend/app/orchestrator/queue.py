@@ -232,6 +232,11 @@ class DurableJobQueue:
             run = await lock_job_run(db, job) if job.job_type == "execute_run" else None
             if run is not None and run.status in {"completed", "cancelled"}:
                 job.status = run.status
+            elif (run is not None and run.status == "running" and not run.cancel_requested and UNITS_KEY in job.payload_json
+                    and job.attempts < job.max_attempts):
+                # Finished seats and checks are saved. The next attempt continues after them and repeats none.
+                job.status = "pending"
+                job.available_at = datetime.now(UTC) + timedelta(seconds=5 * job.attempts)
             elif job.attempts >= job.max_attempts or (run is not None and run.status != "queued"):
                 await self._mark_terminal_failure(db, job, error_msg, run=run)
             else:

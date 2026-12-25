@@ -50,14 +50,15 @@ def fixture(status="independently_verified"):
 
 def test_receipt_binding_and_policy_veto():
     finding, signed = fixture()
-    row = _finding_labels(finding, signed)
+    published = {"category": finding.category, "metrics": finding.metrics_json}
+    row = {**published, **_finding_labels(finding, signed)}
     assert row["disposition"] == "confirmed_defect"
-    assert "toHaveAccessibleName" in generate_playwright_spec("", [row])
+    assert "toHaveAccessibleName" in generate_playwright_spec([row])
     for kind, digest in signed:
         invalid = signed - {(kind, digest)} | {("other", digest)}
-        row = _finding_labels(finding, invalid)
+        row = {**published, **_finding_labels(finding, invalid)}
         assert row["disposition"] != "confirmed_defect"
-        assert "toHaveAccessibleName" not in generate_playwright_spec("", [row])
+        assert "toHaveAccessibleName" not in generate_playwright_spec([row])
     for key in ("org_id", "run_id", "engine"):
         finding, signed = fixture()
         setattr(finding, key, "other")

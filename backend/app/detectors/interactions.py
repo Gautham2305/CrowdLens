@@ -115,10 +115,13 @@ async def _press(session, press: Press) -> None:
     await target.hover(timeout=2500)
     await page.wait_for_timeout(250)
     await page.evaluate(WATCH_JS)
-    before, picture = await page.evaluate(STATE_JS, press.step["css"]), await page.screenshot(type="png", caret="hide")
+    # A screenshot leaves a mark on text fields, so take it before the markup is read. Otherwise every press seems to change the page.
+    picture = await page.screenshot(type="png", caret="hide")
+    before = await page.evaluate(STATE_JS, press.step["css"])
     await page.wait_for_timeout(350)
     # A page that changes on its own cannot show that a press did nothing.
     restless = _moved_outside(picture, await page.screenshot(type="png", caret="hide"), before["box"])
+    before = await page.evaluate(STATE_JS, press.step["css"])
     errors, events, requests = len(session.page_errors), session.resources.position, len(session.response_events)
     session.spec.action_documents = set()
     await target.click(timeout=3000)

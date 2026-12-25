@@ -152,7 +152,8 @@ async def run_responsive_engine(
                     continue
                 try:
                     res = await page.evaluate(RESPONSIVE_AUDIT_JS, width)
-                    parts = await components(page, [row["selector"] for row in [*res["culprits"][:1], *res["occluded"][:6]]])
+                    parts = await components(page, [row["selector"] for row in [*res["culprits"][:1], *res["occluded"][:6]]]
+                                             + [row["occluder"] for row in res["occluded"][:6]])
                 except BrowserError:
                     limits.append({"url": url, "viewport": vp_name, **where, "reason": "layout_probe_unavailable"})
                     continue
@@ -189,7 +190,8 @@ async def run_responsive_engine(
                     report(f"Control '{occ['target']}' is covered at {vp_name}",
                            f"'{occ['occluded_by']}' covers {occ['covered_samples']} of {occ['samples']} points on the control, "
                            "and scrolling does not clear it.",
-                           {"root_cause": "control_occluded", **occ, "component": parts[offset + position]},
+                           {"root_cause": "control_occluded", **occ, "component": parts[offset + position],
+                            "occluder_component": parts[offset + len(res["occluded"][:6]) + position]},
                            severity_hint="medium", confidence=0.7, screenshot_png=shot)
 
                 if not is_mobile or width < 390:

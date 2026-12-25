@@ -100,11 +100,11 @@ async def assembled(site_states, tmp_path, engines=("a11y",), **options):  # noq
     arguments = {"run_id": str(uuid4()), "entry_url": ORIGIN + "/", "discovered_states": [{"url": ORIGIN + path} for path in site_states]}
     rows = (await run_accessibility_engine(**arguments, agent_outcomes=[]))[0] if "a11y" in engines else []
     rows += await run_responsive_engine(**arguments) if "responsive" in engines else []
-    rows += await run_functional_engine(**arguments, agent_outcomes=[], mode="observe") if "functional" in engines else []
+    rows += await run_functional_engine(**arguments, agent_outcomes=[], mode="observe", policy=options.get("policy")) if "functional" in engines else []
     stats, store, org = {}, EvidenceStore(tmp_path), str(uuid4())
     findings, artifacts = await verify_and_assemble_findings(
         run_id=arguments["run_id"], org_id=org, entry_url=ORIGIN + "/", candidates=rows + options.get("extra", []), total_personas=1,
-        allowed_primary_hosts={"127.0.0.1:8765"}, store=store, verify_browser_controls=True, allow_media=False, report_version=2, stats=stats)
+        allowed_primary_hosts={"127.0.0.1:8765"}, store=store, verify_browser_controls=True, allow_media=options.get("media", False), report_version=2, stats=stats)
     manifest = {"org_id": org, "run_id": arguments["run_id"], "artifacts": [asdict(item) for item in artifacts]}
     signed = _signed_evidence_digests(SimpleNamespace(manifest_json=manifest), verify_run_manifest(manifest, sign_run_manifest(manifest), store)[0])
     labels = []

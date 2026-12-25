@@ -223,8 +223,9 @@ async def test_funded_run_commits_one_parent_reservation_and_job(workspaces):
     assert entries[0].delta == -2
 
 
-@pytest.mark.parametrize("interrupt", [False, True])
-async def test_unified_worker_runs_twenty_scheduled_personas_offline(workspaces, monkeypatch, tmp_path, interrupt):
+@pytest.mark.parametrize("scenario", [False, True, "two_seats_loop", "checks_break"])
+async def test_unified_worker_runs_twenty_scheduled_personas_offline(workspaces, monkeypatch, tmp_path, scenario):
+    interrupt, loops = scenario is True, scenario == "two_seats_loop"
     client, [(org_id, _, env_id, headers), (_, _, _, other_headers)] = workspaces
     settings = get_settings()
     assert not settings.anthropic_api_key
@@ -263,6 +264,8 @@ async def test_unified_worker_runs_twenty_scheduled_personas_offline(workspaces,
                     "motivation": "Read the collection guide before visiting."} for slot in range(1, 21)]}
         data = json.loads(_unwrap(user_text.split(" | ", 2)[2]))
         actions = data["actions"]
+        if loops and data["persona"]["role"] in {"Parcel visitor 1", "Parcel visitor 2"}:
+            return {"choice": "finish", "rationale": "Offline seat that never makes progress."}
         if data["persona"]["role"] == "Parcel visitor 1" and user_text.startswith(("Step 1/", "Step 2/")):
             return {"choice": "finish", "rationale": "Offline rejected completion decision."}
         choice = ("activate_focus" if "activate_focus" in actions else "tab" if "tab" in actions else
@@ -287,10 +290,20 @@ async def test_unified_worker_runs_twenty_scheduled_personas_offline(workspaces,
             return result
 
         async def lose_worker(**kwargs):
-            raise RuntimeError("injected specialist interruption")
+            raise asyncio.CancelledError("injected loss of the worker")
 
         monkeypatch.setattr(product_runner, "run_functional_engine", count_functional)
         monkeypatch.setattr(product_runner, "run_accessibility_engine", lose_worker)
+    if scenario == "checks_break":
+        async def breaks(**kwargs):
+            raise RuntimeError("synthetic fault in one check")
+
+        async def never_ends(**kwargs):
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(product_runner, "run_accessibility_engine", breaks)
+        monkeypatch.setattr(product_runner, "run_usability_engine", never_ends)
+        monkeypatch.setattr(product_runner, "CHECK_SECONDS", 40)
     async with get_admin_session() as db:
         (await db.get(Organization, org_id)).credit_balance = 25
         (await db.get(Environment, env_id)).observe_read_paths = ["/guide"]
@@ -307,7 +320,7 @@ async def test_unified_worker_runs_twenty_scheduled_personas_offline(workspaces,
             assert job is not None and job.run_id == run_id and job.payload_json["coordination"] == "deterministic"
             async with asyncio.timeout(420):
                 if interrupt:
-                    with pytest.raises(RuntimeError, match="injected specialist interruption"):
+                    with pytest.raises(asyncio.CancelledError):
                         await main._handle_execute_run(job)
                     from dataclasses import replace
 
@@ -373,6 +386,21 @@ async def test_unified_worker_runs_twenty_scheduled_personas_offline(workspaces,
         assert (await client.get(artifact_path, headers=headers)).status_code == 404
     assert report["summary"]["intelligence_profile"] == "unified"
     assert report["summary"]["coordination"]["mode"] == "deterministic"
+    if scenario == "checks_break":
+        # Twenty finished seats survive a check that throws and a check that never returns, and the report says so.
+        engines = report["summary"]["engine_execution"]
+        assert report["status"] == "completed" and report["credits_settled"] == 20, report["status"]
+        assert "fault on our side" in engines["accessibility"]["reason"] and "ran out of time" in engines["usability"]["reason"], engines
+        assert engines["functional"]["status"] in {"completed", "partial"}, engines
+        return
+    if loops:
+        # Two seats that waste every decision must not cost the other eighteen theirs, and must say how they ended.
+        cohort = report["summary"]["cohort"]
+        assert cohort["accounted"] == 20 and cohort["seats_without_decisions"] == 0, cohort
+        assert sum(session["outcome_verified"] for session in report["sessions"]) == 18 == cohort["terminations"]["goal_verified"], cohort
+        assert cohort["terminations"]["invalid_model_response"] == 2 == cohort["untested_seats"] and report["credits_settled"] == 18, cohort
+        assert max(cohort["decisions_per_seat"]) <= 12, cohort
+        return
     assert sum(session["outcome_verified"] for session in report["sessions"]) == len(report["sessions"]) == 20, [
         (s["persona_name"] if "persona_name" in s else s["persona_id"], s["outcome"]) for s in report["sessions"] if not s["outcome_verified"]]
     assert models.count("claude-opus-5-5") == 1
@@ -606,3 +634,36 @@ async def test_started_run_failure_preserves_first_reason_and_is_terminal(worksp
     assert (balance, reserved) == (3, 0)
     assert runs[0].status == jobs[0].status == "failed"
     assert jobs[0].attempts == 1 and jobs[0].last_error == reason
+
+
+async def test_a_failed_attempt_with_saved_seats_continues_and_one_without_them_refunds(workspaces):
+    from backend.app.orchestrator.recovery import KEY
+    client, [(org_id, _, env_id, headers), _] = workspaces
+    worker = DurableJobQueue(worker_id="saved-seats", lease_seconds=60)
+
+    async def attempt(saved):
+        async with get_admin_session() as db:
+            (await db.get(Organization, org_id)).credit_balance = 3
+        assert (await client.post("/api/runs", headers=headers, json={"environment_id": str(env_id), "agent_count": 2})).status_code == 200
+        job = await worker.claim_next_job()
+        async with get_admin_session() as db:
+            (await db.get(Run, job.run_id)).status = "running"
+            row = await db.get(DurableJob, job.id)
+            row.payload_json = {**row.payload_json, **({KEY: "sealed"} if saved else {})}
+        await worker.fail_job(job.id, "synthetic", job.attempts)
+        async with get_admin_session() as db:
+            row, run = await db.get(DurableJob, job.id), await db.get(Run, job.run_id)
+            state = row.status, run.status, (await db.get(Organization, org_id)).reserved_credits
+            row.attempts, row.status, row.locked_by = row.max_attempts, "running", worker.worker_id
+            row.lease_expires_at = datetime.now(UTC) + timedelta(seconds=60)
+        if saved:
+            # The last attempt gives up and returns every credit.
+            await worker.fail_job(job.id, "synthetic", job.max_attempts)
+            async with get_admin_session() as db:
+                assert (await db.get(Run, job.run_id)).status == "failed"
+                assert (await db.get(Organization, org_id)).reserved_credits == 0
+                assert KEY not in (await db.get(DurableJob, job.id)).payload_json
+        return state
+
+    assert await attempt(saved=True) == ("pending", "running", 2)
+    assert await attempt(saved=False) == ("failed", "failed", 0)

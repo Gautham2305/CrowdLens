@@ -61,6 +61,7 @@ interface FindingItem {
     fix?: string;
     root_cause?: string;
     verification_step?: string;
+    acceptance?: string;
     [key: string]: unknown;
   };
   status: string;
@@ -125,7 +126,8 @@ export default function FindingWorkbenchPage() {
 
   const refs = finding?.evidence_refs;
   const screenshotSha = Array.isArray(refs)
-    ? refs.find((ref) => ["screenshot", "control_location"].includes(ref.kind) && /^[a-f0-9]{64}$/.test(ref.sha256))?.sha256
+    ? ["element_crop", "screenshot", "control_location"].flatMap((kind) =>
+        refs.filter((ref) => ref.kind === kind && /^[a-f0-9]{64}$/.test(ref.sha256)))[0]?.sha256
     : [refs?.screenshot_sha256, refs?.after_screenshot_sha256, refs?.before_screenshot_sha256]
         .find(sha => typeof sha === "string" && /^[a-f0-9]{64}$/.test(sha));
   const evidenceFiles = Array.isArray(refs)
@@ -291,6 +293,11 @@ export default function FindingWorkbenchPage() {
                     finding.recommendation?.root_cause ||
                     "Inspect the failing element, HTTP status, or accessibility attribute referenced in the evidence payload."}
                 </p>
+                {finding.recommendation?.acceptance && (
+                  <p className="mt-2 text-xs leading-relaxed text-[var(--text-secondary)]">
+                    <strong className="text-[var(--text-primary)]">Fixed when:</strong> {finding.recommendation.acceptance}
+                  </p>
+                )}
                 {finding.standards && Object.keys(finding.standards).length > 0 && (
                   <div className="mt-3 rounded bg-[var(--bg-canvas)] p-2.5 font-mono text-[11px] text-[var(--text-secondary)]">
                     {Object.entries(finding.standards).map(([k, v]) => (

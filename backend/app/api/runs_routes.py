@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import json
@@ -540,13 +541,22 @@ async def export_run_report(
     if fmt == "junit":
         return Response(content=generate_junit_xml(str(run_id), findings), media_type="application/xml")
     if fmt == "playwright":
-        return PlainTextResponse(generate_playwright_spec(entry_url, findings), media_type="text/typescript")
+        return PlainTextResponse(generate_playwright_spec(findings), media_type="text/typescript")
     if fmt == "k6":
         lts = detail.get("load_tests") or []
         script = lts[0]["k6_script_text"] if lts else "// Run an authorized load test or record HARs first."
         return PlainTextResponse(script, media_type="application/javascript")
 
+    # These references were already checked against the signed manifest.
+    crops = [ref["sha256"] for row in findings for ref in row["evidence_refs"] if ref.get("kind") == "element_crop"]
+    pictures: dict[str, bytes] = {}
+    for digest in crops[:60]:
+        with contextlib.suppress(OSError):
+            data = await asyncio.to_thread(EvidenceStore().read_bytes, f"{auth.org.id}/{run_id}/{digest}")
+            if hashlib.sha256(data).hexdigest() == digest:
+                pictures[digest] = data
     html_doc = generate_standalone_html_report(
+        pictures=pictures,
         run_meta=detail,
         app_brief=detail.get("app_brief") or {},
         coverage_map=detail.get("coverage_map") or [],

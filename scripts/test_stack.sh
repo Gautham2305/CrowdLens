@@ -79,6 +79,7 @@ case "${1:-up}" in
   reset) create_db ;;
   env) export_env ;;
   test) shift; cd "$ROOT"; eval "$(export_env)"; as_tester "$PY" -m pytest -p no:cacheprovider "$@" ;;
+  run) shift; cd "$ROOT"; eval "$(export_env)"; as_tester "$PY" "$@" ;;
   shards)
     n="${2:-4}"; logs="${CROWDLENS_TEST_LOGS:-/tmp/crowdlens-test-logs}"; mkdir -p "$logs"; rm -f "$logs"/shard-*.log
     cd "$ROOT"
@@ -117,5 +118,5 @@ case "${1:-up}" in
     id "$TEST_USER" >/dev/null 2>&1 || useradd -m "$TEST_USER"
     echo "aliased $(basename "$have") as $want" ;;
   down) as_pg "$PGBIN/pg_ctl" -D "$DATA" -m immediate stop || true; rm -rf "$DATA" ;;
-  *) echo "usage: $0 up|reset|env|test|down" >&2; exit 2 ;;
+  *) echo "usage: $0 up|reset|env|test|run|shards|browsers|down" >&2; exit 2 ;;
 esac

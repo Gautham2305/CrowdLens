@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import tempfile
-from collections.abc import Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -138,6 +138,21 @@ class ManagedBrowserSession:
     _activity: int = 0
 
 
+CLOSE_SECONDS = 15
+
+
+async def _finish(operation: Callable[[], Awaitable[Any]], seconds: float = CLOSE_SECONDS) -> bool:
+    """Close something without waiting for ever. A renderer that hangs must not keep the session open."""
+    try:
+        async with asyncio.timeout(seconds):
+            await operation()
+    except TimeoutError:
+        return False
+    except Exception:
+        return True
+    return True
+
+
 class BoundedBrowserPool:
     """Concurrency-bounded Playwright pool safe for 16 GB Windows laptops and lean VPS hosts."""
 
@@ -152,6 +167,8 @@ class BoundedBrowserPool:
         self._browsers: dict[str, Browser] = {}
         self._session_counts: dict[str, int] = {}
         self._active_sessions: dict[str, int] = {}
+        self._open = 0
+        self._stuck = False
         self._browser_locks: dict[str, asyncio.Lock] = {
             "chromium": asyncio.Lock(),
             "firefox": asyncio.Lock(),
@@ -160,8 +177,14 @@ class BoundedBrowserPool:
 
     async def _ensure_playwright(self) -> Playwright:
         async with self._driver_lock:
+            if self._stuck and self._pw is not None and self._open <= 1:
+                # Something under this driver did not close. Ending the driver ends every process it started.
+                self._browsers.clear()
+                self._session_counts.clear()
+                await _finish(self._pw.stop)
+                self._pw = None
             if self._pw is None:
-                self._pw = await start_browser_driver()
+                self._pw, self._stuck = await start_browser_driver(), False
             return self._pw
 
     async def _get_browser(self, engine: str) -> Browser:
@@ -238,6 +261,7 @@ class BoundedBrowserPool:
     async def open_session(self, spec: BrowserSessionSpec):
         """Acquire a concurrency slot and open an isolated, SSRF-proxied BrowserContext."""
         await self._semaphore.acquire()
+        self._open += 1
         session: ManagedBrowserSession | None = None
         browser_acquired = False
         context: BrowserContext | None = None
@@ -262,16 +286,16 @@ class BoundedBrowserPool:
             if isolated:
                 proxy, proxy_socket = await cleanup.enter_async_context(isolated_egress_proxy(policy))
                 driver = await start_browser_driver(proxy_socket)
-                cleanup.push_async_callback(driver.stop)
+                cleanup.push_async_callback(_finish, driver.stop)
                 browser = await self._launch(driver, spec.engine, isolated=True)
-                cleanup.push_async_callback(browser.close)
+                cleanup.push_async_callback(_finish, browser.close)
                 proxy_port = PROXY_PORT
             else:
                 proxy = await get_global_egress_proxy()
                 proxy.register_run(policy)
                 if guarded:
                     browser = await self._launch(await self._ensure_playwright(), spec.engine, isolated=False)
-                    cleanup.push_async_callback(browser.close)
+                    cleanup.push_async_callback(self._close_guarded, browser)
                 else:
                     browser = await self._get_browser(spec.engine)
                     browser_acquired = True
@@ -414,14 +438,13 @@ class BoundedBrowserPool:
             if session is not None and not session._closed:
                 session._closed = True
                 if session.cdp:
-                    with contextlib.suppress(Exception):
-                        await session.cdp.send("Page.stopScreencast")
+                    cdp_session = session.cdp
+                    await _finish(lambda: cdp_session.send("Page.stopScreencast"), 5)
                 if tracing:
-                    with contextlib.suppress(Exception):
-                        await session.context.tracing.stop(path=str(temp_dir / "trace.zip"))
-            if context is not None:
-                with contextlib.suppress(Exception):
-                    await context.close()
+                    held = session.context
+                    await _finish(lambda: held.tracing.stop(path=str(temp_dir / "trace.zip")))
+            if context is not None and not await _finish(context.close):
+                self._stuck = True
             if session is not None:
                 if session.har_path and session.har_path.exists():
                     try:
@@ -444,15 +467,19 @@ class BoundedBrowserPool:
                 if not allow_raw_capture:
                     with contextlib.suppress(OSError):
                         temp_dir.rmdir()
+                self._open -= 1
                 self._semaphore.release()
+
+    async def _close_guarded(self, browser: Browser) -> None:
+        if not await _finish(browser.close):
+            self._stuck = True
 
     async def shutdown(self) -> None:
         for b in list(self._browsers.values()):
-            with contextlib.suppress(Exception):
-                await b.close()
+            await _finish(b.close)
         self._browsers.clear()
         if self._pw is not None:
-            await self._pw.stop()
+            await _finish(self._pw.stop)
             self._pw = None
         # A closed pool holds locks of the loop that used it, so the next caller gets a new one.
         global _pool

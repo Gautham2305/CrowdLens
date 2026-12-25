@@ -83,7 +83,7 @@ class _FilteredClient(PlaywrightClient):
 
 async def start_browser_driver(proxy_socket: Path | None = None) -> Playwright:
     client = _FilteredClient(proxy_socket)
-    async def stop_isolated() -> None:
+    async def stop() -> None:
         try:
             with contextlib.suppress(TimeoutError):
                 async with asyncio.timeout(5):
@@ -106,5 +106,5 @@ async def start_browser_driver(proxy_socket: Path | None = None) -> Playwright:
                 process.kill()
                 await process.wait()
         raise
-    driver.stop = stop_isolated if proxy_socket is not None else client.stop
+    driver.stop = stop
     return driver

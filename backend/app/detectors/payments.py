@@ -25,6 +25,7 @@ from backend.app.security.policy_gate import EnvironmentMode
 from backend.app.security.ssrf import is_proving_ground_allowed
 
 MAX_PAGES = 12
+MAX_LINKED = 6
 
 # A price belongs to the closest heading, provided that no other heading competes for it.
 PLANS_JS = r"""() => {
@@ -49,6 +50,20 @@ PLANS_JS = r"""() => {
     }
   }
   return rows;
+}"""
+# What a link promises, and what the page behind it asks for when that page shows a single amount.
+LINKED_JS = r"""() => {
+  const amount = /(?:(US\$|A\$|C\$|[$€£¥₹]|\b(?:USD|EUR|GBP|INR|JPY|AUD|CAD|CHF|SEK|NOK|DKK|PLN|BRL)\b)\s*(\d[\d.,\u00a0 ]*\d|\d))|(?:(\d[\d.,\u00a0 ]*\d|\d)\s*([€£¥₹]|\b(?:USD|EUR|GBP|INR|JPY|AUD|CAD|CHF|SEK|NOK|DKK|PLN|BRL)\b|kr\b|zł))/;
+  const every = new RegExp(amount.source, 'g');
+  const clean = el => (el.innerText || '').replace(/\s+/g, ' ').trim();
+  const links = [...document.querySelectorAll('a[href]')].filter(el => el.getClientRects().length).map(el => ({text: clean(el), url: el.href.split('#')[0]}))
+    .filter(row => row.text.length <= 80 && (row.text.match(every) || []).length === 1 && !/\b(from|starting|save|off|up to|as low as)\b/i.test(row.text)).slice(0, 20)
+    .map(row => { const hit = row.text.match(amount); return {...row, currency: hit[1] || hit[4], amount: hit[2] || hit[3], context: row.text}; });
+  const lines = clean(document.body).length ? document.body.innerText.split('\n').map(line => line.replace(/\s+/g, ' ').trim()).filter(line => amount.test(line)) : [];
+  const due = lines.find(line => line.length <= 80 && /\b(total|due|pay|charge[ds]?)\b/i.test(line) && (line.match(every) || []).length === 1);
+  const same = new Set(lines.flatMap(line => line.match(every)).map(text => text.replace(/\s/g, '')));
+  const hit = due && same.size === 1 ? due.match(amount) : null;
+  return {links, due: hit ? {currency: hit[1] || hit[4], amount: hit[2] || hit[3], context: lines.join(' ')} : null};
 }"""
 _PERIODS = (("year", r"/\s*y(?:ea)?r\b|\b(?:per|a|each) year\b|\byearly\b|\bannual(?:ly)?\b|\bp\.a\.|/\s*an\b|/\s*jahr\b|/\s*año\b"),
             ("month", r"/\s*mo(?:nth)?\b|\b(?:per|a|each) month\b|\bmonthly\b|/\s*mois\b|/\s*monat\b|/\s*mes\b"),
@@ -106,6 +121,26 @@ def price_conflicts(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return conflicts
 
 
+def linked_conflicts(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A link names a price, and the page it opens asks for another one. The link itself ties the two together."""
+    due = {page["url"].split("#")[0]: page["due"] for page in pages if page.get("due")}
+    conflicts, seen = [], set()
+    for page in pages:
+        for link in page.get("links", []):
+            asked = due.get(link["url"])
+            if not asked or link["url"] == page["url"].split("#")[0] or link["currency"].strip() != asked["currency"].strip():
+                continue
+            promised, charged = amount_value(link["amount"]), amount_value(asked["amount"])
+            periods = {billing_period(link["context"]), billing_period(asked["context"])}
+            key = (link["text"], link["url"])
+            if promised is None or charged is None or promised == charged or key in seen or len(periods - {"unstated"}) > 1 or "mixed" in periods:
+                continue
+            seen.add(key)
+            conflicts.append({"plan": link["text"], "link": link["text"], "currency": link["currency"].strip(), "period": next(iter(periods - {"unstated"}), "unstated"),
+                              "prices": [{"url": page["url"], "amount": promised}, {"url": link["url"], "amount": charged}]})
+    return conflicts
+
+
 def passive_offer_checks(states):
     """Compare prices explicitly attached to the same SKU and currency on observed documents."""
     observations = {}
@@ -124,25 +159,32 @@ async def compare_prices(*, run_id: str, hosts: set[str], urls: list[str]) -> tu
     unread: list[str] = []
     spec = BrowserSessionSpec(run_id=run_id, session_id=f"det_price_{run_id[:6]}", allowed_primary_hosts=hosts, read_only=True, record_har=False, record_video=False)
     async with get_browser_pool().open_session(spec) as session:
-        for url in list(dict.fromkeys(urls))[:MAX_PAGES]:
+        queue, linked = list(dict.fromkeys(urls))[:MAX_PAGES], 0
+        for url in queue:  # Grows while pages name links that carry a price.
             try:
                 response = await session.page.goto(url, wait_until="domcontentloaded", timeout=15_000)
                 with contextlib.suppress(BrowserError):
                     await session.page.wait_for_load_state("networkidle", timeout=1500)
                 if usable_document(response, session.page.url, url):
-                    pages.append({"url": url, "plans": await session.page.evaluate(PLANS_JS)})
+                    pages.append({"url": url, "plans": await session.page.evaluate(PLANS_JS), **await session.page.evaluate(LINKED_JS)})
+                    for link in pages[-1]["links"]:
+                        # Discovery keeps one address per page, so the exact page that a buyer lands on may be missing.
+                        if linked < MAX_LINKED and link["url"] not in queue and urlsplit(link["url"]).netloc.lower() in hosts:
+                            queue.append(link["url"])
+                            linked += 1
                     continue
             except BrowserError:
                 pass
             unread.append(url)
-    conflicts = price_conflicts(pages)
+    conflicts = price_conflicts(pages) + linked_conflicts(pages)
     findings = []
     for conflict in conflicts:
         stated = " and ".join(f"{conflict['currency']}{row['amount']:g} on {urlsplit(row['url']).path or '/'}" for row in conflict["prices"][:3])
         period = "" if conflict["period"] == "unstated" else f" per {conflict['period']}"
         findings.append(CandidateFinding(
-            category="payments", engine="payments", title=f"\"{conflict['plan']}\" has different prices on different pages",
-            summary=f"The plan is shown at {stated}{period}.", provenance="measured", severity_hint="high", confidence=0.85, url=conflict["prices"][-1]["url"],
+            category="payments", engine="payments", title=f"\"{conflict['plan']}\" " + (
+                "opens a page that asks for a different price" if conflict.get("link") else "has different prices on different pages"),
+            summary=f"The price is {stated}{period}.", provenance="measured", severity_hint="high", confidence=0.85, url=conflict["prices"][-1]["url"],
             step_index=None, persona_id="detector:payments:prices", persona_name="Price Consistency", device_name="desktop_1440", modality="pointer",
             evidence_detail={"root_cause": "price_conflict", **conflict}))
     return findings, {"pages_read": len(pages), "plans_read": len({normalize_visible_text(row["plan"]) for page in pages for row in page["plans"]}),

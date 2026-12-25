@@ -17,6 +17,7 @@ from backend.app.db.models import AuditLog, DomainVerification, Environment
 from backend.app.db.session import get_admin_session
 from backend.app.personas.generator import generate_persona_population
 from backend.app.security.effects import state_change_signal
+from backend.app.security.policy_gate import PolicyContext, ProposedAction, evaluate_action
 from backend.app.verification.scope_preview import suggest
 from backend.tests.test_run_admission_integration import workspaces  # noqa: F401
 from backend.tests.test_service_boundaries import sign_in_as
@@ -250,6 +251,15 @@ async def test_contained_press_can_load_data_and_navigate(site):
         assert {(item["reason"], item["path"]) for item in discovery.app_model["read_limits"]} <= {("not_granted", "/favicon.ico")}
     finally:
         await get_browser_pool().shutdown()
+
+
+def test_a_subject_word_does_not_hide_a_contained_control_and_a_payment_word_does():
+    context = PolicyContext("observe", {"127.0.0.1:8765"}, set(), False, False)
+    for label, contained, allowed in (("Annual billing", True, True), ("Annual billing", False, False), ("Pay now", True, False),
+                                      ("Checkout", True, False), ("Subscribe to billing alerts", True, False), ("Delete billing address", True, False)):
+        action = ProposedAction("click", ORIGIN + "/", label, "checkbox", effects_contained=contained)
+        assert evaluate_action(action, context).allowed is allowed, (label, contained)
+    assert not evaluate_action(ProposedAction("click", ORIGIN + "/", "Annual billing", "checkbox", effects_contained=True, is_payment_field=True), context).allowed
 
 
 def test_scope_suggestions_grant_nothing():

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from typing import Literal, Protocol
@@ -19,6 +20,7 @@ from backend.app.llm.structured import StructuredOutputError
 from backend.app.security.redactor import redact_evidence
 from backend.app.security.ssrf import SSRFBlockedError
 
+_LOG = logging.getLogger(__name__)
 CoordinationMode = Literal["legacy", "deterministic", "sonnet"]
 Check = Literal["navigation", "accessibility", "responsive", "performance", "links"]
 COORDINATOR_SYSTEM = (
@@ -165,6 +167,10 @@ async def coordinate(
                 record["status"] = "timed_out"
             except (BrowserCapacityError, BrowserError):
                 record["status"] = "unavailable"
+            except Exception as exc:
+                # One faulty follow-up is a gap in coverage. It must not discard the evidence of every finished seat.
+                _LOG.warning("A %s follow-up stopped (%s).", task.check, type(exc).__name__)
+                record["status"] = "failed"
             else:
                 for observation in inspection.observations:
                     detail = redact_evidence(observation, extra_secrets)

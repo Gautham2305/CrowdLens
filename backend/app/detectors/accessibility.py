@@ -20,6 +20,7 @@ from backend.app.detectors.rating import unnamed_visual_ratings
 from backend.app.detectors.semantic_states import (
     DISCLOSURES_JS,
     FOCUS_PROBE_JS,
+    SELECTOR_FUNCTION,
     VISUAL_HEADING_JS,
     open_native_disclosure,
 )
@@ -64,6 +65,32 @@ async def _canonical_name_targets(page, nodes, rule):
         const canonical = new Map(selectors.map(([selector,role]) => [lookup(selector), [selector,role]]).filter(([node]) => node));
         return targets.map(selector => selector && (canonical.get(lookup(selector)) ?? null));
     }""", [targets, selectors])
+
+
+WEAK_NAMES = {
+    "symbol_only_name": ("A control is named only by a symbol", "Screen readers announce \"{text}\", which does not say what the control does.", "WCAG2.2:1.1.1"),
+    "placeholder_only_label": ("A field has no label, only a placeholder", "The words \"{text}\" disappear as soon as someone types.", "WCAG2.2:3.3.2"),
+}
+
+# General accessibility rules pass both of these, because each has a name of some kind.
+WEAK_NAMES_JS = r"""() => {
+  const selector = """ + SELECTOR_FUNCTION + r""";
+  const shown = el => el.getClientRects().length && el.checkVisibility({checkOpacity: true, checkVisibilityCSS: true});
+  const words = text => /[\p{L}\p{N}]/u.test(text || '');
+  const stated = el => [el.getAttribute('aria-label'), el.title, el.getAttribute('aria-description'),
+    ...(el.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean).map(id => document.getElementById(id)?.textContent),
+    ...[...el.querySelectorAll('img[alt],svg title,[aria-label]')].map(x => x.getAttribute('alt') || x.getAttribute('aria-label') || x.textContent)];
+  const rows = [];
+  for (const el of document.querySelectorAll('button,a[href],[role=button],[role=link]')) {
+    const text = (el.textContent || '').trim();
+    if (shown(el) && text && text.length <= 3 && !words(text) && !/^[+\-\u2212]$/.test(text) && !stated(el).some(words) && !el.closest('[aria-hidden=true]'))
+      rows.push({root_cause: 'symbol_only_name', selector: selector(el), text});
+  }
+  for (const el of document.querySelectorAll('input:not([type=hidden],[type=button],[type=submit],[type=reset],[type=image],[type=checkbox],[type=radio]),textarea'))
+    if (shown(el) && words(el.placeholder) && !(el.labels && el.labels.length) && !stated(el).some(words) && !el.closest('[aria-hidden=true]'))
+      rows.push({root_cause: 'placeholder_only_label', selector: selector(el), text: el.placeholder.slice(0, 60)});
+  return rows.slice(0, 20);
+}"""
 
 
 def _find_axe_script() -> str:
@@ -210,7 +237,8 @@ ACTIVE_ELEMENT_FOCUS_JS = """
     outlineStyle: st.outlineStyle,
     outlineWidth: st.outlineWidth,
     boxShadow: st.boxShadow,
-    key: `${el.tagName}#${el.id}.${Math.round(r.x)}.${Math.round(r.y)}`
+    key: `${el.tagName}#${el.id}.${Math.round(r.x)}.${Math.round(r.y)}`,
+    selector: (""" + SELECTOR_FUNCTION + """)(el)
   };
 }
 """
@@ -303,6 +331,16 @@ async def run_accessibility_engine(
                     evidence_detail={"root_cause": "rating_missing_alternative", **rating},
                 ))
 
+            weak = [row for row in await page.evaluate(WEAK_NAMES_JS) if f"{row['root_cause']}|{url}|{row['selector']}" not in seen_keys]
+            for row, component in zip(weak, await components(page, [row["selector"] for row in weak]), strict=True):
+                seen_keys.add(f"{row['root_cause']}|{url}|{row['selector']}")
+                title, summary, standard = WEAK_NAMES[row["root_cause"]]
+                findings.append(CandidateFinding(
+                    category="accessibility", engine="accessibility", title=title, summary=summary.format(text=row["text"]), provenance="measured",
+                    severity_hint="medium", confidence=0.9, url=url, step_index=None, persona_id="detector:weak-names", persona_name="Name check",
+                    device_name="desktop_1440", modality="screen_reader", screenshot_png=shot, standards=[standard],
+                    evidence_detail={**row, "viewport": "desktop_1440", **({"component": component} if component else {})}))
+
             violations = axe_res.get("violations", [])
             axe_violations_total += len(violations)
             base_nodes = {(rule["id"], repr(node.get("target"))) for rule in violations for node in rule.get("nodes", [])}
@@ -343,7 +381,7 @@ async def run_accessibility_engine(
             # Walk Tab sequence & detect short focus traps or missing focus indicators
             focus_history: list[str] = []
             invisible_focus_els: list[str] = []
-            trap_detected = False
+            trapped_at: str | None = None
             max_tabs = min(64, max(6, kb_meta["focusable_count"] + 4))
             focus_probe = await page.evaluate_handle(FOCUS_PROBE_JS)
             try:
@@ -362,7 +400,8 @@ async def run_accessibility_engine(
                         if (info["outlineStyle"] == "none" or info["outlineWidth"] == "0px") and info["boxShadow"] == "none":
                             invisible_focus_els.append(info["key"])
                         if len(focus_history) >= 9 and len(set(focus_history[-9:])) <= 3 and kb_meta["focusable_count"] > 4:
-                            trap_detected = True
+                            trapped_at = info["selector"]
+                            break
             except BrowserError:
                 coverage_limits.append({"url": url, "reason": "keyboard_probe_interrupted"})
             finally:
@@ -370,7 +409,7 @@ async def run_accessibility_engine(
                     await focus_probe.evaluate("tracker => tracker.close()")
                     await focus_probe.dispose()
 
-            if trap_detected:
+            if trapped_at:
                 k = f"trap|{url}"
                 if k not in seen_keys:
                     seen_keys.add(k)
@@ -378,8 +417,8 @@ async def run_accessibility_engine(
                         CandidateFinding(
                             category="accessibility",
                             engine="accessibility",
-                            title="Repeated keyboard focus sequence",
-                            summary="The bounded Tab walk revisited a short focus sequence. A longer sequence or a valid exit needs confirmation.",
+                            title="Keyboard focus cannot leave a few controls",
+                            summary=f"Nine Tab presses in a row reached only {len(set(focus_history[-9:]))} of the page's {kb_meta['focusable_count']} controls.",
                             provenance="observed",
                             severity_hint="medium",
                             confidence=0.65,
@@ -390,7 +429,7 @@ async def run_accessibility_engine(
                             device_name="desktop_1440",
                             modality="keyboard_only",
                             screenshot_png=await page.screenshot(type="png"),
-                            evidence_detail={"cycle": focus_history[-6:], "qualitative_observation": True},
+                            evidence_detail={"root_cause": "keyboard_focus_trap", "selector": trapped_at, "cycle": focus_history[-6:]},
                             standards=["WCAG2.2:2.1.2"],
                         )
                     )

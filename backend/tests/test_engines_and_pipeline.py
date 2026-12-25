@@ -168,6 +168,7 @@ async def test_all_nine_engines_against_proving_ground_and_exporters(proving_gro
             discovered_states=[
                 {"url": f"{proving_ground_server}/book?defects=all"},
                 {"url": f"{proving_ground_server}/shop?defects=all"},
+                {"url": f"{proving_ground_server}/saas?defects=all"},
             ],
             agent_outcomes=[],
         )
@@ -267,7 +268,8 @@ async def test_all_nine_engines_against_proving_ground_and_exporters(proving_gro
             }
             for i, v in enumerate(verified)
         ]
-        assert "test(" in generate_playwright_spec(f"{proving_ground_server}/saas", f_dicts)
+        # Nothing here was independently verified, so the export makes no claim.
+        assert "confirmed no defect" in generate_playwright_spec(f_dicts)
         assert generate_sarif_report(run_id, proving_ground_server, f_dicts)["version"] == "2.1.0"
         assert "<testsuite" in generate_junit_xml(run_id, f_dicts)
         assert "severity,provenance" in generate_csv_export(f_dicts)

@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
+from functools import wraps
+from typing import Any
 from urllib.parse import urlsplit
 from uuid import UUID
 
+import httpx
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
@@ -91,13 +95,34 @@ async def google_oauth_start(response: Response, redirect_to: str = "/dashboard"
     return {"authorize_url": auth_url}
 
 
+def browser_returns_to(path: str) -> Callable[..., Callable[..., Awaitable[Response]]]:
+    """People arrive at a callback from another site, also when they refused there. They need a page, not JSON."""
+
+    def wrap(callback: Callable[..., Awaitable[Response]]) -> Callable[..., Awaitable[Response]]:
+        @wraps(callback)
+        async def guarded(request: Request, *args: Any, **kwargs: Any) -> Response:
+            try:
+                return await callback(request, *args, **kwargs)
+            except (HTTPException, httpx.HTTPError):
+                if "text/html" not in request.headers.get("accept", ""):
+                    raise
+                return RedirectResponse(url=f"{get_settings().app_base_url}{path}", status_code=302)
+
+        return guarded
+
+    return wrap
+
+
 @router.get("/google/callback")
+@browser_returns_to("/login?error=1")
 async def google_oauth_callback(
     request: Request,
-    code: str,
-    state: str,
+    code: str = "",
+    state: str = "",
     oauth_nonce: str | None = Cookie(default=None, alias=OAUTH_STATE_COOKIE),
 ) -> RedirectResponse:
+    if not code or not state:
+        raise HTTPException(status_code=400, detail="The sign-in did not finish.")
     challenge = await consume_oauth_challenge("google", state=state, nonce=oauth_nonce)
     if not challenge.verifier:
         raise HTTPException(status_code=400, detail="OAuth verifier is missing.")
@@ -132,10 +157,13 @@ async def whop_connect_start(response: Response, auth: AuthContext = Depends(req
 
 
 @router.get("/whop/callback")
+@browser_returns_to("/settings/billing?whop_error=1")
 async def whop_connect_callback(
-    code: str, state: str, auth: AuthContext = Depends(require_capability("account.link")),
+    request: Request, code: str = "", state: str = "", auth: AuthContext = Depends(require_capability("account.link")),
     nonce: str | None = Cookie(default=None, alias=WHOP_STATE_COOKIE),
 ) -> RedirectResponse:
+    if not code or not state:
+        raise HTTPException(status_code=400, detail="The Whop account was not linked.")
     settings = get_settings()
     await consume_oauth_challenge("whop_link", state=state, nonce=nonce, session_id=auth.session_id, org_id=auth.org.id)
     org_id, user_id = auth.org.id, auth.user.id

@@ -18,6 +18,7 @@ from backend.app.evidence.confirmation import certify, publication_v2, summary_v
 from backend.app.evidence.native_review import apply_review
 from backend.app.evidence.store import evidence_store, manifest_state
 from backend.app.reporting.exporters import generate_standalone_html_report
+from backend.app.reporting.html_report import report_limits
 
 
 def finding_labels(finding: Finding, signed_digests: set[tuple[str, str]]) -> dict[str, Any]:
@@ -94,6 +95,10 @@ async def run_detail(run_id: uuid.UUID, org_id: uuid.UUID, db: AsyncSession, fin
 
     return {
         "id": str(run.id),
+        # The same sentences as in the exported report.
+        "limitations": report_limits({"summary": summary}),
+        "created_at": run.created_at.isoformat(),
+        "completed_at": run.completed_at.isoformat() if run.completed_at else None,
         "project_id": str(run.project_id),
         "environment_id": str(run.environment_id),
         "status": run.status,

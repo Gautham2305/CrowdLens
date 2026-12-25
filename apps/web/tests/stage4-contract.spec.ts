@@ -20,7 +20,7 @@ test.beforeEach(async ({ page, baseURL }) => {
     if (url.pathname === "/api/auth/me") return route.fulfill({ json: {
       user: { id: "user", email: "reader@example.test", name: "Offline", role: "user" },
       organization: { id: "org", name: "Test", credit_balance: 20, reserved_credits: 0 },
-      membership_role: "owner",
+      membership_role: "owner", capabilities: ["run.manage", "finding.triage", "report.export"],
     } });
     if (url.pathname === "/api/projects") return route.fulfill({ json: [] });
     if (url.pathname === "/api/runs") {
@@ -36,7 +36,7 @@ test.beforeEach(async ({ page, baseURL }) => {
 test("all 120 run reports are reachable in order", async ({ page }) => {
   await page.goto("/dashboard", { waitUntil: "domcontentloaded" });
   const older = page.getByRole("button", { name: "Load older runs" });
-  const links = page.getByRole("link", { name: "Report", exact: true });
+  const links = page.getByRole("link", { name: /^Report of / });
   await expect(links).toHaveCount(50, { timeout: 35_000 });
   await older.click();
   await expect(links).toHaveCount(100);
@@ -55,9 +55,10 @@ test("a failed cancellation remains visible and retryable", async ({ page }) => 
     status: 500, contentType: "text/html", body: "<p>internal-fixture-error</p>",
   }));
   await page.goto("/runs/history-0/live", { waitUntil: "domcontentloaded" });
-  const abort = page.getByRole("button", { name: "Abort run" });
+  const abort = page.getByRole("button", { name: "Stop run" });
   await abort.click({ timeout: 35_000 });
-  await expect(page.getByText(/Could not confirm cancellation/)).toBeVisible();
+  await page.getByRole("dialog").getByRole("button", { name: "Stop run" }).click();
+  await expect(page.getByText(/Stopping could not be confirmed/)).toBeVisible();
   await expect(abort).toBeEnabled();
   await expect(page.getByText("internal-fixture-error")).toHaveCount(0);
 });
@@ -71,9 +72,9 @@ test("legacy replay and unsigned verdicts stay visible without confirmation", as
     await serveRun(page, id, { ...runs[version], contract_version: version, manifest_verified: version === 1 }, [{ ...row, ...signed }]);
     await page.goto("/runs/" + id + "/report", { waitUntil: "domcontentloaded" });
     const issue = page.getByRole("link", { name: /Earlier issue/ });
-    await expect(issue).toContainText("unconfirmed candidate", { timeout: 35_000 });
-    await expect(issue).toContainText(version === 1 ? "legacy evidence" : "verification unavailable");
-    await page.getByLabel("Filter by evidence disposition").selectOption("confirmed_defect");
+    await expect(issue).toContainText("Not confirmed", { timeout: 35_000 });
+    await expect(issue).toContainText(version === 1 ? "Made by an older version" : "The signature could not be checked");
+    await page.getByLabel("Kind of evidence").selectOption("confirmed_defect");
     await expect(issue).toHaveCount(0);
   }
 });
@@ -92,10 +93,10 @@ test("2,000 findings retain filtering with a bounded first render", async ({ pag
   await page.getByText("Fixture issue 0", { exact: true }).waitFor({ timeout: 35_000 });
   // The list arrives in pages. The report never downloads every finding.
   expect(sent.every((path) => path.endsWith("findings_limit=0") || path.includes("limit=40"))).toBe(true);
-  await expect(page.getByRole("link", { name: /Open workbench/ })).toHaveCount(40);
+  await expect(page.getByRole("link", { name: /Fixture issue/ })).toHaveCount(40);
   await page.getByRole("navigation", { name: "Finding pages" }).getByRole("button", { name: "Next" }).click();
   await expect(page.getByText("Fixture issue 40", { exact: true })).toBeVisible();
-  await page.getByLabel("Filter by evidence disposition").selectOption("confirmed_defect");
+  await page.getByLabel("Kind of evidence").selectOption("confirmed_defect");
   await expect(page.getByText("Fixture issue 1999")).toBeVisible();
   await expect(page.getByText("Fixture issue 40", { exact: true })).toHaveCount(0);
 });

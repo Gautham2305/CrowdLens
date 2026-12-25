@@ -1,276 +1,94 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import Link from "next/link";
 import { useParams } from "next/navigation";
-import { OctagonX, Play, ShieldAlert } from "lucide-react";
-import { AppShell } from "@/components/AppShell";
-import { RunSubnav } from "@/components/RunSubnav";
-import { LoadCapacityChart } from "@/components/Charts";
-import { ProvenanceBadge } from "@/components/ProvenanceBadge";
-import { apiFetch } from "@/lib/api";
+import { RunFrame } from "@/components/RunFrame";
+import { Badge, Button, Empty, Field, Notice, Outcome, Panel, Ready, Stat } from "@/components/ui";
+import { post } from "@/lib/api";
+import { plural, when, words } from "@/lib/format";
+import { useAction, useResource } from "@/lib/hooks";
+import type { Authority } from "@/lib/project";
+import type { LoadTestEntry, RunDetail } from "@/lib/runs";
+import { useSession } from "@/lib/session";
 
-interface LoadTestEntry {
-  id: string;
-  profile: string;
-  target_vus: number;
-  status: string;
-  k6_script_text: string;
-  metrics: {
-    http_req_duration_p95_ms?: number;
-    http_req_failed_rate?: number;
-    iterations?: number;
-    ux_probe_latencies_ms?: number[];
-    aborted_reason?: string;
-    [key: string]: unknown;
-  };
+const ACTIVE = ["queued", "running"];
+
+export default function RunLoadPage() {
+  const { id } = useParams<{ id: string }>();
+  return <RunFrame key={id} runId={id} title="Load">{(run, reload) => <Load run={run} reload={reload} />}</RunFrame>;
 }
 
-interface RunDetail {
-  manual_load_available?: boolean;
-  id: string;
-  mode: string;
-  load_tests: LoadTestEntry[];
+function Result({ test }: { test: LoadTestEntry }) {
+  const { total_requests: requests, p95_ms: p95, fail_rate: failed, ux_probe_latencies_ms: probes, aborted_reason: reason } = test.metrics ?? {};
+  return (
+    <Panel title={`${plural(test.target_vus, "visitor")} at once`} actions={<Badge tone={test.status === "completed" ? "good" : ACTIVE.includes(test.status) ? "info" : "warn"}>{words(test.status)}</Badge>}>
+      {requests ? (
+        <dl className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          <Stat label="Requests" value={requests.toLocaleString()} />
+          <Stat label="95% answered within" value={p95 == null ? "—" : `${Math.round(p95)} ms`} />
+          <Stat label="Failed" value={failed == null ? "—" : `${(failed * 100).toFixed(1)}%`} />
+          <Stat label="Page opened meanwhile" value={probes?.length ? `${Math.max(...probes)} ms` : "—"} note={probes?.length ? `Slowest of ${plural(probes.length, "load")} in a real browser` : "Not measured"} />
+        </dl>
+      ) : <p className="text-sm text-[var(--text-secondary)]">{ACTIVE.includes(test.status) ? "The result appears here when the test ends." : "This test has no measurements."}</p>}
+      {reason && <Notice tone="warn" className="mt-3">{reason}</Notice>}
+      {test.k6_script_text && (
+        <details className="mt-4"><summary className="cursor-pointer text-sm">Script</summary>
+          <pre tabIndex={0} aria-label="Load script" className="mt-2 max-h-80 overflow-auto rounded-md bg-[var(--bg-canvas)] p-3 text-xs">{test.k6_script_text}</pre></details>
+      )}
+    </Panel>
+  );
 }
 
-export default function RunLoadConsolePage() {
-  const params = useParams<{ id: string }>();
-  const runId = params?.id || "";
-  const [run, setRun] = useState<RunDetail | null>(null);
-  const [authorizationId, setAuthorizationId] = useState("");
-  const [targetVus, setTargetVus] = useState(20);
-  const [durationSec, setDurationSec] = useState(20);
-  const [k6Script, setK6Script] = useState("");
-  const [running, setRunning] = useState(false);
-  const [aborting, setAborting] = useState(false);
-  const [message, setMessage] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  const loadRun = async () => {
-    if (!runId) return;
-    const d = await apiFetch<RunDetail>(`/api/runs/${runId}?findings_limit=0`);
-    setRun(d);
-    if (!k6Script && d.load_tests?.[0]?.k6_script_text) {
-      setK6Script(d.load_tests[0].k6_script_text);
-    }
-  };
+function Load({ run, reload }: { run: RunDetail; reload: () => Promise<void> }) {
+  const { can } = useSession();
+  const allowed = can("load.dispatch");
+  const authority = useResource<Authority>(allowed ? `/api/environments/${run.environment_id}/authority` : null);
+  const [form, setForm] = useState({ target_vus: 10, duration_seconds: 20 });
+  const action = useAction();
+  const tests = run.load_tests ?? [];
+  const active = tests.some((test) => ACTIVE.includes(test.status));
 
   useEffect(() => {
-    if (!runId) return;
-    let active = true;
-    apiFetch<RunDetail>(`/api/runs/${runId}?findings_limit=0`)
-      .then((d) => {
-        if (!active) return;
-        setRun(d);
-        if (d.load_tests?.[0]?.k6_script_text) {
-          setK6Script((prev) => prev || d.load_tests[0].k6_script_text);
-        }
-      })
-      .catch((e: Error) => {
-        if (active) setError(e.message);
-      });
-    return () => {
-      active = false;
-    };
-  }, [runId]);
+    if (!active) return;
+    const timer = setInterval(() => void reload(), 2000);
+    return () => clearInterval(timer);
+  }, [active, reload]);
 
-  const handleLaunchLoad = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    setMessage(null);
-    if (!run?.manual_load_available) return;
-    if (!authorizationId.trim()) {
-      setError("Enter a signed Load Authorization ID issued on your project environment page.");
-      return;
-    }
-    setRunning(true);
-    try {
-      const res = await apiFetch<{ load_test_status: string; new_findings: number }>(
-        `/api/runs/${runId}/load`,
-        {
-          method: "POST",
-          body: JSON.stringify({
-            authorization_id: authorizationId.trim(),
-            target_vus: targetVus,
-            duration_seconds: durationSec,
-          }),
-        }
-      );
-      setMessage(`Load test finished (${res.load_test_status}); ${res.new_findings} new findings recorded.`);
-      await loadRun();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to run authorized load test.");
-    } finally {
-      setRunning(false);
-    }
+  const start = (event: React.FormEvent) => {
+    event.preventDefault();
+    const grant = authority.data?.load_authorizations[0];
+    if (grant) void action.run("start", async () => { await post(`/api/runs/${run.id}/load`, { ...form, authorization_id: grant.id }); await reload(); });
   };
-
-  const handleEmergencyAbort = async () => {
-    setAborting(true);
-    setError(null);
-    try {
-      await apiFetch(`/api/runs/${runId}/load/abort`, { method: "POST" });
-      setMessage("Abort requested. Check the recorded terminal status.");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to trigger emergency abort.");
-    } finally {
-      setAborting(false);
-    }
-  };
-
-  const latest = run?.load_tests?.[0];
+  const stop = () => action.run("stop", async () => {
+    const { aborted } = await post<{ aborted: boolean }>(`/api/runs/${run.id}/load/abort`);
+    await reload();
+    return aborted ? "Stopping. The traffic ends within a few seconds." : "No load test is running.";
+  });
 
   return (
-    <AppShell
-      title="Authorized load & scalability console"
-      actions={
-        <button
-          type="button"
-          onClick={handleEmergencyAbort}
-          disabled={aborting || !run?.manual_load_available}
-          className="inline-flex items-center gap-1.5 rounded bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-60"
-        >
-          <OctagonX className="h-3.5 w-3.5" />
-          {aborting ? "Stopping..." : "Emergency kill switch"}
-        </button>
-      }
-    >
-      {runId && <RunSubnav runId={runId} />}
-
-      <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded border border-[var(--prov-observed)]/40 bg-[var(--bg-surface)] px-4 py-3 text-xs text-[var(--text-primary)]">
-        <div className="flex items-center gap-2">
-          <ShieldAlert className="h-4 w-4 shrink-0 text-[var(--prov-observed)]" />
-          <span>
-            Protocol load testing via Grafana k6 requires Domain Verification, Sandbox Attestation, and a time-bounded signed Load Authorization window.
-          </span>
-        </div>
-        <ProvenanceBadge provenance="measured" />
-      </div>
-
-      {error && (
-        <div className="mb-4 rounded border border-rose-500/40 bg-rose-500/10 p-3 text-sm text-rose-300">
-          {error}
-        </div>
-      )}
-      {message && (
-        <div className="mb-4 rounded border border-emerald-500/40 bg-emerald-500/10 p-3 text-sm text-emerald-300">
-          {message}
-        </div>
-      )}
-
-      {/* Latest Load Chart */}
-      {latest && (
-        <section className="mb-6 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-                Hybrid protocol load + real browser UX probe
-              </h2>
-              <p className="font-mono text-xs text-[var(--text-secondary)]">
-                Status: {latest.status} · Target VUs: {latest.target_vus} · p95:{" "}
-                {Math.round(latest.metrics.http_req_duration_p95_ms || 0)} ms · Error rate:{" "}
-                {((latest.metrics.http_req_failed_rate || 0) * 100).toFixed(2)}%
-              </p>
-            </div>
-          </div>
-          <LoadCapacityChart
-            p95Ms={Number(latest.metrics.http_req_duration_p95_ms || 0)}
-            failRatePct={Number(latest.metrics.http_req_failed_rate || 0) * 100}
-            uxProbeLatencies={(latest.metrics.ux_probe_latencies_ms || []).map(Number)}
-            targetVus={latest.target_vus}
-          />
-        </section>
-      )}
-
-      {/* Launch Form + HAR->k6 Editor */}
-      <form
-        onSubmit={handleLaunchLoad}
-        className="grid gap-5 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 lg:grid-cols-3"
-      >
-        <div className="space-y-4">
-          <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-            Configure authorized execution
-          </h2>
-          <div>
-            <label
-              htmlFor="auth-id"
-              className="mb-1 block text-xs font-medium text-[var(--text-secondary)]"
-            >
-              Signed Load Authorization UUID
-            </label>
-            <input
-              id="auth-id"
-              type="text"
-              value={authorizationId}
-              onChange={(e) => setAuthorizationId(e.target.value)}
-              placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
-              className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
-            />
-          </div>
-
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label
-                htmlFor="target-vus"
-                className="mb-1 block text-xs font-medium text-[var(--text-secondary)]"
-              >
-                Virtual users (VUs)
-              </label>
-              <input
-                id="target-vus"
-                type="number"
-                min={1}
-                max={200}
-                value={targetVus}
-                onChange={(e) => setTargetVus(Number(e.target.value))}
-                className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
-              />
-            </div>
-            <div>
-              <label
-                htmlFor="duration-sec"
-                className="mb-1 block text-xs font-medium text-[var(--text-secondary)]"
-              >
-                Duration (seconds)
-              </label>
-              <input
-                id="duration-sec"
-                type="number"
-                min={10}
-                max={300}
-                value={durationSec}
-                onChange={(e) => setDurationSec(Number(e.target.value))}
-                className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
-              />
-            </div>
-          </div>
-
-          <button
-            type="submit"
-            disabled={running || !run?.manual_load_available}
-            className="inline-flex w-full items-center justify-center gap-2 rounded bg-[var(--accent)] px-4 py-2 text-xs font-medium text-[var(--accent-foreground)] hover:opacity-95 disabled:opacity-60"
-          >
-            <Play className="h-3.5 w-3.5" />
-            {!run?.manual_load_available ? "Manual dispatch unavailable" : running ? "Executing k6 + UX probe..." : "Run authorized k6 load test"}
-          </button>
-        </div>
-
-        <div className="lg:col-span-2">
-          <label
-            htmlFor="k6-script"
-            className="mb-1 block text-xs font-medium text-[var(--text-secondary)]"
-          >
-            Workload generated from the run&apos;s recorded requests
-          </label>
-          <textarea
-            id="k6-script"
-            rows={12}
-            value={k6Script}
-            readOnly
-            placeholder="// Auto-generated from recorded HAR artifacts restricted to verified primary origin..."
-            className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
-          />
-        </div>
-      </form>
-    </AppShell>
+    <div className="space-y-6">
+      <Panel title="Test under load" description="CrowdLens repeats the page requests that this run recorded, and opens the site in a real browser at the same time. It shows how the site copes with a short load. It does not find the largest load that it can take."
+        actions={active && allowed && <Button variant="danger" busy={action.busy === "stop"} onClick={stop}>Stop the test</Button>}>
+        {!allowed ? <p className="text-sm text-[var(--text-secondary)]">Only administrators of this workspace can start a load test.</p> : (
+          <Ready of={authority} rows={1}>
+            {(data) => {
+              const grant = data.load_authorizations[0];
+              if (!grant) return <Empty title="Load tests are not allowed for this environment" action={<Link className="btn btn-secondary" href={`/projects/${run.project_id}`}>Open the project</Link>}>The owner can allow them for a sandbox, with a limit and an end time.</Empty>;
+              return (
+                <form onSubmit={start} className="flex flex-wrap items-end gap-4">
+                  <Field label="Visitors at once" hint={`At most ${grant.max_vus}`}><input type="number" required min={1} max={grant.max_vus} value={form.target_vus} onChange={(event) => setForm({ ...form, target_vus: event.target.valueAsNumber })} /></Field>
+                  <Field label="Seconds" hint={`10 to ${grant.max_duration_seconds}`}><input type="number" required min={10} max={grant.max_duration_seconds} value={form.duration_seconds} onChange={(event) => setForm({ ...form, duration_seconds: event.target.valueAsNumber })} /></Field>
+                  <Button type="submit" variant="primary" className="mb-6" disabled={active} busy={action.busy === "start"}>{active ? "A test is running" : "Start the test"}</Button>
+                  <p className="basis-full text-xs text-[var(--text-muted)]">Allowed by {grant.owner_name} until {when(grant.window_end)}.</p>
+                </form>
+              );
+            }}
+          </Ready>
+        )}
+        <Outcome of={action} />
+      </Panel>
+      {tests.map((test) => <Result key={test.id} test={test} />)}
+    </div>
   );
 }

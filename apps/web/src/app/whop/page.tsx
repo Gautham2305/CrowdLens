@@ -11,7 +11,7 @@ export default function WhopEntry() {
         Audits run in their own tab, because your browser keeps your sign-in private from other sites. Sign in with the
         Google account that you linked to your Whop purchase.
       </p>
-      <Link href="/dashboard" target="_blank" rel="noopener" className="btn-primary self-start">
+      <Link href="/dashboard" target="_blank" rel="noopener" className="btn btn-primary self-start">
         Open CrowdLens
       </Link>
     </main>

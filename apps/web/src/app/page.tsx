@@ -17,7 +17,6 @@ import {
   Zap,
 } from "lucide-react";
 import { BrandMark } from "@/components/AppShell";
-import { ProvenanceBadge } from "@/components/ProvenanceBadge";
 import { useTheme } from "@/components/ThemeProvider";
 import { apiFetch } from "@/lib/api";
 
@@ -125,23 +124,23 @@ export default function LandingPage() {
               </p>
               <div className="mt-4 space-y-2.5 text-xs">
                 <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2">
-                  <ProvenanceBadge provenance="measured" />
+                  <span className="font-medium">Measured</span>
                   <span className="text-right text-[var(--text-secondary)]">axe-core, Web Vitals, HTTP &amp; DOM geometry</span>
                 </div>
                 <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2">
-                  <ProvenanceBadge provenance="reproduced" />
+                  <span className="font-medium">Reproduced</span>
                   <span className="text-right text-[var(--text-secondary)]">3x zero-LLM replay + .spec.ts export</span>
                 </div>
                 <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2">
-                  <ProvenanceBadge provenance="observed" />
+                  <span className="font-medium">Observed</span>
                   <span className="text-right text-[var(--text-secondary)]">Captured with evidence; intermittent rate</span>
                 </div>
                 <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2">
-                  <ProvenanceBadge provenance="synthetic_behavioral" />
+                  <span className="font-medium">Synthetic behavioral</span>
                   <span className="text-right text-[var(--text-secondary)]">Mechanically constrained persona probes</span>
                 </div>
                 <div className="flex items-center justify-between gap-2">
-                  <ProvenanceBadge provenance="human_validated" />
+                  <span className="font-medium">Human validated</span>
                   <span className="text-right text-[var(--text-secondary)]">Chrome UX Report &amp; volunteer companion tasks</span>
                 </div>
               </div>

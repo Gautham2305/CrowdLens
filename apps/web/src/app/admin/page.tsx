@@ -1,243 +1,214 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
-import Link from "next/link";
-import { OctagonX, RefreshCw } from "lucide-react";
+import React, { useState } from "react";
 import { AppShell } from "@/components/AppShell";
-import { apiFetch } from "@/lib/api";
+import { Badge, Button, Confirm, Empty, Field, Outcome, Panel, Ready, Stat, TableScroll } from "@/components/ui";
+import { post } from "@/lib/api";
+import { when, words } from "@/lib/format";
+import { useAction, useResource } from "@/lib/hooks";
+import { modeName, runStatus } from "@/lib/runs";
+import { useSession } from "@/lib/session";
 
-interface AdminOverview {
-  metrics: {
-    users_count: number;
-    orgs_count: number;
-    active_subscriptions: number;
-    runs_total: number;
-    runs_active: number;
-    total_llm_spend_usd: number;
-    experiment_budget_cap_usd: number;
-  };
+interface Overview {
+  metrics: { users_count: number; orgs_count: number; active_subscriptions: number; runs_total: number; runs_active: number; total_llm_spend_usd: number; experiment_budget_cap_usd: number };
   spend_by_bucket: Array<{ bucket: string; cost_usd: number; calls: number }>;
-  failed_jobs: Array<{
-    id: string;
-    job_type: string;
-    run_id: string | null;
-    attempts: number;
-    last_error: string | null;
-    created_at: string;
-  }>;
-  recent_runs: Array<{
-    id: string;
-    status: string;
-    mode: string;
-    agent_count: number;
-    actual_cost_usd: number;
-    created_at: string;
-  }>;
+  failed_jobs: Array<{ id: string; job_type: string; attempts: number; last_error: string | null; created_at: string }>;
+  recent_runs: Array<{ id: string; status: string; mode: string; agent_count: number; actual_cost_usd: number; created_at: string }>;
+}
+interface Alerts {
+  alerts: Array<{ code: string; scope: string; detail: unknown; first_seen_at: string; last_seen_at: string; resolved_at: string | null }>;
+  closures: Array<{ org_id: string; state: string; attempts: number; last_error: string | null; created_at: string }>;
+}
+interface PendingEvents {
+  events: Array<{ webhook_id: string; type: string; received: string; payment_id: string | null; workspace: string | null; note: string | null; amount_cents: number | null; currency: string | null }>;
+  next_offset: number | null;
+}
+interface Adjustments {
+  solo_limit: number;
+  adjustments: Array<{ id: string; org_id: string; delta: number; reason: string; reference: string; status: string; requested_by: string | null; created_at: string }>;
 }
 
-export default function FounderAdminConsolePage() {
-  const [data, setData] = useState<AdminOverview | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+const detailText = (value: unknown) => (typeof value === "string" ? value : value ? JSON.stringify(value) : "");
 
-  const loadOverview = async () => {
-    const res = await apiFetch<AdminOverview>("/api/admin/overview");
-    setData(res);
-  };
-
-  useEffect(() => {
-    let active = true;
-    apiFetch<AdminOverview>("/api/admin/overview")
-      .then((res) => {
-        if (active) setData(res);
-      })
-      .catch((e: Error) => {
-        if (active) setError(e.message);
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  const retryJob = async (jobId: string) => {
-    setError(null);
-    try {
-      await apiFetch(`/api/admin/jobs/${jobId}/retry`, { method: "POST" });
-      setNotice(`Job ${jobId.slice(0, 8)} re-queued.`);
-      await loadOverview();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to requeue job.");
-    }
-  };
-
-  const emergencyKillRun = async (runId: string) => {
-    setError(null);
-    try {
-      await apiFetch(`/api/admin/runs/${runId}/emergency-kill`, { method: "POST" });
-      setNotice(`Emergency kill dispatched for run ${runId.slice(0, 8)}.`);
-      await loadOverview();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to kill run.");
-    }
-  };
-
-  const m = data?.metrics;
-
+function AlertList() {
+  const data = useResource<Alerts>("/api/admin/alerts");
   return (
-    <AppShell title="Founder admin console">
-      {error && (
-        <div className="mb-4 rounded border border-rose-500/40 bg-rose-500/10 p-3 text-sm text-rose-300">
-          {error}
-        </div>
-      )}
-      {notice && (
-        <div className="mb-4 rounded border border-emerald-500/40 bg-emerald-500/10 p-3 text-sm text-emerald-300">
-          {notice}
-        </div>
-      )}
-
-      {/* Platform KPI Strip */}
-      <div className="mb-6 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-        <div className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
-          <div className="text-xs text-[var(--text-secondary)]">Users / Workspaces</div>
-          <div className="mt-1 font-mono text-xl font-semibold text-[var(--text-primary)]">
-            {m?.users_count ?? 0} / {m?.orgs_count ?? 0}
-          </div>
-        </div>
-        <div className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
-          <div className="text-xs text-[var(--text-secondary)]">Active Whop subs</div>
-          <div className="mt-1 font-mono text-xl font-semibold text-[var(--text-primary)]">
-            {m?.active_subscriptions ?? 0}
-          </div>
-        </div>
-        <div className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
-          <div className="text-xs text-[var(--text-secondary)]">Runs (active / total)</div>
-          <div className="mt-1 font-mono text-xl font-semibold text-[var(--text-primary)]">
-            {m?.runs_active ?? 0} / {m?.runs_total ?? 0}
-          </div>
-        </div>
-        <div className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:col-span-2">
-          <div className="text-xs text-[var(--text-secondary)]">
-            Global LLM spend vs experiment cap
-          </div>
-          <div className="mt-1 font-mono text-xl font-semibold text-[var(--text-primary)]">
-            ${(m?.total_llm_spend_usd ?? 0).toFixed(4)} / ${(m?.experiment_budget_cap_usd ?? 20).toFixed(2)}
-          </div>
-        </div>
-      </div>
-
-      {/* LLM Spend by Bucket + Failed Jobs */}
-      <div className="mb-6 grid gap-4 lg:grid-cols-2">
-        <section className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
-          <h2 className="mb-3 text-sm font-semibold text-[var(--text-primary)]">
-            LLM cost ledger by bucket
-          </h2>
-          <div className="space-y-2 text-xs">
-            {(data?.spend_by_bucket || []).map((row) => (
-              <div
-                key={row.bucket}
-                className="flex items-center justify-between rounded bg-[var(--bg-canvas)] px-3 py-2 font-mono"
-              >
-                <span className="text-[var(--text-primary)]">{row.bucket}</span>
-                <span className="text-[var(--text-secondary)]">
-                  {row.calls} calls · ${row.cost_usd.toFixed(5)}
-                </span>
-              </div>
-            ))}
-            {(!data?.spend_by_bucket || data.spend_by_bucket.length === 0) && (
-              <p className="text-[var(--text-muted)]">No billable LLM calls logged yet.</p>
-            )}
-          </div>
-        </section>
-
-        <section className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
-          <h2 className="mb-3 text-sm font-semibold text-[var(--text-primary)]">
-            Failed durable queue jobs ({data?.failed_jobs?.length ?? 0})
-          </h2>
-          <div className="space-y-2 text-xs">
-            {(data?.failed_jobs || []).map((job) => (
-              <div
-                key={job.id}
-                className="flex items-center justify-between gap-3 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5"
-              >
-                <div className="min-w-0">
-                  <div className="font-mono text-[var(--text-primary)]">
-                    {job.job_type} ({job.attempts} attempts)
-                  </div>
-                  <div className="truncate text-[var(--text-muted)]">
-                    {job.last_error || "Unknown error"}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => retryJob(job.id)}
-                  className="inline-flex shrink-0 items-center gap-1 rounded border border-[var(--border-subtle)] px-2.5 py-1 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-elevated)]"
-                >
-                  <RefreshCw className="h-3 w-3" />
-                  Retry
-                </button>
-              </div>
-            ))}
-            {(!data?.failed_jobs || data.failed_jobs.length === 0) && (
-              <p className="text-[var(--text-muted)]">Queue healthy; zero failed jobs.</p>
-            )}
-          </div>
-        </section>
-      </div>
-
-      {/* Recent Runs & Emergency Kill */}
-      <section className="overflow-hidden rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-        <div className="border-b border-[var(--border-subtle)] px-4 py-3">
-          <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-            Recent platform runs
-          </h2>
-        </div>
-        <div className="overflow-x-auto">
-          <table className="w-full border-collapse text-left text-xs">
-            <thead>
-              <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)]">
-                <th className="px-4 py-2 font-medium">Run ID</th>
-                <th className="px-4 py-2 font-medium">Mode</th>
-                <th className="px-4 py-2 font-medium">Status</th>
-                <th className="px-4 py-2 font-medium">Agents</th>
-                <th className="px-4 py-2 font-medium">Cost</th>
-                <th className="px-4 py-2 font-medium">Control</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[var(--border-subtle)] font-mono">
-              {(data?.recent_runs || []).map((r) => (
-                <tr key={r.id}>
-                  <td className="px-4 py-2">
-                    <Link href={`/runs/${r.id}/report`} className="text-[var(--accent)] hover:underline">
-                      {r.id.slice(0, 8)}
-                    </Link>
-                  </td>
-                  <td className="px-4 py-2 text-[var(--text-secondary)]">{r.mode}</td>
-                  <td className="px-4 py-2 text-[var(--text-primary)]">{r.status}</td>
-                  <td className="px-4 py-2 text-[var(--text-primary)]">{r.agent_count}</td>
-                  <td className="px-4 py-2 text-[var(--text-secondary)]">
-                    ${r.actual_cost_usd.toFixed(4)}
-                  </td>
-                  <td className="px-4 py-2">
-                    {r.status === "running" || r.status === "queued" ? (
-                      <button
-                        type="button"
-                        onClick={() => emergencyKillRun(r.id)}
-                        className="inline-flex items-center gap-1 rounded bg-rose-600 px-2.5 py-1 font-sans text-xs font-medium text-white hover:bg-rose-500"
-                      >
-                        <OctagonX className="h-3 w-3" />
-                        Kill
-                      </button>
-                    ) : (
-                      <span className="text-[var(--text-muted)]">—</span>
-                    )}
-                  </td>
-                </tr>
+    <Panel title="Alerts" actions={<Button onClick={() => void data.reload()}>Refresh</Button>}>
+      <Ready of={data} rows={1}>
+        {({ alerts, closures }) => {
+          const stuck = closures.filter((row) => row.last_error);
+          return !alerts.length && !stuck.length ? <Empty title="No alert has been raised" /> : (
+            <ul className="divide-y divide-[var(--border-subtle)] text-sm">
+              {alerts.map((row) => (
+                <li key={`${row.code}-${row.scope}-${row.first_seen_at}`} className="flex flex-wrap items-start justify-between gap-2 py-2.5">
+                  <span className="min-w-0"><span className="font-medium">{words(row.code)}</span><span className="block break-all text-xs text-[var(--text-muted)]">{row.scope} {detailText(row.detail)}</span></span>
+                  <Badge tone={row.resolved_at ? "neutral" : "bad"}>{row.resolved_at ? `Resolved ${when(row.resolved_at)}` : `Open since ${when(row.first_seen_at)}`}</Badge>
+                </li>
               ))}
-            </tbody>
-          </table>
-        </div>
-      </section>
-    </AppShell>
+              {stuck.map((row) => (
+                <li key={row.org_id} className="flex flex-wrap items-start justify-between gap-2 py-2.5"><span className="min-w-0"><span className="font-medium">Workspace closure is stuck</span><span className="block break-all text-xs text-[var(--text-muted)]">{row.org_id}: {row.last_error}</span></span><Badge tone="bad">{words(row.state)}, {row.attempts} tries</Badge></li>
+              ))}
+            </ul>
+          );
+        }}
+      </Ready>
+    </Panel>
+  );
+}
+
+function Payments() {
+  const [offset, setOffset] = useState(0);
+  const [reasons, setReasons] = useState<Record<string, string>>({});
+  const data = useResource<PendingEvents>(`/api/admin/billing/pending?offset=${offset}`);
+  const action = useAction();
+  const settle = (payment: string) => action.run(payment, async () => {
+    const result = await post<{ status: string }>("/api/admin/billing/reconcile", { payment_id: payment });
+    await data.reload();
+    return `Checked with the payment provider: ${words(result.status).toLowerCase()}.`;
+  });
+  const close = (webhook: string) => action.run(webhook, async () => {
+    await post("/api/admin/billing/close-event", { webhook_id: webhook, reason: reasons[webhook] });
+    await data.reload();
+    return "Closed without a change to credits.";
+  });
+  return (
+    <Panel title="Payments that need a decision" description="Checking asks the provider for the real payment and grants exactly what was paid. Closing keeps the credits as they are.">
+      <Ready of={data} rows={1}>
+        {({ events, next_offset: next }) => (
+          <>
+            {!events.length ? <Empty title="Nothing is waiting" /> : (
+              <ul className="space-y-3">
+                {events.map((row) => (
+                  <li key={row.webhook_id} className="obs-subpanel space-y-3 p-3 text-sm">
+                    <p>{row.type}, {when(row.received)}{row.amount_cents != null && `, ${(row.amount_cents / 100).toFixed(2)} ${row.currency?.toUpperCase() ?? ""}`}
+                      <span className="block break-all text-xs text-[var(--text-muted)]">{row.payment_id ?? row.webhook_id}{row.workspace && `, workspace ${row.workspace}`}{row.note && `: ${row.note}`}</span></p>
+                    <div className="flex flex-wrap items-end gap-2">
+                      {row.payment_id && <Button variant="primary" busy={action.busy === row.payment_id} onClick={() => settle(row.payment_id!)}>Check with the provider</Button>}
+                      <Field label="Reason to close" className="min-w-56 flex-1"><input minLength={8} maxLength={500} value={reasons[row.webhook_id] ?? ""} onChange={(event) => setReasons({ ...reasons, [row.webhook_id]: event.target.value })} /></Field>
+                      <Button disabled={(reasons[row.webhook_id] ?? "").trim().length < 8} busy={action.busy === row.webhook_id} onClick={() => close(row.webhook_id)}>Close</Button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {(offset > 0 || next !== null) && <div className="mt-3 flex gap-2"><Button disabled={!offset} onClick={() => setOffset(Math.max(0, offset - 50))}>Previous</Button><Button disabled={next === null} onClick={() => setOffset(next ?? offset)}>Next</Button></div>}
+          </>
+        )}
+      </Ready>
+      <Outcome of={action} />
+    </Panel>
+  );
+}
+
+function CreditCorrections() {
+  const { me } = useSession();
+  const data = useResource<Adjustments>("/api/admin/credits/adjustments");
+  const blank = { org_id: "", delta: "", reason: "", reference: "" };
+  const [form, setForm] = useState(blank);
+  const action = useAction();
+  const set = (key: keyof typeof form) => (event: React.ChangeEvent<HTMLInputElement>) => setForm({ ...form, [key]: event.target.value });
+  const request = (event: React.FormEvent) => {
+    event.preventDefault();
+    void action.run("request", async () => {
+      const result = await post<{ status: string; duplicate: boolean }>("/api/admin/credits/adjustments", { ...form, delta: Number(form.delta) });
+      setForm(blank);
+      await data.reload();
+      return result.duplicate ? "This reference was used before. Nothing changed." : result.status === "applied" ? "Applied." : "Waiting for a second administrator.";
+    });
+  };
+  const decide = (id: string, decision: "approve" | "reject") => action.run(id, async () => {
+    const result = await post<{ status: string }>(`/api/admin/credits/adjustments/${id}/${decision}`);
+    await data.reload();
+    return `${words(result.status)}.`;
+  });
+  return (
+    <Panel title="Credit corrections" description={data.data && `Corrections of more than ${data.data.solo_limit} credits need a second administrator.`}>
+      <form onSubmit={request} className="grid gap-3 sm:grid-cols-2">
+        <Field label="Workspace ID"><input required value={form.org_id} onChange={set("org_id")} className="font-mono" /></Field>
+        <Field label="Credits to add or remove" hint="Use a minus sign to remove"><input required type="number" step={1} value={form.delta} onChange={set("delta")} /></Field>
+        <Field label="Reason"><input required minLength={8} maxLength={500} value={form.reason} onChange={set("reason")} /></Field>
+        <Field label="Reference" hint="A ticket or payment number. Each one works once."><input required minLength={3} maxLength={100} value={form.reference} onChange={set("reference")} /></Field>
+        <div className="sm:col-span-2"><Button type="submit" busy={action.busy === "request"}>Request correction</Button></div>
+      </form>
+      <Outcome of={action} />
+      <Ready of={data} rows={1}>
+        {({ adjustments }) => (
+          <ul className="mt-4 divide-y divide-[var(--border-subtle)] text-sm">
+            {adjustments.map((row) => (
+              <li key={row.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+                <span className="min-w-0">{row.delta > 0 ? `+${row.delta}` : row.delta} credits: {row.reason}<span className="block break-all text-xs text-[var(--text-muted)]">{row.org_id}, {row.reference}, {when(row.created_at)}</span></span>
+                {row.status !== "pending" ? <Badge tone={row.status === "applied" ? "good" : "neutral"}>{words(row.status)}</Badge> : (
+                  <span className="flex gap-2">
+                    {row.requested_by !== me?.user.id && <Button variant="primary" busy={action.busy === row.id} onClick={() => decide(row.id, "approve")}>Approve</Button>}
+                    <Button busy={action.busy === row.id} onClick={() => decide(row.id, "reject")}>Reject</Button>
+                  </span>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+      </Ready>
+    </Panel>
+  );
+}
+
+export default function AdminPage() {
+  return <AppShell title="Operator console"><Console /></AppShell>;
+}
+
+function Console() {
+  const overview = useResource<Overview>("/api/admin/overview");
+  const action = useAction();
+  const retry = (id: string) => action.run(id, async () => { await post(`/api/admin/jobs/${id}/retry`); await overview.reload(); return "The job is queued again."; });
+  const kill = (id: string) => action.run(id, async () => { await post(`/api/admin/runs/${id}/emergency-kill`); await overview.reload(); return "The run is stopping."; });
+  // Each part would only repeat the same refusal.
+  if (overview.status === 401 || overview.status === 403) return <Ready of={overview}>{() => null}</Ready>;
+  return (
+    <div className="space-y-6">
+      <Ready of={overview}>
+        {({ metrics, spend_by_bucket: spend, failed_jobs: jobs, recent_runs: runs }) => (
+          <>
+            <dl className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              <Stat label="Users and workspaces" value={`${metrics.users_count} / ${metrics.orgs_count}`} />
+              <Stat label="Active subscriptions" value={metrics.active_subscriptions} />
+              <Stat label="Active runs" value={metrics.runs_active} note={`${metrics.runs_total} in total`} />
+              <Stat label="Model spend" value={`$${metrics.total_llm_spend_usd.toFixed(2)}`} note={`Limit $${metrics.experiment_budget_cap_usd.toFixed(2)}`} />
+            </dl>
+            <Outcome of={action} />
+            <div className="grid gap-6 lg:grid-cols-2">
+              <Panel title="Failed jobs">
+                {!jobs.length ? <Empty title="No job has failed" /> : (
+                  <ul className="divide-y divide-[var(--border-subtle)] text-sm">
+                    {jobs.map((job) => <li key={job.id} className="flex items-start justify-between gap-3 py-2.5"><span className="min-w-0">{words(job.job_type)}, {job.attempts} tries<span className="block break-all text-xs text-[var(--text-muted)]">{job.last_error ?? "No error text"}</span></span><Button busy={action.busy === job.id} onClick={() => retry(job.id)}>Retry</Button></li>)}
+                  </ul>
+                )}
+              </Panel>
+              <Panel title="Model spend by purpose">
+                {!spend.length ? <Empty title="No model has been called" /> : <ul className="space-y-2 text-sm">{spend.map((row) => <li key={row.bucket} className="flex justify-between gap-3"><span>{words(row.bucket)}</span><span className="tabular-nums">{row.calls} calls, ${row.cost_usd.toFixed(4)}</span></li>)}</ul>}
+              </Panel>
+            </div>
+            <Panel title="Recent runs" description="Customer reports stay private. This list shows only what is needed to operate the service.">
+              <TableScroll label="Recent runs">
+                <table className="table">
+                  <thead><tr><th scope="col">Run</th><th scope="col">Started</th><th scope="col">Mode</th><th scope="col">Status</th><th scope="col">Personas</th><th scope="col">Cost</th><th scope="col"><span className="sr-only">Actions</span></th></tr></thead>
+                  <tbody>
+                    {runs.map((run) => (
+                      <tr key={run.id}>
+                        <td className="font-mono text-xs">{run.id.slice(0, 8)}</td><td className="whitespace-nowrap">{when(run.created_at)}</td><td>{modeName(run.mode)}</td>
+                        <td><Badge tone={runStatus(run.status).tone}>{runStatus(run.status).label}</Badge></td><td>{run.agent_count}</td><td className="tabular-nums">${run.actual_cost_usd.toFixed(4)}</td>
+                        <td className="text-right">{!runStatus(run.status).finished && <Confirm trigger="Stop" label={`Stop run ${run.id.slice(0, 8)}`} title="Stop this customer's run?" confirm="Stop run" busy={action.busy === run.id} onConfirm={() => kill(run.id)}>It ends as soon as its worker notices, and unused credits go back.</Confirm>}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </TableScroll>
+            </Panel>
+          </>
+        )}
+      </Ready>
+      <AlertList />
+      <Payments />
+      <CreditCorrections />
+    </div>
   );
 }

@@ -84,7 +84,7 @@ def _row(finding: dict[str, Any]) -> str:
             f"<td>{escape(str(fix.get('summary') or ''))}</td></tr>")
 
 
-def _limits(run: dict[str, Any]) -> list[str]:
+def report_limits(run: dict[str, Any]) -> list[str]:
     summary = run.get("summary") or {}
     stats, cohort, rows = summary.get("finding_verification") or {}, summary.get("cohort") or {}, []
     if missed := stats.get("verdict_budget_exhausted"):
@@ -121,7 +121,7 @@ def standalone_report(*, run_meta: dict[str, Any], app_brief: dict[str, Any], co
     execution = (run_meta.get("summary") or {}).get("engine_execution") or {}
     engines = "".join(f"<tr><td>{escape(str(row['engine']).replace('_', ' '))}</td><td>{escape(str(row['status']))}</td><td>{escape(str(row['reason']))}</td></tr>"
                       for row in ({**item, **execution.get(item["engine"], {})} for item in coverage_map))
-    limits = _limits(run_meta)
+    limits = report_limits(run_meta)
     total = journey_analytics.get("total_sessions", 0)
     name = escape(str(app_brief.get("application_name") or "Website"))
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">

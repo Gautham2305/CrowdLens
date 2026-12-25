@@ -25,7 +25,7 @@ test.beforeEach(async ({ page, baseURL }) => {
   await page.route("**/api/auth/me", (route) => route.fulfill({ json: {
     user: { id: "user", email: "tester@example.test", name: "Local tester", role: "member" },
     organization: { id: "org", name: "Synthetic team", slug: "synthetic", credit_balance: 1, reserved_credits: 0 },
-    membership_role: "member",
+    membership_role: "member", capabilities: ["finding.triage", "persona.interview", "report.export"],
   } }));
   await serveRun(page, run, {
     summary: { performance_meta: {
@@ -46,15 +46,16 @@ test("renders tagged evidence and explicitly marks missing replay and images", a
   await openReport(page, `/runs/${run}/findings/present`);
   await expectHydrated(page.getByRole("img", { name: "Visual evidence for Observed fixture symptom" }))
     .toHaveAttribute("src", `/api/runs/${run}/artifacts/${screenshot}`);
-  await expect(page.getByText("legacy evidence", { exact: true })).toBeVisible();
-  await expect(page.getByText("unconfirmed candidate", { exact: true })).toBeVisible();
-  await expect(page.getByText("confirmed defect", { exact: true })).toHaveCount(0);
-  await expect(page.getByRole("link", { name: "Open measured evidence JSON" }))
+  await expect(page.getByText("Made by an older version", { exact: true })).toBeVisible();
+  await expect(page.getByText("Not confirmed", { exact: true })).toBeVisible();
+  await expect(page.getByText("Confirmed defect", { exact: true })).toHaveCount(0);
+  await page.getByText("Raw evidence", { exact: true }).click();
+  await expect(page.getByRole("link", { name: "Open the signed record" }))
     .toHaveAttribute("href", `/api/runs/${run}/artifacts/${detail}`);
-  await expect(page.getByText("Verified replay steps are unavailable for this finding.")).toBeVisible();
+  await expect(page.getByText("No steps that were proved to repeat are stored for this finding.")).toBeVisible();
   await openReport(page, `/runs/${run}/findings/empty`);
-  await expectHydrated(page.getByText(/No raster screenshot artifact was attached/)).toBeVisible();
-  await expect(page.getByRole("button", { name: "Copy spec" })).toHaveCount(0);
+  await expectHydrated(page.getByText("This finding has no picture.")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Copy test" })).toHaveCount(0);
 });
 
 test("renders the actual lab, Lighthouse and field telemetry shapes", async ({ page }) => {

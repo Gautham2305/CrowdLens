@@ -74,6 +74,13 @@ async def test_google_checks_initiating_cookie_expiry_and_single_use(browser_cli
     assert (await second.get(path, params={"code": "synthetic-code", "state": expired})).status_code == 400
     assert len(calls) == 1
 
+    # A person who refuses at Google comes back in a browser, and needs a page to try again.
+    person = {"Accept": "text/html,application/xhtml+xml"}
+    refused = await second.get(path, params={"error": "access_denied", "state": expired}, headers=person)
+    assert refused.status_code == 302 and refused.headers["location"].endswith("/login?error=1")
+    assert "set-cookie" not in refused.headers and (await second.get("/api/auth/me")).status_code == 401
+    assert (await second.get(path, params={"error": "access_denied"})).status_code == 400
+
 
 @pytest.mark.asyncio
 async def test_whop_link_requires_initiating_session_and_existing_link_for_login(browser_clients, monkeypatch):

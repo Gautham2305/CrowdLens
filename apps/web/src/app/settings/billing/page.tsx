@@ -1,24 +1,15 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { useSearchParams } from "next/navigation";
-import { CreditCard, ExternalLink, Link2 } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
-import { apiFetch } from "@/lib/api";
+import { Badge, Button, Confirm, Empty, Notice, Outcome, Panel, Ready, Stat, TableScroll } from "@/components/ui";
+import { ApiError, apiFetch, post } from "@/lib/api";
+import { plural, when, words } from "@/lib/format";
+import { useAction, useResource } from "@/lib/hooks";
+import { refreshSession, useSession } from "@/lib/session";
 
-interface BillingPlan {
-  slug?: string;
-  name: string;
-  price_usd: number;
-  credits: number;
-  billing_period?: string;
-  interval?: string;
-  description?: string;
-}
-
-interface BillingSummary {
-  provider: string;
-  whop_env: string;
+interface Plan { name: string; price_usd: number; credits: number; billing_period?: string; max_agents?: number; allow_schedules?: boolean }
+interface Summary {
   whop_configured: boolean;
   plan_slug: string;
   entitlements?: { max_agents: number; schedules: boolean };
@@ -27,307 +18,173 @@ interface BillingSummary {
   spendable_credits: number;
   credit_debt: number;
   reserved_credits: number;
-  linked_whop_accounts: Array<{
-    whop_user_id: string;
-    whop_username: string | null;
-    whop_email: string | null;
-  }>;
-  subscriptions: Array<{
-    id: string;
-    external_membership_id: string;
-    plan_slug: string;
-    status: string;
-    cancel_at_period_end: boolean;
-    created_at: string;
-  }>;
-  ledger: Array<{
-    id: string;
-    entry_type: string;
-    delta: number;
-    balance_after: number;
-    description: string;
-    created_at: string;
-  }>;
+  linked_whop_accounts: Array<{ whop_user_id: string; whop_username: string | null }>;
+  subscriptions: Array<{ id: string; plan_slug: string; status: string; cancel_at_period_end: boolean }>;
+  ledger: Array<{ id: string; entry_type: string; delta: number; balance_after: number; description: string; created_at: string }>;
+}
+type Checkout = "awaiting_payment" | "paid_pending_credit" | "credited" | "failed" | "expired";
+
+const CHECKOUT: Record<Checkout, { tone: "info" | "good" | "warn" | "bad"; text: string }> = {
+  awaiting_payment: { tone: "info", text: "Waiting for the payment provider to confirm your payment. This page updates by itself." },
+  paid_pending_credit: { tone: "warn", text: "Your payment arrived, but it needs a manual check before the credits are added. You do not have to pay again." },
+  credited: { tone: "good", text: "Paid. Your credits are ready to use." },
+  failed: { tone: "bad", text: "The payment did not go through, and no credits were added. You can try again." },
+  expired: { tone: "warn", text: "This checkout has expired without a payment. Start a new one below." },
+};
+const KEY = "crowdlens-checkout";
+
+/** After the return from the provider, only its signed message counts. The page asks for that until it is settled. */
+function useCheckout(settled: () => void) {
+  const [state, setState] = useState<Checkout | "unknown" | null>(null);
+  useEffect(() => {
+    const returned = new URLSearchParams(window.location.search).get("checkout") === "returned";
+    let id: string | null = null;
+    try { id = sessionStorage.getItem(KEY); } catch { /* Storage can be blocked. The ledger below still tells. */ }
+    if (!id && !returned) return;
+    let active = true, tries = 0, timer: ReturnType<typeof setTimeout>;
+    const ask = async () => {
+      let next: Checkout | "unknown" = "unknown";
+      if (id) {
+        try {
+          next = (await apiFetch<{ state: Checkout }>(`/api/billing/checkouts/${encodeURIComponent(id)}`)).state;
+        } catch (error) {
+          if (!(error instanceof ApiError && error.status === 404)) next = "awaiting_payment";
+        }
+      }
+      if (!active) return;
+      setState(next);
+      if (next === "awaiting_payment" && ++tries < 60) timer = setTimeout(ask, tries < 10 ? 2000 : 10000);
+      else if (next !== "awaiting_payment") {
+        try { sessionStorage.removeItem(KEY); } catch { /* Nothing was stored. */ }
+        settled();
+      }
+    };
+    void ask();
+    return () => { active = false; clearTimeout(timer); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- one conversation per visit
+  }, []);
+  return state;
 }
 
-export default function BillingSettingsPage() {
-  const [plans, setPlans] = useState<Record<string, BillingPlan>>({});
-  const [summary, setSummary] = useState<BillingSummary | null>(null);
-  const [busyPlan, setBusyPlan] = useState<string | null>(null);
-  const returned = useSearchParams().get("checkout") === "returned";
-  const [message, setMessage] = useState<string | null>(returned
-    ? "Checkout returned. Check the credit ledger for a settled grant. A redirect alone cannot confirm payment." : null);
-  const [error, setError] = useState<string | null>(null);
-
-  const loadData = async () => {
-    const [pRes, sRes] = await Promise.all([
-      apiFetch<{ plans: Record<string, BillingPlan> }>("/api/billing/plans"),
-      apiFetch<BillingSummary>("/api/billing/summary"),
-    ]);
-    setPlans(pRes.plans || {});
-    setSummary(sRes);
-  };
-
+export default function BillingPage() {
+  const { can } = useSession();
+  const plans = useResource<{ plans: Record<string, Plan> }>("/api/billing/plans");
+  const summary = useResource<Summary>("/api/billing/summary");
+  const action = useAction();
+  const [linking, setLinking] = useState<"done" | "failed" | null>(null);
   useEffect(() => {
-    let active = true;
-    Promise.all([
-      apiFetch<{ plans: Record<string, BillingPlan> }>("/api/billing/plans"),
-      apiFetch<BillingSummary>("/api/billing/summary"),
-    ])
-      .then(([pRes, sRes]) => {
-        if (!active) return;
-        setPlans(pRes.plans || {});
-        setSummary(sRes);
-      })
-      .catch((e: Error) => {
-        if (active) setError(e.message);
-      });
-    return () => {
-      active = false;
-    };
+    const query = new URLSearchParams(window.location.search);
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- the address is known only in the browser
+    setLinking(query.has("whop_linked") ? "done" : query.has("whop_error") ? "failed" : null);
   }, []);
+  const checkout = useCheckout(() => { void summary.reload(); void refreshSession(); });
 
-  const startCheckout = async (planSlug: string) => {
-    setBusyPlan(planSlug);
-    setError(null);
-    setMessage(null);
-    try {
-      const res = await apiFetch<{ checkout_url: string; sandbox: boolean }>("/api/billing/checkout", {
-        method: "POST",
-        body: JSON.stringify({ plan_slug: planSlug, return_path: "/settings/billing?checkout=returned" }),
-      });
-      if (res.checkout_url) {
-        window.location.assign(res.checkout_url);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to initialize Whop checkout.");
-    } finally {
-      setBusyPlan(null);
-    }
-  };
-
-  const connectWhopAccount = async () => {
-    setError(null);
-    try {
-      const res = await apiFetch<{ authorize_url: string }>("/api/auth/whop/connect", {
-        method: "POST",
-      });
-      window.location.assign(res.authorize_url);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Whop OAuth connection is not configured yet.");
-    }
-  };
-
-  const cancelSub = async (subId: string) => {
-    setError(null);
-    try {
-      await apiFetch(`/api/billing/cancel/${subId}`, { method: "POST" });
-      setMessage("Subscription scheduled to cancel at period end via Whop.");
-      await loadData();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to cancel subscription.");
-    }
-  };
+  const buy = (slug: string) => action.run(slug, async () => {
+    const res = await post<{ checkout_url: string; checkout_id: string }>("/api/billing/checkout",
+      { plan_slug: slug, return_path: "/settings/billing?checkout=returned" });
+    if (!res.checkout_url) throw new Error("The payment provider gave no checkout page. Try again in a moment.");
+    try { sessionStorage.setItem(KEY, res.checkout_id); } catch { /* The ledger still shows the result. */ }
+    window.location.assign(res.checkout_url);
+  });
+  const link = () => action.run("link", async () => {
+    window.location.assign((await post<{ authorize_url: string }>("/api/auth/whop/connect")).authorize_url);
+  });
+  const cancel = (id: string) => action.run(id, async () => {
+    await post(`/api/billing/cancel/${id}`);
+    await summary.reload();
+    return "The subscription ends with the period that you already paid for.";
+  });
 
   return (
-    <AppShell title="Commercial billing & credit ledger">
-      {error && (
-        <div className="mb-4 rounded border border-rose-500/40 bg-rose-500/10 p-3 text-sm text-rose-300">
-          {error}
-        </div>
-      )}
-      {message && (
-        <div className="mb-4 rounded border border-emerald-500/40 bg-emerald-500/10 p-3 text-sm text-emerald-300">
-          {message}
-        </div>
-      )}
-
-      {/* Balance & Whop Link Overview */}
-      <div className="mb-6 grid gap-4 md:grid-cols-3">
-        <div className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
-          <div className="text-xs text-[var(--text-secondary)]">Available simulation credits</div>
-          <div className="mt-1 font-mono text-2xl font-semibold text-[var(--text-primary)]">
-            {summary?.spendable_credits ?? "—"}
-            {summary?.dispute_hold && <p role="status">Credits are on hold during payment dispute review. Ledger balance {summary.credit_balance}.</p>}
-            {!!summary?.credit_debt && <p>Outstanding credits owed {summary.credit_debt}</p>}
-          </div>
-          <div className="mt-1 font-mono text-xs text-[var(--text-muted)]">
-            {summary?.reserved_credits ?? 0} reserved for active runs
-          </div>
-        </div>
-
-        <div className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
-          <div className="text-xs text-[var(--text-secondary)]">Payment provider & plan</div>
-          <div className="mt-1 text-base font-semibold capitalize text-[var(--text-primary)]">
-            {(summary?.plan_slug || "starter").replace(/_/g, " ")} · Whop ({summary?.whop_env || "sandbox"})
-          </div>
-          {summary?.entitlements && (
-            <div className="mt-1 text-xs text-[var(--text-muted)]">
-              Up to {summary.entitlements.max_agents} personas per run · Scheduled runs {summary.entitlements.schedules ? "enabled" : "unavailable"}
-            </div>
-          )}
-          <div className="mt-1 text-xs text-[var(--text-muted)]">
-            {summary?.whop_configured
-              ? "Checkout available. Credits appear after settlement."
-              : "Checkout unavailable."}
-          </div>
-        </div>
-
-        <div className="flex flex-col justify-between rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
-          <div>
-            <div className="text-xs text-[var(--text-secondary)]">Whop marketplace link</div>
-            <div className="mt-1 text-xs text-[var(--text-primary)]">
-              {summary?.linked_whop_accounts && summary.linked_whop_accounts.length > 0
-                ? `Linked: ${summary.linked_whop_accounts[0].whop_username || summary.linked_whop_accounts[0].whop_user_id}`
-                : "Not linked to a Whop membership profile"}
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={connectWhopAccount}
-            className="mt-3 inline-flex items-center justify-center gap-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:border-[var(--border-strong)]"
-          >
-            <Link2 className="h-3.5 w-3.5" />
-            Link Whop account
-          </button>
-        </div>
-      </div>
-
-      {/* Plans & One-Time Credit Packs */}
-      <section className="mb-6">
-        <h2 className="mb-3 text-sm font-semibold text-[var(--text-primary)]">
-          Whop subscriptions & one-time credit packs
-        </h2>
-        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          {Object.entries(plans)
-            .filter(([slug, plan]) => slug !== "instant_audit" && plan.price_usd > 0)
-            .map(([slug, plan]) => (
-            <div
-              key={slug}
-              className="flex flex-col justify-between rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4"
-            >
-              <div>
-                <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-semibold text-[var(--text-primary)]">{plan.name}</h3>
-                  <span className="rounded bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
-                    {(plan.billing_period || plan.interval || "plan").replace("_", " ")}
-                  </span>
+    <AppShell title="Billing and credits">
+      <div className="space-y-6">
+        {linking && <Notice tone={linking === "done" ? "good" : "bad"}>{linking === "done" ? "Your Whop account is linked." : "The Whop account was not linked. Try again."}</Notice>}
+        {checkout && (checkout === "unknown"
+          ? <Notice>You came back from the checkout. The list of credit changes below shows when a payment is confirmed.</Notice>
+          : <Notice tone={CHECKOUT[checkout].tone}>{CHECKOUT[checkout].text}</Notice>)}
+        <Outcome of={action} />
+        <Ready of={summary}>
+          {(data) => (
+            <>
+              <dl className="grid gap-4 md:grid-cols-3">
+                <Stat label="Credits you can use" value={data.spendable_credits.toLocaleString()}
+                  note={data.dispute_hold ? `On hold while a payment dispute is reviewed. Your balance is ${data.credit_balance}.`
+                    : data.credit_debt ? `A refund left ${plural(data.credit_debt, "credit")} to make up. New credits cover that first.`
+                    : `${plural(data.reserved_credits, "credit")} reserved for runs under way`} />
+                <Stat label="Plan" value={words(data.plan_slug)}
+                  note={data.entitlements && `Up to ${plural(data.entitlements.max_agents, "persona")} per run. ${data.entitlements.schedules ? "Scheduled runs included." : "No scheduled runs."}`} />
+                <div className="stat">
+                  <dt className="stat-label">Whop account</dt>
+                  <dd className="mt-1 text-sm">{data.linked_whop_accounts.length ? data.linked_whop_accounts[0].whop_username || "Linked" : "Not linked"}</dd>
+                  {can("account.link") && <dd className="mt-3"><Button busy={action.busy === "link"} onClick={link}>{data.linked_whop_accounts.length ? "Link another account" : "Link account"}</Button></dd>}
                 </div>
-                <div className="mt-2 font-mono text-2xl font-semibold text-[var(--text-primary)]">
-                  ${plan.price_usd}
-                </div>
-                <div className="mt-1 font-mono text-xs text-[var(--accent-text)]">
-                  {plan.credits} agent-run credits
-                </div>
-              </div>
-              <button
-                type="button"
-                disabled={!!busyPlan || !summary?.whop_configured}
-                onClick={() => startCheckout(slug)}
-                className="mt-4 inline-flex w-full items-center justify-center gap-1.5 rounded bg-[var(--accent)] px-3 py-2 text-xs font-medium text-[var(--accent-foreground)] hover:opacity-95 disabled:opacity-60"
-              >
-                <CreditCard className="h-3.5 w-3.5" />
-                {busyPlan === slug ? "Opening Whop..." : "Checkout with Whop"}
-                <ExternalLink className="h-3 w-3" />
-              </button>
-            </div>
-          ))}
-        </div>
-      </section>
+              </dl>
 
-      {/* Active Subscriptions */}
-      <section className="mb-6 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
-        <h2 className="mb-3 text-sm font-semibold text-[var(--text-primary)]">
-          Subscriptions & memberships
-        </h2>
-        {summary?.subscriptions && summary.subscriptions.length > 0 ? (
-          <div className="space-y-2">
-            {summary.subscriptions.map((sub) => (
-              <div
-                key={sub.id}
-                className="flex flex-wrap items-center justify-between gap-3 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2.5 text-xs"
-              >
-                <div>
-                  <span className="font-semibold capitalize text-[var(--text-primary)]">
-                    {sub.plan_slug}
-                  </span>
-                  <span className="ml-2 font-mono text-[var(--text-muted)]">
-                    {sub.cancel_at_period_end ? "Ends at period close" : "Subscription"}
-                  </span>
-                </div>
-                <div className="flex items-center gap-3">
-                  <span className="font-mono text-[var(--text-secondary)]">
-                    {sub.status} {sub.cancel_at_period_end ? "(cancels at period end)" : ""}
-                  </span>
-                  {sub.status === "active" && !sub.cancel_at_period_end && (
-                    <button
-                      type="button"
-                      onClick={() => cancelSub(sub.id)}
-                      className="rounded border border-rose-500/40 px-2.5 py-1 text-xs text-rose-300 hover:bg-rose-500/10"
-                    >
-                      Cancel at period end
-                    </button>
+              <Panel title="Buy credits" description="One credit lets one persona complete its work in one run. Payment is handled by Whop.">
+                {!can("billing.manage") && <Notice className="mb-4">Only the owner of this workspace can buy credits.</Notice>}
+                {!data.whop_configured && <Notice tone="warn" className="mb-4">Buying is not available right now.</Notice>}
+                <Ready of={plans} rows={1}>
+                  {({ plans: offers }) => (
+                    <ul className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                      {Object.entries(offers).filter(([, plan]) => plan.price_usd > 0).map(([slug, plan]) => (
+                        <li key={slug} className="obs-subpanel flex flex-col justify-between gap-4 p-4">
+                          <div>
+                            <h3 className="font-medium">{plan.name}</h3>
+                            <p className="mt-1 text-2xl font-semibold">${plan.price_usd}<span className="ml-1 text-sm font-normal text-[var(--text-secondary)]">{plan.billing_period === "one_time" ? "once" : `per ${(plan.billing_period ?? "month").replace(/ly$/, "")}`}</span></p>
+                            <p className="mt-1 text-sm text-[var(--text-secondary)]">{plural(plan.credits, "credit")}{plan.max_agents ? `, up to ${plan.max_agents} personas per run` : ""}{plan.allow_schedules ? ", scheduled runs" : ""}</p>
+                          </div>
+                          <Button variant="primary" disabled={!data.whop_configured || !can("billing.manage") || !!action.busy} busy={action.busy === slug}
+                            aria-label={`Buy ${plan.name}`} onClick={() => buy(slug)}>{action.busy === slug ? "Opening checkout…" : "Buy"}</Button>
+                        </li>
+                      ))}
+                    </ul>
                   )}
-                </div>
-              </div>
-            ))}
-          </div>
-        ) : (
-          <p className="text-xs text-[var(--text-muted)]">No active Whop subscriptions yet.</p>
-        )}
-      </section>
+                </Ready>
+              </Panel>
 
-      {/* Double-Entry Credit Ledger */}
-      <section className="overflow-hidden rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-        <div className="border-b border-[var(--border-subtle)] px-4 py-3">
-          <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-            Immutable credit ledger
-          </h2>
-        </div>
-        <div className="overflow-x-auto">
-          <table className="w-full border-collapse text-left text-xs">
-            <thead>
-              <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)]">
-                <th className="px-4 py-2 font-medium">Timestamp</th>
-                <th className="px-4 py-2 font-medium">Entry type</th>
-                <th className="px-4 py-2 font-medium">Description</th>
-                <th className="px-4 py-2 font-medium text-right">Delta</th>
-                <th className="px-4 py-2 font-medium text-right">Balance</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[var(--border-subtle)] font-mono">
-              {(summary?.ledger || []).map((entry) => (
-                <tr key={entry.id}>
-                  <td className="px-4 py-2 text-[var(--text-muted)]">
-                    {new Date(entry.created_at).toLocaleString()}
-                  </td>
-                  <td className="px-4 py-2 text-[var(--text-secondary)]">{entry.entry_type}</td>
-                  <td className="px-4 py-2 font-sans text-[var(--text-primary)]">
-                    {entry.description}
-                  </td>
-                  <td
-                    className={`px-4 py-2 text-right font-semibold ${
-                      entry.delta >= 0 ? "text-emerald-400" : "text-rose-400"
-                    }`}
-                  >
-                    {entry.delta >= 0 ? `+${entry.delta}` : entry.delta}
-                  </td>
-                  <td className="px-4 py-2 text-right text-[var(--text-primary)]">
-                    {entry.balance_after}
-                  </td>
-                </tr>
-              ))}
-              {(!summary?.ledger || summary.ledger.length === 0) && (
-                <tr>
-                  <td colSpan={5} className="px-4 py-6 text-center font-sans text-[var(--text-muted)]">
-                    No ledger transactions recorded yet.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      </section>
+              <Panel title="Subscriptions">
+                {!data.subscriptions.length ? <p className="text-sm text-[var(--text-secondary)]">You have no subscription.</p> : (
+                  <ul className="space-y-2">
+                    {data.subscriptions.map((sub) => (
+                      <li key={sub.id} className="obs-subpanel flex flex-wrap items-center justify-between gap-3 p-3 text-sm">
+                        <span className="flex items-center gap-2">{words(sub.plan_slug)}
+                          <Badge tone={sub.status === "active" ? "good" : sub.status === "past_due" ? "warn" : "neutral"}>{sub.status === "past_due" ? "Payment failed, retrying" : words(sub.status)}</Badge>
+                          {sub.cancel_at_period_end && <Badge>Ends with this period</Badge>}
+                        </span>
+                        {can("billing.manage") && sub.status === "active" && !sub.cancel_at_period_end && (
+                          <Confirm trigger="Cancel" label={`Cancel ${words(sub.plan_slug)}`} title="Cancel this subscription?" confirm="Cancel subscription" busy={action.busy === sub.id} onConfirm={() => cancel(sub.id)}>
+                            It stays active until the end of the period that you paid for. Credits that you have stay usable.
+                          </Confirm>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </Panel>
+
+              <Panel title="Credit changes">
+                {!data.ledger.length ? <Empty title="No changes yet" /> : (
+                  <TableScroll label="Credit changes">
+                    <table className="table">
+                      <thead><tr><th scope="col">Time</th><th scope="col">What happened</th><th scope="col" className="text-right">Change</th><th scope="col" className="text-right">Balance</th></tr></thead>
+                      <tbody>
+                        {data.ledger.map((entry) => (
+                          <tr key={entry.id}>
+                            <td className="whitespace-nowrap">{when(entry.created_at)}</td>
+                            <td>{entry.description}</td>
+                            <td className={`text-right font-medium tabular-nums ${entry.delta >= 0 ? "text-[var(--good)]" : ""}`}>{entry.delta > 0 ? `+${entry.delta}` : entry.delta}</td>
+                            <td className="text-right tabular-nums">{entry.balance_after}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </TableScroll>
+                )}
+              </Panel>
+            </>
+          )}
+        </Ready>
+      </div>
     </AppShell>
   );
 }

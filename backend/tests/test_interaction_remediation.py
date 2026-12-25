@@ -6,8 +6,6 @@ from io import BytesIO
 from uuid import uuid4
 
 import pytest
-from PIL import Image
-
 from backend.app.agent.runtime import activate_observed_control, walk_keyboard_focus
 from backend.app.appintel.explorer import _deterministic_fallback_brief, discover_application
 from backend.app.appintel.intelligence import observed_objectives
@@ -17,6 +15,7 @@ from backend.app.llm.pricing import estimate_request
 from backend.app.perception.serializer import capture_observation, render_inference_layout
 from backend.app.personas.generator import production_persona_slots
 from backend.app.security.policy_gate import PolicyContext, ProposedAction, evaluate_action
+from PIL import Image
 
 
 @pytest.mark.asyncio
@@ -34,7 +33,7 @@ async def test_model_perception_and_actual_interaction():
           <button type=button role=tab id=table aria-labelledby="table-label table" aria-controls=values aria-selected=false
             onclick="this.setAttribute('aria-selected','true');values.hidden=false">Table</button>
           <div id=values hidden><p>Quarterly sample</p></div>""" +
-          "".join("<button>Gauge %d</button>" % i for i in range(18)) +
+          "".join("<button>Gauge %d</button>" % i for i in range(18)) +  # noqa: UP031
           """<div style="height:900px"></div><h2>Calibration appendix</h2><a id=last href="#last">Index</a></main>""")
         initial = await capture_observation(page, include_screenshot=False)
         assert initial.forms == [] and "Calibration appendix" not in initial.viewport_text

@@ -1,6 +1,4 @@
 import pytest
-
-from backend.app.config import Settings
 from backend.app.llm.gateway import LLMCallResult
 from backend.app.llm.pricing import RequestEstimate
 from backend.evals.launch_product import CAP, MODEL, OUTPUT, LaunchStop, Ledger, request_fields
@@ -30,5 +28,3 @@ def test_navigation_scope_and_production_storage_fail_closed():
     assert request_fields(positive)[1] == positive["prompt"]
     with pytest.raises(LaunchStop, match="local scope"):
         request_fields({**positive, "prompt": positive["prompt"].replace("127.0.0.1:8765", "external.invalid")})
-    with pytest.raises(RuntimeError, match="implemented local filesystem store"):
-        Settings(app_env="production", storage_backend="s3").validate_production_readiness()

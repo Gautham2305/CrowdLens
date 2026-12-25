@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections import Counter
 import hashlib
 import json
 import re
+from collections import Counter
 from typing import Any, Literal
 from urllib.parse import urldefrag
 
@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, RootModel, ValidationError, f
 
 from backend.app.agent.completion import normalize_visible_text
 from backend.app.agent.objectives import ObjectiveCondition
+from backend.app.appintel.operators import Operator
 from backend.app.llm.gateway import LLMGateway
 from backend.app.llm.structured import StructuredOutputError
 from backend.app.perception.serializer import wrap_untrusted_content
@@ -35,6 +36,10 @@ PRODUCTION_MASTER_PROMPT = (QUALITY_MASTER_PROMPT + " Assign each supplied perso
                             "Use the required slot keys in persona_assignments. Rank at most 12 distinct objectives. "
                             "Distribute slots across distinct user outcomes in the application. Cover useful sections on the entry page "
                             "as well as related, advertised workflows. Favor directly relevant workflows with distinct observable outcomes. "
+                            "Compose realistic multi-step workflows: where a visitor would naturally continue from one outcome to another, "
+                            "list the further objective IDs in order in 'then' (at most two), and leave it empty otherwise. "
+                            "Give most slots a workflow of two or three related objectives when the inventory allows it. "
+                            "Give fewer than one slot in five the same sequence as another slot. "
                             "Use distant navigation or exploration only where it answers a useful question beyond the witnessed alternatives. "
                             "Prefer reading a relevant section or opening a witnessed panel over merely reaching its containing page. "
                             "Favor a witnessed named control for a control-discovery goal. Keep open exploration for an unanswered "
@@ -56,6 +61,8 @@ class ObservedObjective(BaseModel):
     panel_witness: ObjectiveCondition | None = None
     range_control_witness: ObjectiveCondition | None = None
     section_heading: str | None = None
+    operator: Operator | None = None
+    field_witness: ObjectiveCondition | None = None
     starts_with_heading: str | None = None
     interaction: Literal["navigation", "form", "canvas", "controls", "reading"]
 
@@ -90,6 +97,8 @@ class PersonaAssignment(BaseModel):
     complexity: Literal["simple", "moderate", "complex"]
     role: str = Field(min_length=1, max_length=44)
     motivation: str = Field(min_length=1, max_length=120)
+    # Further objectives, in order, that turn the first one into a multi-step workflow.
+    then: list[str] = Field(default_factory=list, max_length=2)
 
 
 class ProductionInterpretation(QualityInterpretation):
@@ -114,10 +123,10 @@ class ProductionInterpretation(QualityInterpretation):
         normalized = []
         for item in value:
             if isinstance(item, dict):
-                item = item.copy()
+                item = dict[str, Any](item)
                 for name, limit in (("role", 44), ("motivation", 120)):
-                    if isinstance(item.get(name), str):
-                        item[name] = item[name].strip()[:limit]
+                    if isinstance(words := item.get(name), str):
+                        item[name] = words.strip()[:limit]
             normalized.append(item)
         return normalized
 
@@ -129,6 +138,8 @@ def production_master_schema(slots: list[dict], objective_ids: list[str], state_
     del assignment["properties"]["slot"]
     assignment["required"].remove("slot")
     assignment["properties"]["objective_id"]["enum"] = objective_ids
+    assignment["properties"]["then"]["items"]["enum"] = objective_ids
+    assignment["required"].append("then")
     schema["properties"]["ranked_objective_ids"]["items"]["enum"] = objective_ids
     schema["properties"]["source_states"]["items"]["enum"] = state_ids
     schema["$defs"]["GroundedClaim"]["properties"]["state_id"]["enum"] = state_ids
@@ -197,6 +208,9 @@ def validate_persona_assignments(
         if assignment.objective_id not in objective_ids:
             issues[slot] = "unobserved_objective"
             continue
+        # A bad follow-up shortens the workflow. It does not cost the seat its first objective.
+        follow = [value for value in dict.fromkeys(assignment.then) if value in objective_ids and value != assignment.objective_id]
+        assignment = assignment.model_copy(update={"then": follow[:2]})
         assignments.append(assignment)
     return assignments, issues
 
@@ -211,11 +225,13 @@ def destination_heading(source: list[str], target: list[str], label: str) -> str
     return max(specific or target, key=lambda heading: len(words.intersection(re.findall(r"\w{2,}", normalize_visible_text(heading)))))
 
 
-def observed_objectives(states: list[dict], edges: list[dict]) -> list[ObservedObjective]:
+def observed_objectives(states: list[dict], edges: list[dict], operators: list[Operator] | None = None) -> list[ObservedObjective]:
     by_id = {s["state_signature"]: s for s in states}
     objectives: dict[str, ObservedObjective] = {}
-    entry = next(iter(by_id), None)
-    reachable = {entry}
+    if not by_id:
+        return []
+    entry: str = next(iter(by_id))
+    reachable: set[str] = {entry}
     for _ in states:
         expanded = reachable | {e["to"] for e in edges if e["from"] in reachable and e["to"] in by_id}
         if expanded == reachable:
@@ -247,18 +263,17 @@ def observed_objectives(states: list[dict], edges: list[dict]) -> list[ObservedO
     for objective in sorted(objectives.values(), key=lambda o: not by_id[o.destination_state].get("fragment_heading")):
         distinct.setdefault(objective.destination_state, objective)
     objectives = {objective.id: objective for objective in list(distinct.values())[:24]}
-    if entry is not None:
-        state = by_id[entry]
-        headings = [normalize_visible_text(heading) for heading in state["headings"]]
-        for name in state.get("content_sections", []):
-            normalized = normalize_visible_text(name)
-            if not 1 <= len(name) <= 100 or headings.count(normalized) != 1:
-                continue
-            objective_id = "objective-" + hashlib.sha256(f"{entry}:section:{normalized}".encode()).hexdigest()[:12]
-            objectives[objective_id] = ObservedObjective(
-                id=objective_id, label=name, kind="navigation", source_state=entry, destination_state=entry,
-                starts_with_heading=next(iter(state["headings"]), None), section_heading=name, interaction="reading",
-            )
+    state = by_id[entry]
+    headings = [normalize_visible_text(heading) for heading in state["headings"]]
+    for name in state.get("content_sections", []):
+        normalized = normalize_visible_text(name)
+        if not 1 <= len(name) <= 100 or headings.count(normalized) != 1:
+            continue
+        objective_id = "objective-" + hashlib.sha256(f"{entry}:section:{normalized}".encode()).hexdigest()[:12]
+        objectives[objective_id] = ObservedObjective(
+            id=objective_id, label=name, kind="navigation", source_state=entry, destination_state=entry,
+            starts_with_heading=next(iter(state["headings"]), None), section_heading=name, interaction="reading",
+        )
     for state in states:
         signature = state["state_signature"]
         panel = state.get("panel_witness")
@@ -271,6 +286,40 @@ def observed_objectives(states: list[dict], edges: list[dict]) -> list[ObservedO
             id=objective_id, label=name, kind="navigation", source_state=entry, destination_state=signature,
             starts_with_heading=next(iter(by_id[entry]["headings"]), None), panel_witness=witness, interaction="controls",
         )
+    panels = {(urldefrag(by_id[o.destination_state]["url"]).url, normalize_visible_text(o.label))
+              for o in objectives.values() if o.panel_witness}
+    entry_headings = list(by_id[entry].get("stable_headings", by_id[entry]["headings"]))
+    for operator in operators or []:
+        last = operator.steps[-1]
+        if operator.source_state not in reachable or (
+                len(operator.steps) == 1 and (urldefrag(operator.url).url, normalize_visible_text(last.name)) in panels):
+            continue
+        reveal = operator.reveals[0].partition("|")[2]
+        objectives[operator.id] = ObservedObjective(
+            id=operator.id, label=(last.name if operator.kind == "navigation" else f"{last.name}: {reveal}")[:100], kind="navigation",
+            source_state=entry, destination_state=operator.source_state, operator=operator,
+            starts_with_heading=next(iter(entry_headings), None),
+            interaction="navigation" if operator.kind == "navigation" else "controls",
+        )
+    form_documents = set()
+    for state in states:
+        # What a form asks for can be inspected without typing into it.
+        signature, document = state["state_signature"], urldefrag(state["url"]).url
+        if signature == entry or signature not in reachable or document in form_documents or len(form_documents) == 4:
+            continue
+        fields = state.get("named_fields", [])
+        unique = [(role, name) for role, name in fields if 1 <= len(name) <= 100 and "|" not in name and redact_text(name) == name
+                  and sum(normalize_visible_text(other) == normalize_visible_text(name) for _, other in fields) == 1]
+        if unique:
+            role, name = unique[0]
+            witness = ObjectiveCondition(type="viewport_role_name", value=f"{role}|{name}")
+            identity = hashlib.sha256(f"{entry}:{document}:field:{witness.value}".encode()).hexdigest()[:12]
+            objectives[f"objective-{identity}"] = ObservedObjective(
+                id=f"objective-{identity}", label=f"form that asks for {name}"[:100], kind="navigation", source_state=entry,
+                destination_state=signature, starts_with_heading=next(iter(entry_headings), None),
+                field_witness=witness, interaction="form",
+            )
+            form_documents.add(document)
     range_documents = set()
     for state in states:
         signature = state["state_signature"]
@@ -316,9 +365,9 @@ async def build_intelligence(
     budget_cap: float | None,
     quality_first: bool = False,
     layout_png: bytes | None = None,
-    persona_slots: list[dict] | None = None,
+    persona_slots: list[dict] | None = None, operators: list[Operator] | None = None,
 ) -> ApplicationIntelligence:
-    inventory = observed_objectives(states, edges)
+    inventory = observed_objectives(states, edges, operators)
     objectives = inventory
     if persona_slots is not None:
         by_state = {state["state_signature"]: state for state in states}
@@ -328,6 +377,9 @@ async def build_intelligence(
                 if normalize_visible_text(name)
             }) >= 2
         )]
+        if any(objective.kind == "navigation" for objective in objectives):
+            # Open exploration has no result to verify. Offer it only when nothing else was observed.
+            objectives = [objective for objective in objectives if objective.kind == "navigation"]
     result = ApplicationIntelligence(
         mode=mode, coverage="multi_state" if len(states) > 1 else "single_state", observed_states=len(states),
         objectives=inventory, authentication_boundary="observed_auth_controls" if has_auth else "not_established",
@@ -351,12 +403,17 @@ async def build_intelligence(
         if objective.destination_state:
             witnessed.setdefault(objective.destination_state, []).append(objective.id)
     for objective in objectives:
-        item = objective.model_dump(exclude_none=True, exclude={"panel_witness", "range_control_witness"})
+        item = objective.model_dump(exclude_none=True, exclude={"panel_witness", "range_control_witness", "operator", "field_witness"})
         if objective.panel_witness is not None:
             _, _, expected = objective.panel_witness.value.split("|", 2)
             item["reveals"] = "table" if expected == "@visible-table" else "additional content"
         if objective.section_heading is not None:
             item["reveals"] = "document section in the viewport"
+        if objective.operator is not None:
+            item["steps"] = [f"{step.role}: {step.name[:60]}" for step in objective.operator.steps]
+            item["reveals"] = [value[:60] for value in objective.operator.reveals[:3]]
+        if objective.field_witness is not None:
+            item["reveals"] = "a form field, inspect without entering anything"
         if objective.range_control_witness is not None:
             item["reveals"] = "named range control, inspect without modifying its value"
         if objective.kind == "exploration" and objective.source_state in witnessed:
@@ -372,12 +429,13 @@ async def build_intelligence(
                        authentication_boundary=result.authentication_boundary, visual_map="entry" if layout_png else None)
     if persona_slots is not None:
         payload["persona_slots"] = persona_slots
+        schema: type[BaseModel]
         schema, prompt, output = ProductionMasterResponse, PRODUCTION_MASTER_PROMPT, MASTER_OUTPUT_LIMIT
     elif quality_first:
         schema, prompt, output = QualityInterpretation, QUALITY_MASTER_PROMPT, 2000
     else:
         schema, prompt, output = ApplicationInterpretation, MASTER_SYSTEM_PROMPT, 1600
-    request_options = {"image_png": layout_png} if layout_png is not None else {}
+    request_options: dict[str, Any] = {"image_png": layout_png} if layout_png is not None else {}
     if persona_slots is not None:
         request_options["schema_override"] = production_master_schema(
             persona_slots, list(objective.id for objective in objectives), [item["id"] for item in payload["states"]],
@@ -418,6 +476,7 @@ async def build_intelligence(
             result.advisory_status = "rejected"
             result.advisory_failure = {"code": "invalid_advisory_metadata"}
             return result
+    assert isinstance(interpretation, ApplicationInterpretation)
     ranked = interpretation.ranked_objective_ids
     if not set(interpretation.source_states) <= state_ids or not set(ranked) <= objective_order.keys() or len(ranked) != len(set(ranked)):
         result.advisory_status = "rejected"

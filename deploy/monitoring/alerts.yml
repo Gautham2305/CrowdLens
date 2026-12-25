@@ -1,0 +1,72 @@
+# Each rule names a failure that costs customers, money or evidence. The steps for each are in docs/engineering/runbook.md.
+groups:
+  - name: crowdlens
+    rules:
+      - alert: ServiceDown
+        expr: up{job=~"crowdlens-.*"} == 0
+        for: 2m
+        labels: {severity: page}
+        annotations: {summary: "{{ $labels.job }} does not answer."}
+      - alert: FiguresStale
+        expr: time() - crowdlens_measured_timestamp_seconds > 120 or absent(crowdlens_measured_timestamp_seconds)
+        for: 2m
+        labels: {severity: page}
+        annotations: {summary: "Operating figures are not refreshed. The other alerts are blind."}
+      - alert: WorkerLost
+        expr: crowdlens_service_last_seen_seconds{service="worker"} > 120
+        for: 1m
+        labels: {severity: page}
+        annotations: {summary: "No worker has reported for {{ $value | humanizeDuration }}."}
+      - alert: QueueStalled
+        expr: crowdlens_queue_oldest_seconds > 600
+        for: 2m
+        labels: {severity: page}
+        annotations: {summary: "The oldest job has waited {{ $value | humanizeDuration }}."}
+      - alert: RunsFailing
+        expr: sum(crowdlens_runs_last_hour{status="failed"}) >= 3 and sum(crowdlens_runs_last_hour{status="failed"}) >= 0.5 * sum(crowdlens_runs_last_hour)
+        for: 5m
+        labels: {severity: page}
+        annotations: {summary: "{{ $value }} runs failed in the last hour."}
+      - alert: InferenceOverrun
+        expr: crowdlens_inference_attempts{status="overrun"} > 0
+        labels: {severity: page}
+        annotations: {summary: "A model call cost more than its reservation."}
+      - alert: InferenceHoldAged
+        expr: crowdlens_inference_oldest_hold_seconds > 3600
+        for: 5m
+        labels: {severity: ticket}
+        annotations: {summary: "A model call has held money for {{ $value | humanizeDuration }}."}
+      - alert: PaymentUnreconciled
+        expr: crowdlens_billing_oldest_pending_seconds > 3600
+        for: 5m
+        labels: {severity: page}
+        annotations: {summary: "A payment event has waited {{ $value | humanizeDuration }}."}
+      - alert: EvidenceStorageDown
+        expr: crowdlens_storage_up == 0
+        for: 1m
+        labels: {severity: page}
+        annotations: {summary: "Evidence storage does not answer."}
+      - alert: EvidenceErrors
+        expr: sum by (reason) (increase(crowdlens_artifact_errors_total[15m])) > 0
+        labels: {severity: ticket}
+        annotations: {summary: "Evidence requests failed: {{ $labels.reason }}."}
+      - alert: ApiErrors
+        expr: sum(rate(crowdlens_http_requests_total{status=~"5.."}[5m])) > 0.05 * sum(rate(crowdlens_http_requests_total[5m]))
+        for: 5m
+        labels: {severity: page}
+        annotations: {summary: "More than 5% of API responses are server errors."}
+      - alert: BackupStale
+        expr: crowdlens_service_last_seen_seconds{service="backup"} > 93600
+        for: 15m
+        labels: {severity: page}
+        annotations: {summary: "The last verified backup is {{ $value | humanizeDuration }} old."}
+      - alert: ChangeLogNotSaved
+        expr: crowdlens_change_log_age_seconds > 1200
+        for: 5m
+        labels: {severity: page}
+        annotations: {summary: "The change log was last saved {{ $value | humanizeDuration }} ago. A restore would lose that much."}
+      - alert: OpenCondition
+        expr: crowdlens_alerts_open > 0
+        for: 1m
+        labels: {severity: ticket}
+        annotations: {summary: "Condition {{ $labels.code }} is open. See the admin console."}

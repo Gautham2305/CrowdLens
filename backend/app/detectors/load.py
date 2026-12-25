@@ -1,4 +1,7 @@
-"""Engine 8: Authorized Load, HAR-to-k6 Compiler, Concurrent UX Probe & Emergency Kill Switch."""
+"""Run a short, authorized smoke load against addresses that the run already read.
+
+It answers whether the site stays healthy under a small number of simultaneous visitors. It is not a capacity test.
+"""
 
 from __future__ import annotations
 
@@ -6,13 +9,14 @@ import asyncio
 import contextlib
 import json
 import os
+import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from backend.app.agent.runtime import CandidateFinding
-from backend.app.browser.network import usable_document
+from backend.app.browser.network import route_template, usable_document
 from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
 from backend.app.config import get_settings
 from backend.app.security.egress_proxy import (
@@ -62,7 +66,7 @@ def compile_har_to_k6(
             endpoints.setdefault(endpoint, None)
 
     req_lines = [
-        f"  {{ const r = http.get({json.dumps(url)}, params); check(r, {{ 'status < 500': (res) => res.status < 500 }}); }}"
+        f"  {{ const r = http.get({json.dumps(url)}, {{ ...params, tags: {{ name: {json.dumps(route_template(urlsplit(url).path))} }} }}); check(r, {{ 'status < 500': (res) => res.status < 500 }}); }}"
         for url in list(endpoints)[:12]
     ]
 
@@ -107,12 +111,14 @@ async def run_authorized_load_test(
         return [], {"status": "blocked", "aborted_reason": "Authorization window is too short."}
     await asyncio.wait_for(asyncio.to_thread(validate_and_pin_url, entry_url), 6)
     settings = get_settings()
-    k6_bin = Path(settings.k6_binary_path)
-    if not k6_bin.exists():
-        raise FileNotFoundError(f"k6 binary missing at {k6_bin}")
+    located = shutil.which(settings.k6_binary_path)
+    if located is None:
+        raise FileNotFoundError("The configured k6 binary is unavailable.")
+    k6_bin = Path(located)
 
     policy = EgressScopePolicy(
         run_id=run_id, primary_hosts=set(allowed_primary_hosts), max_requests_per_second=max(250, target_vus * 25),
+        download_budget=8 * 2**30, connection_budget=2**30,
     )
     async with contextlib.AsyncExitStack() as stack:
         if target_process_isolation_required():
@@ -196,6 +202,11 @@ async def _execute_profile(
                 proxy.abort_run(run_id)
                 with contextlib.suppress(ProcessLookupError):
                     proc.terminate()
+                # The proxy already refuses its requests. A tool that lingers is killed.
+                await asyncio.sleep(1)
+                if proc.returncode is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
                 break
             await asyncio.sleep(0.25)
 
@@ -234,15 +245,16 @@ async def _execute_profile(
     total_reqs = int(metrics.get("http_reqs", {}).get("count", 0))
 
     findings: list[CandidateFinding] = []
-    if fail_rate > 0.05 or p95_ms > 1000.0:
+    # A stopped test fails its own requests. That says nothing about the site.
+    if not aborted_reason and (fail_rate > 0.05 or p95_ms > 1000.0):
         findings.append(
             CandidateFinding(
                 category="load",
                 engine="load",
-                title=f"Capacity degradation at {target_vus} VUs (p95={round(p95_ms)}ms, errors={fail_rate*100:.1f}%)",
+                title=f"The site slows down or fails with {target_vus} simultaneous visitors",
                 summary=(
-                    f"Authorized k6 load run ({target_vus} VUs, {total_reqs} requests) measured p95={p95_ms:.1f}ms "
-                    f"and failure rate={fail_rate*100:.2f}%. Concurrent browser latencies: {ux_probe_latencies}ms."
+                    f"In a {duration_seconds}-second smoke load with {total_reqs} requests, 95% finished within {p95_ms:.0f} ms and "
+                    f"{fail_rate*100:.1f}% failed. This does not measure the capacity of the site."
                 ),
                 provenance="measured",
                 severity_hint="critical" if fail_rate > 0.1 else "high",
@@ -254,6 +266,7 @@ async def _execute_profile(
                 device_name="protocol+browser",
                 modality="protocol",
                 evidence_detail={
+                    "root_cause": "degrades_under_smoke_load", "profile": "smoke_load",
                     "target_vus": target_vus,
                     "total_reqs": total_reqs,
                     "p95_ms": round(p95_ms, 2),
@@ -267,6 +280,7 @@ async def _execute_profile(
     return findings, {
         "status": "aborted" if aborted_reason else ("completed" if proc.returncode == 0 and total_reqs else "failed"),
         "aborted_reason": aborted_reason,
+        "profile": "smoke_load",
         "target_vus": target_vus,
         "total_requests": total_reqs,
         "p95_ms": round(p95_ms, 2),

@@ -4,6 +4,7 @@ from dataclasses import replace
 
 from backend.evals.hierarchy_cases import CASES as ORIGINAL_CASES
 
+
 def _v2_control(ident, destination):
     return f"{ident}-link" if destination == f"#{ident}" else ident
 

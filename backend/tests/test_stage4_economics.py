@@ -1,7 +1,6 @@
 from types import SimpleNamespace
 
 import pytest
-
 from backend.app.billing.economics import cost_breakdown, recent_costs
 from backend.app.db.session import get_admin_session
 from backend.tests.test_run_admission_integration import state, workspaces  # noqa: F401

@@ -19,7 +19,17 @@ from backend.app import main
 from backend.app.agent.runtime import verify_postconditions
 from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
 from backend.app.config import get_settings
-from backend.app.db.models import AgentSession, AgentStep, DurableJob, Environment, Finding, Organization, Persona, Project, Run
+from backend.app.db.models import (
+    AgentSession,
+    AgentStep,
+    DurableJob,
+    Environment,
+    Finding,
+    Organization,
+    Persona,
+    Project,
+    Run,
+)
 from backend.app.db.session import (
     get_admin_engine,
     get_admin_session,

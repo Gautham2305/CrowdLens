@@ -8,8 +8,6 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
-from sqlalchemy import select
-
 from backend.app import main
 from backend.app.agent.objectives import ObjectiveCondition, ObjectiveContract
 from backend.app.browser.pool import get_browser_pool
@@ -23,6 +21,7 @@ from backend.evals.component_validation import score_execution
 from backend.evals.intelligence_pilot import _unwrap
 from backend.tests.test_launch_product import isolation_probe, run_job
 from backend.tests.test_targeted_components import ComponentSite
+from sqlalchemy import select
 
 
 @pytest.mark.integration
@@ -32,6 +31,8 @@ async def test_worker_separates_independent_goal_from_private_completion_conditi
     monkeypatch.setattr(type(settings), "unified_intelligence", property(lambda _: True))
     monkeypatch.setattr(settings, "isolate_target_processes", True)
     monkeypatch.setattr(settings, "max_concurrent_browsers", 1)
+    # Earlier tests share this database and its month. The budget is not what this test is about.
+    monkeypatch.setattr(settings, "max_experiment_budget_usd", 1000.0)
     reset_engines()
     await isolation_probe()
     entry = "http://127.0.0.1:8765/affected"

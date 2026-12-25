@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
+from collections import Counter
 from typing import Any
 from uuid import UUID
 
@@ -12,10 +14,18 @@ from sqlalchemy import select, text
 
 from backend.app.db.models import Run
 from backend.app.db.session import get_tenant_session
+from backend.app.orchestrator.changes import changes
 from backend.app.orchestrator.recovery import current_claim
+from backend.app.telemetry import STREAMS
 
 TERMINAL = {"completed", "failed", "cancelled"}
 BATCH = 64
+# One person may watch several runs in several tabs. More than that is a loop.
+STREAMS_PER_USER = 8
+STREAMS_PER_PROCESS = 2000
+# Notices make a stream prompt. This pace alone still finds an ended session or a missed notice.
+RECHECK_SECONDS = 10
+_open: Counter[UUID] = Counter()
 PHASES = {"discovery", "agents", "engines", "verification"}
 
 
@@ -75,11 +85,32 @@ def cursor(value: str | None) -> int:
     return int(value)
 
 
+def reserve_stream(user_id: UUID) -> None:
+    if _open[user_id] >= STREAMS_PER_USER or _open.total() >= STREAMS_PER_PROCESS:
+        raise HTTPException(429, "Too many live views are open. Close one and try again.", headers={"Retry-After": "30"})
+
+
 async def stream(org: UUID, run: UUID, session_id: UUID, user_id: UUID, after: int):
+    _open[user_id] += 1
+    STREAMS.inc()
+    try:
+        with changes.watch(f"run:{run}", f"session:{session_id}") as changed:
+            async for frame in _frames(org, run, session_id, user_id, after, changed):
+                yield frame
+    finally:
+        STREAMS.dec()
+        _open[user_id] -= 1
+        if _open[user_id] <= 0:
+            del _open[user_id]
+
+
+async def _frames(org: UUID, run: UUID, session_id: UUID, user_id: UUID, after: int, changed: asyncio.Event):
     """Never pin a database connection while waiting for a remote reader."""
     deadline = asyncio.get_running_loop().time() + 60
     last = None
     while asyncio.get_running_loop().time() < deadline:
+        # Cleared before the read, so a change during the read causes another one.
+        changed.clear()
         async with get_tenant_session(org) as db:
             if not await db.scalar(text("SELECT public.cl_stream_active(:session,:actor)"),
                                    dict(session=session_id, actor=user_id)):
@@ -104,4 +135,5 @@ async def stream(org: UUID, run: UUID, session_id: UUID, user_id: UUID, after: i
             last = status
         elif not rows:
             yield ": keepalive\n\n"
-        await asyncio.sleep(2)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(changed.wait(), RECHECK_SECONDS if changes.connected else 2)

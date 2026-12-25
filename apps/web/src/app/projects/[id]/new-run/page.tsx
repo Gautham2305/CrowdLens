@@ -1,243 +1,117 @@
 "use client";
 
 import React, { useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { AppShell } from "@/components/AppShell";
-import { apiFetch } from "@/lib/api";
+import { Button, Check, Field, Notice, Outcome, Panel, Ready } from "@/components/ui";
+import { apiFetch, messageOf, post } from "@/lib/api";
+import { plural } from "@/lib/format";
+import { useAction, useResource } from "@/lib/hooks";
+import type { ProjectDetail } from "@/lib/project";
+import { ABOUT_ENGINE, ENGINES, modeName } from "@/lib/runs";
 
-interface ProjectDetail {
-  id: string;
-  name: string;
-  environments: Array<{ id: string; name: string; base_url: string; mode: string; is_verified: boolean }>;
-}
-
-interface CostEstimate {
+interface Preview {
   agent_count: number;
   credits_required: number;
   available_credits: number;
-  max_concurrency: number;
+  expected_wait_minutes: number | null;
   blocking_reason: string | null;
-  max_budget_cap_usd: number;
 }
 
-const ALL_ENGINES = [
-  "functional",
-  "usability",
-  "accessibility",
-  "responsive",
-  "cross_browser",
-  "performance",
-  "payments",
-  "load",
-  "security_hygiene",
-];
-
-export default function NewRunConfiguratorPage() {
-  const params = useParams<{ id: string }>();
+export default function NewRunPage() {
+  const { id } = useParams<{ id: string }>();
   const router = useRouter();
-  const [project, setProject] = useState<ProjectDetail | null>(null);
-  const [envId, setEnvId] = useState("");
-  const [agentCount, setAgentCount] = useState(20);
-  const [concurrency, setConcurrency] = useState(1);
-  const [selectedEngines, setSelectedEngines] = useState<string[]>(ALL_ENGINES);
-  const [estimate, setEstimate] = useState<CostEstimate | null>(null);
-  const [launching, setLaunching] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const pendingLaunch = useRef<{ key: string; body: string } | null>(null);
+  const project = useResource<ProjectDetail>(`/api/projects/${id}`);
+  const [chosen, setChosen] = useState<string | null>(null);
+  const [seats, setSeats] = useState(10);
+  const [checks, setChecks] = useState<string[]>(Object.keys(ENGINES));
+  const [preview, setPreview] = useState<{ key: string; data: Preview | null; error: string | null } | null>(null);
+  const launch = useAction();
+  const pending = useRef<{ key: string; body: string } | null>(null);
+  const env = project.data?.environments.find((item) => item.id === chosen) ?? project.data?.environments[0];
+  const key = env ? `${env.id}:${seats}` : "";
 
   useEffect(() => {
-    if (!params?.id) return;
-    apiFetch<ProjectDetail>(`/api/projects/${params.id}`)
-      .then((p) => {
-        setProject(p);
-        if (p.environments[0]) setEnvId(p.environments[0].id);
-      })
-      .catch(() => setError("Unable to load this project."));
-  }, [params?.id]);
-
-  useEffect(() => {
+    if (!env) return;
     let active = true;
-    apiFetch<CostEstimate>("/api/runs/estimate", {
-      method: "POST",
-      body: JSON.stringify({ agent_count: agentCount }),
-    })
-      .then((quote) => {
-        if (active) {
-          setConcurrency((value) => Math.min(value, quote.max_concurrency));
-          setEstimate(quote);
-        }
-      })
-      .catch(() => { if (active) setError("Unable to verify funding and permissions."); });
-    return () => { active = false; };
-  }, [agentCount]);
+    const timer = setTimeout(() => {
+      post<Preview>("/api/runs/estimate", { agent_count: seats, environment_id: env.id })
+        .then((data) => { if (active) setPreview({ key, data, error: null }); })
+        .catch((error) => { if (active) setPreview({ key, data: null, error: messageOf(error) }); });
+    }, 250);
+    return () => { active = false; clearTimeout(timer); };
+  }, [env, seats, key]);
 
-  const toggleEngine = (eng: string) => {
-    setSelectedEngines((prev) =>
-      prev.includes(eng) ? prev.filter((x) => x !== eng) : [...prev, eng]
-    );
-  };
+  const current = preview?.key === key ? preview : null;
+  const ready = !!current?.data && !current.data.blocking_reason && checks.length > 0;
+  const narrow = env && !env.is_sandbox_attested && !env.observe_scope?.prefixes.length && !env.observe_read_paths?.length;
 
-  const handleLaunch = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!envId || estimate?.agent_count !== agentCount || estimate.blocking_reason) return;
-    setError(null);
-    setLaunching(true);
-    try {
-      const body = JSON.stringify({
-        environment_id: envId,
-        agent_count: agentCount,
-        concurrency,
-        focus_areas: selectedEngines,
-      });
-      if (pendingLaunch.current?.body !== body) {
-        pendingLaunch.current = { key: crypto.randomUUID(), body };
-      }
-      const res = await apiFetch<{ id: string }>("/api/runs", {
-        method: "POST",
-        headers: { "Idempotency-Key": pendingLaunch.current.key },
-        body,
-      });
-      router.push(`/runs/${res.id}/live`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not launch simulation.");
-      setLaunching(false);
-    }
+  const start = (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!env || !ready) return;
+    void launch.run("start", async () => {
+      const body = JSON.stringify({ environment_id: env.id, agent_count: seats,
+        focus_areas: checks.length === Object.keys(ENGINES).length ? [] : checks });
+      // A repeated click or a lost answer must not start and charge a second run.
+      if (pending.current?.body !== body) pending.current = { key: crypto.randomUUID(), body };
+      const run = await apiFetch<{ id: string }>("/api/runs", { method: "POST", headers: { "Idempotency-Key": pending.current.key }, body });
+      router.push(`/runs/${run.id}/live`);
+    });
   };
 
   return (
-    <AppShell title={`Configure simulation — ${project?.name || ""}`}>
-      <form onSubmit={handleLaunch} className="grid gap-6 lg:grid-cols-12">
-        <div className="obs-panel space-y-6 p-6 lg:col-span-8">
-          <div>
-            <label htmlFor="env-select" className="block text-xs font-medium text-[var(--text-secondary)]">
-              Target environment
-            </label>
-            <select
-              id="env-select"
-              value={envId}
-              onChange={(e) => setEnvId(e.target.value)}
-              className="mt-1.5 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 font-mono text-sm"
-            >
-              {project?.environments.map((e) => (
-                <option key={e.id} value={e.id}>
-                  {e.name} — {e.base_url} [{e.mode}]
-                </option>
-              ))}
-            </select>
-          </div>
+    <AppShell title={project.data ? `New run of ${project.data.name}` : "New run"}>
+      <Ready of={project}>
+        {(data) => (
+          <form onSubmit={start} className="grid gap-6 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+            <Panel className="space-y-6">
+              <Field label="Environment" hint={env && `${modeName(env.is_verified ? env.mode : "observe")}. ${env.is_sandbox_attested ? "Personas may submit forms on this copy." : "Personas read and press harmless controls. They never submit a form."}`}>
+                <select value={env?.id ?? ""} onChange={(event) => setChosen(event.target.value)}>
+                  {data.environments.map((item) => <option key={item.id} value={item.id}>{item.name}: {item.base_url}</option>)}
+                </select>
+              </Field>
+              {narrow && (
+                <Notice tone="warn">
+                  Personas can open only the first page here, so most of them will not finish a task.{" "}
+                  <Link className="link" href={`/projects/${id}`}>{env.is_verified ? "Choose what may be read" : "Prove that the site is yours"}</Link>
+                </Notice>
+              )}
+              <Field label={`Personas: ${seats}`} hint="Each one gets a different goal, background and device. More personas cover more of the application.">
+                <input type="range" min={1} max={20} value={seats} onChange={(event) => setSeats(event.target.valueAsNumber)} className="accent-[var(--accent)]" />
+              </Field>
+              <fieldset>
+                <legend className="label">Checks</legend>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  {Object.entries(ENGINES).map(([engine, name]) => (
+                    <Check key={engine} checked={checks.includes(engine)} label={name} hint={ABOUT_ENGINE[engine]}
+                      onChange={(event) => setChecks(event.target.checked ? [...checks, engine] : checks.filter((item) => item !== engine))} />
+                  ))}
+                </div>
+              </fieldset>
+            </Panel>
 
-          <div className="grid gap-5 sm:grid-cols-2">
-            <div>
-              <div className="flex justify-between text-xs">
-                <label htmlFor="agent-slider" className="font-medium text-[var(--text-secondary)]">
-                  Autonomous personas
-                </label>
-                <span className="font-mono font-semibold">{agentCount} agents</span>
+            <Panel title="Before you start" className="self-start lg:sticky lg:top-6">
+              <dl className="space-y-3 text-sm">
+                <div className="flex justify-between gap-3"><dt className="text-[var(--text-secondary)]">Reserved now</dt><dd className="font-medium">{plural(seats, "credit")}</dd></div>
+                <div className="flex justify-between gap-3"><dt className="text-[var(--text-secondary)]">You have</dt><dd>{current?.data ? plural(current.data.available_credits, "credit") : "…"}</dd></div>
+                <div className="flex justify-between gap-3">
+                  <dt className="text-[var(--text-secondary)]">Expected wait</dt>
+                  <dd>{!current?.data ? "…" : current.data.expected_wait_minutes === null ? "Not known" : current.data.expected_wait_minutes ? `About ${current.data.expected_wait_minutes} min` : "Starts at once"}</dd>
+                </div>
+              </dl>
+              <p className="hint">You pay only for personas that the application answered. The rest of the reservation comes back.</p>
+              <div className="mt-4 space-y-3">
+                <Notice tone="warn">{current?.data?.blocking_reason}</Notice>
+                <Notice tone="bad">{current?.error}</Notice>
+                {!checks.length && <Notice tone="warn">Choose at least one check.</Notice>}
+                <Button type="submit" variant="primary" className="w-full" disabled={!ready} busy={!!launch.busy}>{launch.busy ? "Starting…" : "Start run"}</Button>
               </div>
-              <input
-                id="agent-slider"
-                type="range"
-                min={1}
-                max={20}
-                value={agentCount}
-                onChange={(e) => setAgentCount(Number(e.target.value))}
-                className="mt-2 w-full accent-[var(--accent)]"
-              />
-              <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-                Dynamically sampled via pairwise coverage across app-specific dimensions and mechanical constraints.
-              </p>
-            </div>
-
-            <div>
-              <div className="flex justify-between text-xs">
-                <label htmlFor="conc-slider" className="font-medium text-[var(--text-secondary)]">
-                  Browser batch concurrency
-                </label>
-                <span className="font-mono font-semibold">{concurrency} parallel</span>
-              </div>
-              <input
-                id="conc-slider"
-                type="range"
-                min={1}
-                max={estimate?.max_concurrency ?? 1}
-                disabled={!estimate || estimate.max_concurrency === 1}
-                value={concurrency}
-                onChange={(e) => setConcurrency(Number(e.target.value))}
-                className="mt-2 w-full accent-[var(--accent)]"
-              />
-              <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-                Scheduled personas may run sequentially. The worker enforces the available concurrency.
-              </p>
-            </div>
-          </div>
-
-          <div>
-            <span className="block text-xs font-medium text-[var(--text-secondary)]">
-              Testing engines (applicability &amp; authorization verified automatically)
-            </span>
-            <div className="mt-2 grid gap-2 sm:grid-cols-3">
-              {ALL_ENGINES.map((eng) => {
-                const active = selectedEngines.includes(eng);
-                return (
-                  <label
-                    key={eng}
-                    className={`flex cursor-pointer items-center gap-2 rounded border px-3 py-2 font-mono text-xs ${
-                      active
-                        ? "border-[var(--accent)] bg-[var(--bg-elevated)] text-[var(--text-primary)]"
-                        : "border-[var(--border-subtle)] text-[var(--text-muted)]"
-                    }`}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={active}
-                      onChange={() => toggleEngine(eng)}
-                      className="accent-[var(--accent)]"
-                    />
-                    <span>{eng}</span>
-                  </label>
-                );
-              })}
-            </div>
-          </div>
-        </div>
-
-        {/* Right: Pre-Run Credit & Cost Estimate */}
-        <div className="obs-panel flex flex-col justify-between p-6 lg:col-span-4">
-          <div>
-            <h2 className="text-sm font-semibold">Pre-run telemetry estimate</h2>
-            <dl className="mt-4 space-y-3 text-xs">
-              <div className="flex justify-between border-b border-[var(--border-subtle)] pb-2">
-                <dt className="text-[var(--text-secondary)]">Credits reserved</dt>
-                <dd className="font-mono font-semibold">{estimate?.credits_required ?? agentCount}</dd>
-              </div>
-              <div className="flex justify-between border-b border-[var(--border-subtle)] pb-2">
-                <dt className="text-[var(--text-secondary)]">Available credits</dt>
-                <dd className="font-mono">{estimate?.available_credits ?? "—"}</dd>
-              </div>
-              <div className="flex justify-between border-b border-[var(--border-subtle)] pb-2">
-                <dt className="text-[var(--text-secondary)]">Hard spend ceiling</dt>
-                <dd className="font-mono">{estimate ? "$" + estimate.max_budget_cap_usd.toFixed(6) : "—"}</dd>
-              </div>
-            </dl>
-            <p className="mt-3 text-[11px] text-[var(--text-muted)]">
-              {estimate?.blocking_reason || "The worker checks scope and remaining budget again at admission. Final credits depend on settlement."}
-            </p>
-            {error && (
-              <p role="alert" className="mt-3 text-xs text-[var(--prov-reproduced)]">
-                {error}
-              </p>
-            )}
-          </div>
-
-          <button
-            type="submit"
-            disabled={launching || !envId || estimate?.agent_count !== agentCount || !!estimate.blocking_reason}
-            className="mt-6 w-full rounded bg-[var(--accent)] px-4 py-2.5 text-sm font-medium text-[var(--accent-foreground)] hover:bg-[var(--accent-hover)] disabled:opacity-50"
-          >
-            {launching ? "Starting simulation..." : "Launch autonomous simulation"}
-          </button>
-        </div>
-      </form>
+              <Outcome of={launch} />
+            </Panel>
+          </form>
+        )}
+      </Ready>
     </AppShell>
   );
 }

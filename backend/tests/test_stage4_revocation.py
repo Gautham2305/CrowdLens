@@ -3,7 +3,6 @@ import asyncio
 from uuid import UUID
 
 import pytest
-
 from backend.app import main
 from backend.app.db.models import DurableJob, Run
 from backend.app.db.session import get_admin_session

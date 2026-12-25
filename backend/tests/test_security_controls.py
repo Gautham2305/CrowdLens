@@ -3,14 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
+import json
+import shutil
+import sys
 import uuid
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 from backend.app.config import get_settings
 from backend.app.db.models import Environment, LoadAuthorization
 from backend.app.detectors.load import compile_har_to_k6
+from backend.app.security.egress_proxy import EgressScopePolicy, isolated_egress_proxy
 from backend.app.security.policy_gate import PolicyContext, ProposedAction, evaluate_action
+from backend.app.security.process_sandbox import isolated_command
 from backend.app.security.redactor import redact_evidence_url
 from backend.app.verification.service import sign_load_authorization, validate_load_dispatch, verify_domain_meta_tag
 
@@ -29,6 +37,11 @@ def test_load_authorization_validates_owner_signature_window_and_limit():
         validate_load_dispatch(environment, grant, org_id=uuid.uuid4(), vus=3, duration_seconds=10)
     with pytest.raises(ValueError, match="limits"):
         validate_load_dispatch(environment, grant, org_id=org_id, vus=5, duration_seconds=10)
+    # The key that signs evidence, used directly over the same content, cannot make a permission.
+    content = json.dumps([str(org_id), str(env_id), "Synthetic", 4, 20, claim["window_start"].isoformat(), claim["window_end"].isoformat()])
+    direct = hmac.new(get_settings().manifest_signing_key.encode(), content.encode(), hashlib.sha256).hexdigest()
+    with pytest.raises(ValueError):
+        validate_load_dispatch(environment, LoadAuthorization(**claim, signature=direct), org_id=org_id, vus=3, duration_seconds=10)
     grant.revoked_at = now
     with pytest.raises(ValueError, match="revoked"):
         validate_load_dispatch(environment, grant, org_id=org_id, vus=3, duration_seconds=10)
@@ -97,17 +110,21 @@ async def test_domain_verification_uses_local_pinned_transport_without_following
         allowed, _ = await verify_domain_meta_tag("http://127.0.0.1:8765/valid", "synthetic-token")
         refused, _ = await verify_domain_meta_tag("http://127.0.0.1:8765/redirect", "synthetic-token")
     assert allowed and not refused and received == [b"/valid", b"/redirect"]
-def test_playground_scope_only_admits_pinned_static_payloads(monkeypatch):
-    from types import SimpleNamespace
 
-    from backend.app.security import validation_scope
-    from backend.app.security.apg_diagnostic import APG_PLAYGROUND_ENTRY, APG_PLAYGROUND_FILES
 
-    settings = SimpleNamespace(validation_apg_profile=True, validation_apg_playground_workload=True)
-    monkeypatch.setattr(validation_scope, "get_settings", lambda: settings)
-    for url, (_, kind, _) in APG_PLAYGROUND_FILES.items():
-        assert validation_scope.validation_request_allowed(url, "GET", kind)
-        assert not validation_scope.validation_request_allowed(url, "POST", kind)
-    assert not validation_scope.validation_request_allowed(APG_PLAYGROUND_ENTRY + "?next=/", "GET", "document")
-    assert not validation_scope.validation_request_allowed("https://code.jquery.com/jquery-3.2.1.min.js", "GET", "document")
-    assert not validation_scope.validation_request_allowed("https://code.jquery.com/unlisted.js", "GET", "script")
+@pytest.mark.asyncio
+async def test_the_sandbox_starts_with_a_python_from_any_folder_and_shows_nothing_beside_it(tmp_path, monkeypatch):
+    base, moved = Path(sys.base_prefix), tmp_path / "python"
+    version = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    (moved / "bin").mkdir(parents=True)
+    shutil.copy2(base / "bin" / version, moved / "bin" / version)
+    shutil.copytree(base / "lib" / version, moved / "lib" / version, ignore=shutil.ignore_patterns("site-packages", "test", "__pycache__", "idlelib"))
+    for library in (base / "lib").glob("libpython*"):
+        shutil.copy2(library, moved / "lib" / library.name)
+    (tmp_path / "private.txt").write_text("not for a page")
+    monkeypatch.setattr(sys, "executable", str(moved / "bin" / version))
+    async with isolated_egress_proxy(EgressScopePolicy(run_id="moved", primary_hosts=set())) as (_, proxy):
+        command = isolated_command((sys.executable, "-S", "-c", f"import os, sys; sys.exit(os.path.exists({str(tmp_path / 'private.txt')!r}))"),
+                                   proxy_socket=proxy, environment={"LD_LIBRARY_PATH": str(moved / "lib")})
+        process = await asyncio.create_subprocess_exec(*command)
+        assert await process.wait() == 0

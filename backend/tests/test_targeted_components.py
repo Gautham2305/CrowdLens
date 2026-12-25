@@ -5,7 +5,6 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-
 from backend.app.agent.journey import Action, Journey, page_context
 from backend.app.agent.objectives import ObjectiveCondition, ObjectiveContract
 from backend.app.agent.runtime import verify_journey_completion
@@ -33,16 +32,16 @@ def test_objective_admission_exact_transition_and_three_separate_scores():
                                          ObjectiveCondition(type="heading_exact", value="Keeping old receipts")))
     policy = PolicyContext(mode="observe", allowed_origins={"example.test"}, test_inbox_domains=set(),
                            payment_sandbox_verified=False, live_payment_detected=False)
-    goal.admit(policy, "keyboard_only", sealed=False, require_journey=True)
+    goal.admit(policy, "keyboard_only", require_journey=True)
     with pytest.raises(ValueError, match="incompatible"):
-        goal.admit(policy, "touch", sealed=False, require_journey=True)
+        goal.admit(policy, "touch", require_journey=True)
     wrong_scope = goal.model_copy(update={"start_url": "https://other.test/guides"})
     with pytest.raises(ValueError, match="outside"):
-        wrong_scope.admit(policy, "keyboard_only", sealed=False)
+        wrong_scope.admit(policy, "keyboard_only")
     explore = ObjectiveContract(id="walkthrough", goal="Explore the guide index.", start_url=entry,
                                kind="exploration", feasibility="observed_surface")
     with pytest.raises(ValueError, match="exploration"):
-        explore.admit(policy, "keyboard_only", sealed=False, require_journey=True)
+        explore.admit(policy, "keyboard_only", require_journey=True)
 
     states = [{"state_signature": "intro", "url": entry, "headings": ["Guides"], "title": "Guides", "forms": [], "element_count": 3},
               {"state_signature": "section", "url": destination, "headings": ["Guides", "Keeping old receipts"],
@@ -120,25 +119,6 @@ async def test_target_size_confirmation_requires_same_target_after_font_fallback
     page = Page()
     assert await _match_probes(page, page.url, probes, 390, "axe", False) == {3: "exact_axe_target_replay"}
     assert not page.fallback
-
-
-def test_switch_holdout_scope_and_budget_are_bounded(monkeypatch):
-    from backend.app.security import validation_scope
-    from backend.app.security.apg_diagnostic import (
-        APG_CONTINUATION_COUNTS, APG_CONTINUATION_LIMITS, APG_ORIGIN, APG_SWITCH_ENTRY, APG_SWITCH_MAX_NEW, apg_stages,
-    )
-
-    settings = SimpleNamespace(validation_apg_profile=True, validation_apg_continuation=True,
-                               validation_apg_switch_holdout=True, validation_apg_layout_holdout=False, validation_apg_heldout_documents=False)
-    monkeypatch.setattr(validation_scope, "get_settings", lambda: settings)
-    allowed = validation_scope.validation_request_allowed
-    assert apg_stages(True, True) == {(APG_SWITCH_ENTRY, 5): "J"}
-    assert allowed(APG_SWITCH_ENTRY, "GET", "document")
-    assert allowed(APG_ORIGIN + "/patterns/switch/examples/switch.html", "GET", "document")
-    assert not allowed(APG_SWITCH_ENTRY, "POST", "document")
-    assert not allowed(APG_ORIGIN + "/patterns/library/benchmark.json", "GET", "document")
-    assert not allowed(APG_ORIGIN + "/patterns/slider/slider-pattern.html", "GET", "document")
-    assert sum(count * limit[2] for count, limit in zip(APG_CONTINUATION_COUNTS["J"], APG_CONTINUATION_LIMITS.values())) == APG_SWITCH_MAX_NEW
 
 
 @pytest.mark.asyncio
@@ -243,7 +223,9 @@ async def test_new_browser_controls_cover_exact_targets_dynamic_state_and_negati
         mismatched_target = replace(images[0], canonical_defect=None,
                                     evidence_detail={"rule_id": "image-alt", "selector": "#absent", "target_path": ["#absent"]})
         restricted_url = root + "/restricted-layout"
-        restricted = [replace(item, url=restricted_url, canonical_defect=None) for item in (
+        # These stand for other components, so they must not join the defects above.
+        restricted = [replace(item, url=restricted_url, canonical_defect=None, evidence_detail={
+            key: value for key, value in item.evidence_detail.items() if key != "component"}) for item in (
             next(item for item in responsive if item.evidence_detail.get("root_cause") == "horizontal_overflow"),
             next(item for item in responsive if item.evidence_detail.get("rule_id") == "target-size"),
             images[1],
@@ -253,7 +235,10 @@ async def test_new_browser_controls_cover_exact_targets_dynamic_state_and_negati
             candidates=a11y + responsive + [mismatched_target] + restricted, total_personas=1,
             allowed_primary_hosts=hosts, store=EvidenceStore(tmp_path),
             verify_browser_controls=True, allow_media=False, stats=stats)
-        proofs = {item.metrics.get("selector"): item.metrics.get(VERIFICATION_KEY, {}).get("kind") for item in findings}
+        # Marks 4 and 5 are the same component without a name, so they are one defect that lists both places.
+        proofs = {place.get("selector"): item.metrics.get(VERIFICATION_KEY, {}).get("kind")
+                  for item in findings for place in item.affected["occurrences"] if place["url"] in {affected, item.metrics.get("url")}
+                  or item.affected["occurrence_count"] == 1}
         assert proofs["#early"] == "keyboard_focus_drop_replay"
         assert proofs["#mark-5"] == proofs["#detail-action"] == "exact_axe_target_replay"
         assert "#semantic" in proofs and proofs["#semantic"] is None

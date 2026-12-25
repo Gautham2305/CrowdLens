@@ -1,45 +1,51 @@
-"""Evidence Verification Pipeline: 3x zero-LLM deterministic replay, Judge, Dedupe & Severity Rubric."""
+"""Group observations into defects, repeat and independently check them, and publish what survives. No model takes part."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections import defaultdict
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import islice, zip_longest
 from typing import Any, Literal
 from urllib.parse import urljoin, urlparse
 
-from pydantic import BaseModel, Field
 from playwright.async_api import Error as BrowserError
 
 from backend.app.agent.journey import element_identity, fingerprint, page_context
 from backend.app.agent.observations import ObservedControl, unnamed_controls
-from backend.app.agent.runtime import CandidateFinding, activate_observed_control
-from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
+from backend.app.agent.runtime import (
+    CandidateFinding,
+    activate_observed_control,
+    effects_contained,
+    operable,
+)
 from backend.app.browser.network import usable_document
-from backend.app.browser.resources import BrowserCapacityError
+from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
 from backend.app.browser.replay import RecordedStepAction, replay_recorded_steps
-from backend.app.config import get_settings
+from backend.app.browser.resources import BrowserCapacityError
 from backend.app.detectors.rating import unnamed_visual_ratings
-from backend.app.evidence.confirmation import VERIFICATION_KEY, finding_disposition, published_provenance, section_replay_verified
+from backend.app.detectors.states import open_state
+from backend.app.evidence.confirmation import (
+    VERIFICATION_KEY,
+    finding_disposition,
+    publication_v2,
+    published_provenance,
+    section_replay_verified,
+)
+from backend.app.evidence.guidance import cause_of, recommendation, reproduction_steps, severity_of
 from backend.app.evidence.probe_replay import exact_probe_kind, replay_exact_probes
 from backend.app.evidence.store import EvidenceStore, StoredArtifact
-from backend.app.evidence.native_review import NativeReview, KIND as REVIEW_KIND, receipt
-from backend.app.llm.gateway import LLMGateway
+from backend.app.evidence.verifier import KIND as VERDICT_KIND
+from backend.app.evidence.verifier import ORACLES, Claim, Verifier, claim_kind, error_identity, seal
+from backend.app.evidence.verifier import STATUSES as VERDICT_STATUSES
 from backend.app.perception.serializer import capture_observation
 from backend.app.security.http_client import http_origin
 from backend.app.security.policy_gate import PolicyContext, ProposedAction, evaluate_action
 from backend.app.security.redactor import redact_evidence, redact_evidence_url, redact_text
-from backend.app.security.ssrf import SSRFBlockedError, is_proving_ground_allowed
-
-
-class JudgeVerdict(BaseModel):
-    supported_by_evidence: bool
-    reason: str
-    cited_evidence_keys: list[str] = Field(default_factory=list)
-    adjusted_confidence: float = Field(ge=0.0, le=1.0)
+from backend.app.security.ssrf import SSRFBlockedError
 
 
 @dataclass
@@ -77,7 +83,7 @@ def compute_cluster_signature(cf: CandidateFinding) -> str:
         return cf.canonical_defect
     cause = detail.get("root_cause") or detail.get("rule_id") or " ".join(cf.title.casefold().split())
     affected = {key: detail[key] for key in (
-        "selector", "targets", "locator", "nodes", "elements", "url", "image_src", "map_url", "param", "cookie",
+        "selector", "targets", "locator", "nodes", "elements", "url", "image_src", "map_url", "param", "cookie_name",
         "engine", "cycle", "error", "errors", "pageerror", "missing_headers", "snippet", "target_path", "viewport", "disclosure",
     ) if key in detail}
     for key in ("nodes", "elements", "missing_headers"):
@@ -96,65 +102,40 @@ def _has_grounded_evidence(cf: CandidateFinding) -> bool:
                 and evidence.reference == "ev-" + evidence.defect and cf.category == expected_category
                 and bool(evidence.element))
     if cf.provenance == "synthetic_behavioral":
-        # Aggregate friction is a measurement. An LLM recommendation plus a visited URL is not evidence.
-        return bool(cf.evidence_detail.get("total_sessions") and cf.evidence_detail.get("step_funnel"))
+        # Friction needs a place, a count and the personas who met it. A model's opinion about a page is not evidence.
+        detail = cf.evidence_detail
+        return bool(detail.get("times") and detail.get("personas") and (detail.get("element") or detail.get("visited")))
     return bool(cf.evidence_detail or cf.screenshot_png)
 
 
-def score_severity_rubric(
-    *,
-    severity_hint: str,
-    reach_count: int,
-    total_personas: int,
-    category: str,
-) -> tuple[Literal["critical", "high", "medium", "low", "info"], dict[str, Any]]:
-    """Transparent, deterministic Impact x Reach x Criticality severity rubric (separate from confidence)."""
-    impact_map = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
-    impact = impact_map.get(severity_hint, 2)
-    reach_ratio = min(1.0, reach_count / max(1, total_personas))
-    journey_crit = 1.25 if category in {"functional", "payments", "accessibility"} else 1.0
-    score = round(impact * (1.0 + 0.5 * reach_ratio) * journey_crit, 2)
-
-    if score >= 5.2 or (impact == 4 and category in {"payments", "functional", "accessibility"}):
-        sev: Literal["critical", "high", "medium", "low", "info"] = "critical"
-    elif score >= 3.3:
-        sev = "high"
-    elif score >= 1.8:
-        sev = "medium"
-    elif score >= 0.8:
-        sev = "low"
-    else:
-        sev = "info"
-
-    return sev, {
-        "rubric_version": "1.0",
-        "impact": impact,
-        "reach_count": reach_count,
-        "reach_ratio": round(reach_ratio, 3),
-        "journey_criticality": journey_crit,
-        "composite_score": score,
-    }
+def defect_signature(group: list[CandidateFinding]) -> str:
+    """Name the defect rather than the place. The same component or the same failing request is one defect on any route."""
+    detail = next((c.evidence_detail for c in group if c.evidence_detail.get("component")), group[0].evidence_detail)
+    cause, category = cause_of(group[0].category, detail), group[0].category
+    if detail.get("occluder_component"):
+        # One bar that covers three buttons is one thing to fix.
+        return fingerprint("defect", cause, detail["occluder_component"])
+    if detail.get("component"):
+        return fingerprint("defect", cause, detail["component"])
+    if category == "functional":
+        if cause in {"failed_request", "broken_image_http_response"}:
+            path = urlparse(str(detail.get("url") or detail.get("image_src") or "")).path
+            status = int(detail.get("status") or 0)
+            return fingerprint("defect", "http", re.sub(r"\d+|[0-9a-f-]{16,}", "#", path) if status >= 500 else path, status)
+        if detail.get("pageerror"):
+            return fingerprint("defect", "exception", error_identity(detail["pageerror"]))
+        if cause == "missing_fragment_target":
+            return fingerprint("defect", cause, detail.get("target"))
+    return compute_cluster_signature(group[0])
 
 
-def build_recommendation(cf: CandidateFinding) -> dict[str, Any]:
-    """Deterministic grounded remediation guidance mapped by category & standards."""
-    base_refs = list(cf.standards)
-    action_map = {
-        "accessibility": "Add explicit accessible names/labels, preserve :focus-visible contrast >= 3:1, and ensure Escape/Tab escape paths in dialogs.",
-        "functional": "Inspect client/server error handlers, add idempotent submit guards, and return actionable non-500 responses.",
-        "responsive": "Eliminate fixed-width overflow with fluid CSS containers/grid and ensure fixed banners do not cover interactive CTAs.",
-        "performance": "Defer blocking scripts, optimize LCP hero media priority, and reserve explicit aspect-ratio boxes to prevent CLS.",
-        "payments": "Synchronize pricing metadata across UI and checkout API, render clear recovery prompts on card decline, and match cancel steps to subscribe steps.",
-        "load": "Add caching/connection pooling on hot endpoints and enforce rate/backpressure handling prior to saturation.",
-        "security_hygiene": "Configure strict CSP/HSTS/XFO headers, set HttpOnly+SameSite cookie flags, disable public source maps, and move tokens out of URLs.",
-        "cross_browser": "Replace browser-specific APIs or add standard polyfills verified across Chromium, Firefox, and WebKit.",
-        "usability": "Surface clear inline field errors, avoid demanding payment details before value clarity, and simplify multi-step flows.",
-    }
-    return {
-        "summary": action_map.get(cf.category, "Investigate captured evidence and apply targeted fix."),
-        "standards": base_refs,
-        "effort_estimate": "small" if cf.severity_hint in {"low", "medium"} else "medium",
-    }
+def occurrence(candidate: CandidateFinding, secrets: tuple[str, ...]) -> dict[str, Any]:
+    detail = candidate.evidence_detail
+    recipe = detail.get("recipe") or {}
+    row = {"url": redact_evidence_url(candidate.url, secrets), "selector": detail.get("selector") or (detail.get("trigger") or {}).get("css"),
+           "viewport": detail.get("viewport"), "state": " > ".join(step["name"] for step in recipe.get("steps", [])) or detail.get("disclosure"),
+           "persona": None if candidate.persona_id.startswith("detector:") else candidate.persona_name}
+    return redact_evidence({key: value for key, value in row.items() if value}, secrets)
 
 
 async def run_three_x_replay(
@@ -205,10 +186,11 @@ async def run_three_x_replay(
                     if not el or el.disabled or el.is_sensitive or el.is_payment:
                         return False
                     link = urljoin(observed.url, el.href) if el.tag == "a" and el.href else None
-                    if not link and not el.panel_control:
+                    if not link and not operable(el):
                         return False
                     if not evaluate_action(ProposedAction("click", link or observed.url, el.name, el.role,
-                        target_is_external_link=bool(link), observed_panel_control=el.panel_control), policy).allowed:
+                        target_is_external_link=bool(link), observed_panel_control=el.panel_control,
+                        effects_contained=effects_contained(el)), policy).allowed:
                         return False
                     if link and link != step.expected_url_after:
                         return False
@@ -325,12 +307,19 @@ async def reproduce_unnamed_controls(run_id: str, entry_url: str, hosts: set[str
                         unnamed = await unnamed_controls(session.page, controls)
                 except (BrowserCapacityError, BrowserError, TimeoutError):
                     continue
-                checked.update(member.browser_evidence.reference for member in members)
-                reproduced.update(member.browser_evidence.reference for member in members
-                                  if member.browser_evidence.context == context and member.browser_evidence.element in unnamed)
+                proofs = [member.browser_evidence for member in members if member.browser_evidence]
+                checked.update(proof.reference for proof in proofs)
+                reproduced.update(proof.reference for proof in proofs if proof.context == context and proof.element in unnamed)
     except TimeoutError:
         pass
     return checked, reproduced
+
+
+REPLAY_NAMES = {
+    "exact_axe_target_replay": "same_rule_and_target", "keyboard_focus_drop_replay": "same_keyboard_focus_drop",
+    "css_viewport_overflow_replay": "same_css_viewport_overflow",
+    "target_size_layout_replay": "same_target_in_page_and_fallback_font_layouts",
+}
 
 
 async def verify_and_assemble_findings(
@@ -342,97 +331,115 @@ async def verify_and_assemble_findings(
     total_personas: int,
     allowed_primary_hosts: set[str],
     store: EvidenceStore,
-    llm_gateway: LLMGateway | None = None,
     do_live_replay: bool = True,
-    allow_media: bool = True,
+    allow_media: bool = False,
+    pictures: bool = False,
     extra_secrets: tuple[str, ...] = (),
     stats: dict[str, int] | None = None,
     verify_browser_controls: bool = False,
     report_version: int = 1,
+    routes_inspected: int = 0,
+    journey_contexts: frozenset[str] = frozenset(),
 ) -> tuple[list[VerifiedFinding], list[StoredArtifact]]:
-    """Verify, deduplicate, replay 3x, score severity, and enforce >=1 evidence ref per finding."""
+    """Group occurrences into defects, replay and independently check one or two of each, and publish what survives."""
     grounded = [candidate for candidate in candidates if _has_grounded_evidence(candidate)]
-    clusters = deduplicate_candidates(grounded)
-    checked_controls, reproduced_controls = await reproduce_unnamed_controls(
-        run_id, entry_url, allowed_primary_hosts, grounded) if verify_browser_controls and not extra_secrets else (set(), set())
-    reproduced_ratings = await reproduce_ratings(run_id, entry_url, allowed_primary_hosts, grounded) if (
-        verify_browser_controls and not extra_secrets) else set()
-    verified_probes, restricted_layout = await replay_exact_probes(run_id, entry_url, allowed_primary_hosts, grounded) if (
-        verify_browser_controls and not extra_secrets) else ({}, set())
-    probe_proofs = {id(grounded[index]): kind for index, kind in verified_probes.items()}
-    layout_limited = {id(grounded[index]) for index in restricted_layout}
-    native = NativeReview(run_id, allowed_primary_hosts)
-    candidate_dispositions = {}
-    if stats is not None:
-        stats.update(candidates=len(candidates), rejected_without_evidence=len(candidates) - len(grounded),
-                     duplicates=len(grounded) - len(clusters), rejected_by_judge=0,
-                     unnamed_controls_replayed=len(checked_controls), unnamed_controls_reproduced=len(reproduced_controls),
-                     visual_ratings_reproduced=len(reproduced_ratings), exact_probe_candidates=sum(
-                         exact_probe_kind(candidate) is not None for candidate in grounded), exact_probes_reproduced=len(verified_probes),
-                     layout_probes_with_restricted_assets=len(restricted_layout))
+    places = deduplicate_candidates(grounded)
+    defects: dict[str, list[CandidateFinding]] = {}
+    for group in places:
+        defects.setdefault(defect_signature(group), []).extend(group)
+    # Verify a defect, not every place where it appears. Two places guard against one that is no longer reachable.
+    samples = [candidate for members in defects.values() for candidate in _representatives(members)]
+    checking = verify_browser_controls and not extra_secrets
+    (checked_controls, reproduced_controls), reproduced_ratings, (verified_probes, restricted_layout, attempted) = (
+        await asyncio.gather(
+            reproduce_unnamed_controls(run_id, entry_url, allowed_primary_hosts, samples),
+            reproduce_ratings(run_id, entry_url, allowed_primary_hosts, samples),
+            replay_exact_probes(run_id, entry_url, allowed_primary_hosts, samples))
+        if checking else ((set(), set()), set(), ({}, set(), set())))
+    probe_proofs = {id(samples[index]): kind for index, kind in verified_probes.items()}
+    layout_limited = {id(samples[index]) for index in restricted_layout}
+    tried = {id(samples[index]) for index in attempted}
+
     verified_list: list[VerifiedFinding] = []
     all_artifacts: list[StoredArtifact] = []
+    outcomes: dict[str, tuple[str, str | None]] = {}
+    chosen: dict[str, CandidateFinding] = {}
+    for signature, group in defects.items():
+        picks = _representatives(group)
+        chosen[signature] = next((c for c in picks if id(c) in probe_proofs or c.browser_evidence and c.browser_evidence.reference in reproduced_controls),
+                                 picks[0])
 
-    for group in clusters:
-        primary = next((candidate for candidate in group if candidate.browser_evidence
-                        and candidate.browser_evidence.reference in reproduced_controls), None)
-        if primary is None:
-            primary = next((candidate for candidate in group if id(candidate) in probe_proofs), group[0])
+    verdicts: dict[str, tuple[str, dict[str, Any], str | None]] = {}
+    claims: dict[str, Claim] = {}
+    verifier = Verifier(run_id, allowed_primary_hosts, open_state, pictures=pictures and not extra_secrets)
+    if checking and report_version == 2:
+        for signature, primary in chosen.items():
+            kind = claim_kind(primary.category, primary.evidence_detail)
+            if kind and not primary.evidence_detail.get("testing_limitation") and not primary.evidence_detail.get("advisory"):
+                claims[signature] = Claim(signature, primary.url, kind, primary.engine, primary.evidence_detail)
+        verdicts = await verifier.review(list(claims.values()))
+
+    if stats is not None:
+        stats.update(candidates=len(candidates), rejected_without_evidence=len(candidates) - len(grounded),
+                     duplicates=len(grounded) - len(places), distinct_defects=len(defects),
+                     unnamed_controls_replayed=len(checked_controls), unnamed_controls_reproduced=len(reproduced_controls),
+                     visual_ratings_reproduced=len(reproduced_ratings), exact_probe_candidates=sum(
+                         exact_probe_kind(candidate) is not None for candidate in samples), exact_probes_reproduced=len(verified_probes),
+                     layout_probes_with_restricted_assets=len(restricted_layout))
+    total_routes = max(routes_inspected, len({page_context(candidate.url) for candidate in grounded}))
+
+    for signature, group in defects.items():
+        primary = chosen[signature]
         evidence_refs: list[dict[str, Any]] = []
         evidence_url = redact_evidence_url(primary.url, extra_secrets)
         evidence_detail = redact_evidence(primary.evidence_detail, extra_secrets)
-        evidence_detail.pop(VERIFICATION_KEY, None)
+        for reserved in (VERIFICATION_KEY, "fresh_browser_replay", "replay_status"):
+            evidence_detail.pop(reserved, None)
         browser_reference = primary.browser_evidence.reference if primary.browser_evidence else None
         verification_kind: str | None = None
+        replay = "not_attempted" if exact_probe_kind(primary) or primary.browser_evidence else "not_replayable"
         if browser_reference in checked_controls:
-            evidence_detail["fresh_browser_replay"] = ("same_unnamed_control" if browser_reference in reproduced_controls
-                                                       else "unconfirmed")
+            replay = "reproduced" if browser_reference in reproduced_controls else "not_reproduced"
+            evidence_detail["fresh_browser_replay"] = "same_unnamed_control" if replay == "reproduced" else "unconfirmed"
         if browser_reference in reproduced_controls:
             verification_kind = "unnamed_control_replay"
         if (primary.persona_id == "detector:ratings"
                 and (primary.url, evidence_detail.get("selector"), evidence_detail.get("mechanism")) in reproduced_ratings):
-            verification_kind = "visual_rating_replay"
+            verification_kind, replay = "visual_rating_replay", "reproduced"
             evidence_detail["fresh_browser_replay"] = "same_rating_indicator"
-        if (primary.provenance == "reproduced" and primary.persona_id == "detector:section-link"
-                and section_replay_verified(evidence_detail)):
-            verification_kind = "section_transition_twice"
+        if primary.persona_id == "detector:section-link" and section_replay_verified(evidence_detail):
+            verification_kind, replay = "section_transition_twice", "reproduced"
         if id(primary) in probe_proofs:
-            verification_kind = probe_proofs[id(primary)]
-            evidence_detail["fresh_browser_replay"] = {
-                "exact_axe_target_replay": "same_rule_and_target", "keyboard_focus_drop_replay": "same_keyboard_focus_drop",
-                "css_viewport_overflow_replay": "same_css_viewport_overflow",
-                "target_size_layout_replay": "same_target_in_page_and_fallback_font_layouts",
-            }[verification_kind]
+            verification_kind, replay = probe_proofs[id(primary)], "reproduced"
+            evidence_detail["fresh_browser_replay"] = REPLAY_NAMES[verification_kind]
         elif exact_probe_kind(primary):
             evidence_detail["fresh_browser_replay"] = "unconfirmed"
             if id(primary) in layout_limited:
+                replay = "policy_limited"
                 evidence_detail["verification_limit"] = "Browser policy blocked a stylesheet or font in the replay context."
-            elif evidence_detail.get("rule_id") == "target-size":
-                evidence_detail["verification_limit"] = "The target did not verify in both font layouts or replay could not complete."
+            elif id(primary) in tried:
+                replay = "not_reproduced"
+                if evidence_detail.get("rule_id") == "target-size":
+                    evidence_detail["verification_limit"] = "The target did not verify in both font layouts or replay could not complete."
 
-        repro_block: dict[str, Any] | None = None
+        repro_block: dict[str, Any] = {"steps": reproduction_steps(evidence_url, evidence_detail)}
         if primary.category == "functional" and primary.recorded_steps_up_to_here and do_live_replay and not extra_secrets:
             succ, att = await run_three_x_replay(
                 run_id=run_id, entry_url=entry_url, steps=primary.recorded_steps_up_to_here,
                 allowed_primary_hosts=allowed_primary_hosts, symptom=evidence_detail,
             )
             if succ == att == 3:
-                verification_kind = "functional_symptom_three_times"
+                verification_kind, replay = "functional_symptom_three_times", "reproduced"
             if att > 0:
-                repro_block = {
-                    "rate": f"{succ}/{att}",
-                    "steps": [
-                        f"{s.step_index}. {s.action_type} ({s.locator_bundle.get('name') or s.locator_bundle.get('css') or ''})"
-                        for s in primary.recorded_steps_up_to_here
-                    ],
-                    "recorded_actions": [
-                        {"action_type": s.action_type, "locator_bundle": s.locator_bundle}
-                        for s in primary.recorded_steps_up_to_here
-                    ],
-                }
+                replay = replay if succ == 3 else "not_reproduced"
+                actions = [{"action_type": s.action_type, "locator_bundle": s.locator_bundle} for s in primary.recorded_steps_up_to_here]
+                repro_block = {"rate": f"{succ}/{att}", "steps": reproduction_steps(redact_evidence_url(entry_url, extra_secrets), {}, actions),
+                               "recorded_actions": actions}
+        evidence_detail["replay_status"] = replay
 
         if primary.control_geometry and not extra_secrets:
             from io import BytesIO
+
             from PIL import Image, ImageDraw
             width, height, x, y, w, h = primary.control_geometry
             if min(width, height, w, h) > 0 and x < width and y < height and x + w > 0 and y + h > 0:
@@ -442,20 +449,14 @@ async def verify_and_assemble_findings(
                     int(min(width, x + w) * scale), int(min(height, y + h) * scale)], outline="#253955", width=2)
                 png = BytesIO()
                 diagram.save(png, format="PNG")
-                artifact = store.put_bytes(org_id=org_id, run_id=run_id, kind="control_location",
+                artifact = await asyncio.to_thread(store.put_bytes, org_id=org_id, run_id=run_id, kind="control_location",
                     content_type="image/png", data=png.getvalue())
                 all_artifacts.append(artifact)
                 evidence_refs.append({"kind": "control_location", "sha256": artifact.sha256, "url": evidence_url,
                                       "step_index": primary.step_index})
         # Store captured screenshot bytes if available, otherwise store structured evidence JSON
         if allow_media and not extra_secrets and primary.screenshot_png:
-            art = store.put_bytes(
-                org_id=org_id,
-                run_id=run_id,
-                kind="screenshot",
-                content_type="image/png",
-                data=primary.screenshot_png,
-            )
+            art = await asyncio.to_thread(store.put_bytes, org_id=org_id, run_id=run_id, kind="screenshot", content_type="image/png", data=primary.screenshot_png)
             all_artifacts.append(art)
             evidence_refs.append({"sha256": art.sha256, "kind": "screenshot", "url": evidence_url, "step_index": primary.step_index})
 
@@ -467,24 +468,13 @@ async def verify_and_assemble_findings(
                 "detector_replay": verification_kind, "report_version": report_version,
                 "persona_ids": sorted({g.persona_id for g in group}),
                 "observations": [{"persona_id": g.persona_id, "step_index": g.step_index,
-                                  "evidence": redact_evidence(g.evidence_detail, extra_secrets)} for g in group],
+                                  "evidence": redact_evidence(g.evidence_detail, extra_secrets)} for g in group[:60]],
             },
             sort_keys=True,
         ).encode("utf-8")
-        json_art = store.put_bytes(
-            org_id=org_id,
-            run_id=run_id,
-            kind="evidence_json",
-            content_type="application/json",
-            data=detail_bytes,
-        )
+        json_art = await asyncio.to_thread(store.put_bytes, org_id=org_id, run_id=run_id, kind="evidence_json", content_type="application/json", data=detail_bytes)
         all_artifacts.append(json_art)
-        evidence_refs.append({"sha256": json_art.sha256, "kind": "evidence_json", "url": evidence_url,
-                              "reference": primary.browser_evidence.reference if primary.browser_evidence else None})
-
-        # Schema rule: NEVER publish a finding without >=1 verifiable evidence ref
-        if not evidence_refs:
-            continue
+        evidence_refs.append({"sha256": json_art.sha256, "kind": "evidence_json", "url": evidence_url, "reference": browser_reference})
 
         if verification_kind:
             evidence_detail[VERIFICATION_KEY] = {"version": 1, "kind": verification_kind, "sha256": json_art.sha256}
@@ -492,100 +482,80 @@ async def verify_and_assemble_findings(
                                          primary.category, evidence_detail, evidence_refs)
 
         confidence = primary.confidence
-        # Independent evidence-only Judge check for synthetic behavioral claims
-        if provenance == "synthetic_behavioral" and llm_gateway and llm_gateway.is_live_configured:
-            verdict, _ = await llm_gateway.generate_structured(
-                tier="smart",
-                bucket="judge",
-                system_prompt=(
-                    "You are an independent Verification Judge. Reject any claim not directly supported by the provided evidence JSON. "
-                    "Never approve ungrounded assumptions."
-                ),
-                user_text=f"Claim: {redact_evidence(primary.title, extra_secrets)} — "
-                          f"{redact_evidence(primary.summary, extra_secrets)}\nEvidence: {detail_bytes.decode('utf-8')}",
-                schema_model=JudgeVerdict,
-                org_id=org_id,
-                run_id=run_id,
-                max_tokens=300,
-            )
-            if not verdict.supported_by_evidence:
-                if stats is not None:
-                    stats["rejected_by_judge"] += 1
-                candidate_dispositions[compute_cluster_signature(primary)] = ("rejected_by_judge", json_art.sha256)
+        status = None
+        if signature in verdicts:
+            status, seen, session = verdicts[signature]
+            shown = replace(claims[signature], url=evidence_url, detail=evidence_detail)
+            body = seal(org_id, run_id, shown, claims[signature].kind, status, redact_evidence(seen, extra_secrets), session)
+            proof = await asyncio.to_thread(store.put_bytes, org_id=org_id, run_id=run_id, kind=VERDICT_KIND, content_type="application/json", data=body)
+            all_artifacts.append(proof)
+            evidence_refs.append({"kind": VERDICT_KIND, "sha256": proof.sha256, "url": evidence_url, "verdict": body.decode()})
+            if picture := verifier.pictures.get(signature):
+                crop = await asyncio.to_thread(store.put_bytes, org_id=org_id, run_id=run_id, kind="element_crop", content_type="image/png", data=picture)
+                all_artifacts.append(crop)
+                evidence_refs.append({"kind": "element_crop", "sha256": crop.sha256, "url": evidence_url})
+            if status == "contradicted":
+                # The independent check looked at the same element and disagreed. Keep the record and do not publish the claim.
+                outcomes[signature] = ("contradicted", proof.sha256)
                 continue
-            confidence = verdict.adjusted_confidence
+            if status == "policy_blocked":
+                evidence_detail.update(testing_limitation=True, verification_limit="Our access boundary blocked something this check depends on.")
 
-        affected_personas = sorted({g.persona_name for g in group})
-        affected_devices = sorted({g.device_name for g in group})
-        sev, sev_breakdown = score_severity_rubric(
-            severity_hint=primary.severity_hint,
-            reach_count=len(affected_personas),
-            total_personas=total_personas,
-            category=primary.category,
-        )
-        candidate_dispositions[compute_cluster_signature(primary)] = (
-            finding_disposition(provenance, primary.category, evidence_detail, evidence_refs), json_art.sha256)
-
+        confirmed = status == "independently_verified"
+        contexts = {page_context(member.url) for member in group}
+        severity, breakdown = severity_of(primary.category, evidence_detail, confirmed=confirmed or report_version == 1 and bool(verification_kind),
+                                          spread=len(contexts), routes=total_routes, on_journey=bool(contexts & journey_contexts))
+        disposition = finding_disposition(provenance, primary.category, evidence_detail, evidence_refs)
         if report_version == 2:
-            from backend.app.evidence.confirmation import publication_v2
-            labels = publication_v2(provenance, primary.category, evidence_detail, evidence_refs)
-            if (verify_browser_controls and not extra_secrets and verification_kind == "exact_axe_target_replay"
-                    and primary.engine == primary.category == "accessibility" and evidence_detail.get("rule_id") == "button-name"
-                    and labels["disposition"] == "reproduced_candidate"):
-                target = evidence_detail.get("target_path") or []
-                if len(target) == 1 and isinstance(target[0], str) and evidence_detail.get("selector") == target[0]:
-                    status = await native.inspect(primary.url, target[0], dynamic=bool(evidence_detail.get("disclosure")))
-                    native.counts[status] += 1
-                    proof = store.put_bytes(org_id=org_id, run_id=run_id, kind=REVIEW_KIND, content_type="application/json",
-                        data=receipt(org_id, run_id, evidence_url, target[0], json_art.sha256, status))
-                    all_artifacts.append(proof)
-                    evidence_refs.append({"kind": REVIEW_KIND, "sha256": proof.sha256, "url": evidence_url})
-                    if status == "independently_verified":
-                        labels["disposition"] = "confirmed_defect"
-                    elif status == "policy_blocked":
-                        labels["disposition"] = "testing_limitation"
-            candidate_dispositions[compute_cluster_signature(primary)] = (labels["disposition"], json_art.sha256)
+            disposition = publication_v2(provenance, primary.category, evidence_detail, evidence_refs)["disposition"]
+            if confirmed and disposition not in {"testing_limitation", "advisory"}:
+                disposition = "confirmed_defect"
+        outcomes[signature] = (disposition, json_art.sha256)
 
-        verified_list.append(
-            VerifiedFinding(
-                cluster_signature=compute_cluster_signature(primary),
-                category=primary.category,
-                engine=primary.engine,
-                title=redact_evidence(primary.title, extra_secrets),
-                summary=redact_evidence(primary.summary, extra_secrets),
-                provenance=provenance,
-                severity=sev,
-                severity_breakdown=sev_breakdown,
-                confidence=round(confidence, 3),
-                reproduction=redact_evidence(repro_block, extra_secrets),
-                evidence_refs=evidence_refs,
-                metrics=evidence_detail,
-                affected={
-                    "personas": affected_personas,
-                    "devices": affected_devices,
-                    **{key: evidence_detail[key] for key in ("selector", "target_path", "viewport", "disclosure") if evidence_detail.get(key)},
-                    "url": evidence_url,
-                },
-                standards=sorted({standard for candidate in group for standard in candidate.standards}),
-                recommendation=build_recommendation(primary),
-            )
-        )
+        standards = sorted({standard for candidate in group for standard in candidate.standards})
+        seen_places = list({json.dumps(row, sort_keys=True): row for row in (occurrence(member, extra_secrets) for member in group)}.values())
+        verified_list.append(VerifiedFinding(
+            cluster_signature=signature, category=primary.category, engine=primary.engine,
+            title=redact_evidence(primary.title, extra_secrets), summary=redact_evidence(primary.summary, extra_secrets),
+            provenance=provenance, severity=severity, severity_breakdown=breakdown, confidence=round(confidence, 3),
+            reproduction=redact_evidence(repro_block, extra_secrets), evidence_refs=evidence_refs, metrics=evidence_detail,
+            affected={
+                "personas": sorted({member.persona_name for member in group if not member.persona_id.startswith("detector:")}),
+                "devices": sorted({member.device_name for member in group}),
+                **{key: evidence_detail[key] for key in ("selector", "target_path", "viewport", "disclosure", "recipe") if evidence_detail.get(key)},
+                "url": evidence_url, "defect": signature, "occurrences": seen_places[:40], "occurrence_count": len(seen_places), "route_count": len(contexts),
+            },
+            standards=standards, recommendation=recommendation(primary.category, evidence_detail, standards),
+        ))
 
     if stats is not None:
-        stats["native_contexts"] = native.contexts
-        stats.update({"native_" + key: count for key, count in native.counts.items()})
+        if verdicts:
+            stats["verifier_contexts"] = verifier.contexts
+            stats.update({"verdict_" + key: verifier.counts.get(key, 0) for key in VERDICT_STATUSES})
+        eligible = sum(claim.kind in ORACLES for claim in claims.values())
+        stats.update(verification_eligible=eligible, verification_attempted=eligible - sum(
+            verdicts[key][0] == "budget_exhausted" for key in claims if key in verdicts))
         for disposition in ("confirmed_defect", "reproduced_candidate", "advisory", "unconfirmed_candidate", "qualitative_observation", "testing_limitation", "measurement"):
-            stats["advisories" if disposition == "advisory" else disposition + "s"] = sum(result == disposition for result, _ in candidate_dispositions.values())
+            stats["advisories" if disposition == "advisory" else disposition + "s"] = sum(result == disposition for result, _ in outcomes.values())
+    by_place = {compute_cluster_signature(member): signature for signature, group in defects.items() for member in group}
     reviewed = []
     for index, candidate in enumerate(candidates):
         identity = compute_cluster_signature(candidate)
-        disposition, ref = (candidate_dispositions.get(identity, ("not_assembled", None)) if _has_grounded_evidence(candidate)
+        disposition, ref = (outcomes.get(by_place.get(identity, ""), ("not_assembled", None)) if _has_grounded_evidence(candidate)
                                 else ("rejected_without_evidence", None))
         candidate_class = finding_disposition(candidate.provenance, candidate.category, candidate.evidence_detail)
-        reviewed.append({"candidate_index": index, "identity": identity, "engine": candidate.engine, "category": candidate.category,
+        reviewed.append({"candidate_index": index, "identity": identity, "defect": by_place.get(identity), "engine": candidate.engine, "category": candidate.category,
                              "submitted_as": candidate_class, "source": candidate.persona_id, "title": redact_text(candidate.title, extra_secrets),
                              "route": redact_evidence_url(candidate.url, extra_secrets), "disposition": disposition,
                              "evidence_sha256": ref})
-    all_artifacts.append(store.put_bytes(org_id=org_id, run_id=run_id, kind="candidate_assessment_json",
+    all_artifacts.append(await asyncio.to_thread(store.put_bytes, org_id=org_id, run_id=run_id, kind="candidate_assessment_json",
                            content_type="application/json", data=json.dumps(reviewed, sort_keys=True).encode()))
     return verified_list, all_artifacts
+
+
+def _representatives(group: list[CandidateFinding]) -> list[CandidateFinding]:
+    """Prefer a place with an exact element, no blocked input and no interaction before it. Then one on another route."""
+    ranked = sorted(group, key=lambda c: (bool(c.evidence_detail.get("testing_limitation")), not c.evidence_detail.get("selector"),
+                                          bool(c.evidence_detail.get("recipe") or c.evidence_detail.get("disclosure")), exact_probe_kind(c) is None))
+    other = next((c for c in ranked[1:] if page_context(c.url) != page_context(ranked[0].url)), None)
+    return ranked[:1] + ([other] if other else [])

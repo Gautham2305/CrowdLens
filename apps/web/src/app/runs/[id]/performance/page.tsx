@@ -1,252 +1,91 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { AppShell } from "@/components/AppShell";
-import { RunSubnav } from "@/components/RunSubnav";
-import { ProvenanceBadge, SeverityBadge } from "@/components/ProvenanceBadge";
-import { apiFetch } from "@/lib/api";
+import { RunFrame } from "@/components/RunFrame";
+import { Empty, Notice, Panel, Ready, Stat, TableScroll } from "@/components/ui";
+import { DispositionBadge, SeverityBadge } from "@/components/ProvenanceBadge";
+import { findingDisplay } from "@/lib/findingDisplay";
+import { plural, words } from "@/lib/format";
+import { useResource } from "@/lib/hooks";
+import type { RunDetail } from "@/lib/runs";
 
-interface PerfFinding {
-  id: string;
-  engine: string;
-  title: string;
-  summary: string;
-  severity: string;
-  provenance: string;
-  metrics: Record<string, unknown>;
-  affected: { url?: string };
-}
-
-interface LighthouseScores {
-  performance?: number;
-  accessibility?: number;
-  best_practices?: number;
-  seo?: number;
-}
-
-interface FieldData {
-  available?: boolean;
-  reason?: string;
-  lcp_p75_ms?: number;
-  cls_p75?: number;
-  inp_p75_ms?: number;
-  data?: { record?: { metrics?: Record<string, { percentiles?: { p75?: number | string } }> } } | null;
-}
-
-interface PerformanceMeta {
-  lab_vitals?: Array<{
-    url: string;
-    ttfb?: number;
-    fcp?: number;
-    lcp?: number;
-    ttfb_ms?: number;
-    fcp_ms?: number;
-    lcp_ms?: number;
-    cls?: number;
-    transfer_kb?: number;
-  }>;
-  lighthouse?: Array<{ url?: string; scores?: LighthouseScores }> | LighthouseScores | null;
-  field_crux?: FieldData;
-  crux?: FieldData;
-}
-
-interface RunDetail {
-  id: string;
-  summary?: {
-    performance_meta?: PerformanceMeta;
-    performance?: PerformanceMeta;
-  } | null;
-  findings: PerfFinding[];
-}
-
-function formatMilliseconds(value?: number) {
-  return value === undefined ? "—" : `${Math.round(value)} ms`;
-}
+const ms = (value?: number | null) => (value == null ? "—" : `${Math.round(value)} ms`);
+const SCORES = { performance: "Performance", accessibility: "Accessibility", best_practices: "Best practices", seo: "Search engines" };
 
 export default function RunPerformancePage() {
-  const params = useParams<{ id: string }>();
-  const runId = params?.id || "";
-  const [run, setRun] = useState<RunDetail | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const { id } = useParams<{ id: string }>();
+  return <RunFrame key={id} runId={id} title="Performance">{(run) => <Performance run={run} />}</RunFrame>;
+}
 
-  useEffect(() => {
-    if (!runId) return;
-    apiFetch<RunDetail>(`/api/runs/${runId}`)
-      .then(setRun)
-      .catch((e: Error) => setError(e.message));
-  }, [runId]);
+interface Row { id: string; title: string; summary: string; severity: string; confidence: number | null; disposition?: string }
 
-  const perf = run?.summary?.performance_meta ?? run?.summary?.performance;
-  const perfFindings = (run?.findings || []).filter((f) => f.engine === "performance");
-  const lighthouse = perf?.lighthouse;
-  const lh = Array.isArray(lighthouse) ? lighthouse[0]?.scores : lighthouse;
-  const crux = perf?.field_crux ?? perf?.crux;
-  const field = crux?.data?.record?.metrics;
-  const vitals = perf?.lab_vitals || [];
-
+function Performance({ run }: { run: RunDetail }) {
+  const findings = useResource<{ contract_version?: number; manifest_verified?: boolean; findings: Row[] }>(`/api/runs/${run.id}/findings?engine=performance&limit=200`);
+  const perf = run.summary?.performance_meta;
+  const vitals = perf?.lab_vitals ?? [];
+  const field = perf?.field_crux?.available ? perf.field_crux.data?.record?.metrics : undefined;
+  const p75 = (name: string) => field?.[name]?.percentiles?.p75;
+  const missed = [...(perf?.limitations ?? []).map((row) => `${row.url} (${words(row.profile).toLowerCase()}): ${words(row.reason).toLowerCase()}`),
+    ...(perf?.documents_not_measured ? [`${plural(perf.documents_not_measured, "more page")} beyond the limit of one run`] : [])];
   return (
-    <AppShell title="Performance, Web Vitals & CrUX field telemetry">
-      {runId && <RunSubnav runId={runId} />}
-
-      {error && (
-        <div className="mb-4 rounded border border-rose-500/40 bg-rose-500/10 p-3 text-sm text-rose-300">
-          {error}
-        </div>
-      )}
-
-      {/* Lab Lighthouse vs CrUX Field */}
-      <div className="mb-6 grid gap-4 lg:grid-cols-2">
-        <section className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
-          <div className="mb-3 flex items-center justify-between">
-            <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-              Lab Lighthouse audit
-            </h2>
-            <ProvenanceBadge provenance="measured" />
-          </div>
-          {lh ? (
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-              {[
-                { label: "Performance", val: lh.performance },
-                { label: "Accessibility", val: lh.accessibility },
-                { label: "Best practices", val: lh.best_practices },
-                { label: "SEO", val: lh.seo },
-              ].map((s) => (
-                <div
-                  key={s.label}
-                  className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3"
-                >
-                  <div className="text-[11px] text-[var(--text-secondary)]">{s.label}</div>
-                  <div className="mt-1 font-mono text-xl font-semibold text-[var(--text-primary)]">
-                    {s.val !== undefined ? Math.round(s.val) : "—"}
-                  </div>
-                </div>
+    <div className="space-y-6">
+      <Panel title="Findings">
+        <Ready of={findings} rows={1}>
+          {(data) => !data.findings.length ? <Empty title="No slow page was found" /> : (
+            <ul className="divide-y divide-[var(--border-subtle)]">
+              {data.findings.map((item) => findingDisplay(data, item)).map((row) => (
+                <li key={row.id}>
+                  <Link href={`/runs/${run.id}/findings/${row.id}`} className="block rounded-md px-2 py-3 hover:bg-[var(--bg-elevated)]">
+                    <span className="flex gap-2"><DispositionBadge value={row.disposition} /><SeverityBadge severity={row.severity} /></span>
+                    <span className="mt-1.5 block text-sm font-medium">{row.title}</span>
+                    <span className="mt-0.5 block text-sm text-[var(--text-secondary)]">{row.summary}</span>
+                  </Link>
+                </li>
               ))}
-            </div>
-          ) : (
-            <p className="text-xs text-[var(--text-muted)]">
-              Lighthouse summary not recorded for this run; inspect per-route browser Core Web Vitals below.
-            </p>
+            </ul>
           )}
-        </section>
-
-        <section className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
-          <div className="mb-3 flex items-center justify-between">
-            <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-              Chrome UX Report (CrUX) field data
-            </h2>
-            <ProvenanceBadge provenance="human_validated" />
-          </div>
-          {crux?.available ? (
-            <div className="grid grid-cols-3 gap-3">
-              <div className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3">
-                <div className="text-[11px] text-[var(--text-secondary)]">Field LCP (p75)</div>
-                <div className="mt-1 font-mono text-lg font-semibold text-[var(--text-primary)]">
-                  {field?.largest_contentful_paint?.percentiles?.p75 ?? crux.lcp_p75_ms ?? "—"} ms
-                </div>
-              </div>
-              <div className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3">
-                <div className="text-[11px] text-[var(--text-secondary)]">Field CLS (p75)</div>
-                <div className="mt-1 font-mono text-lg font-semibold text-[var(--text-primary)]">
-                  {field?.cumulative_layout_shift?.percentiles?.p75 ?? crux.cls_p75 ?? "—"}
-                </div>
-              </div>
-              <div className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3">
-                <div className="text-[11px] text-[var(--text-secondary)]">Field INP (p75)</div>
-                <div className="mt-1 font-mono text-lg font-semibold text-[var(--text-primary)]">
-                  {field?.interaction_to_next_paint?.percentiles?.p75 ?? crux.inp_p75_ms ?? "—"} ms
-                </div>
-              </div>
-            </div>
-          ) : (
-            <div className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 text-xs text-[var(--text-secondary)]">
-              Field telemetry unavailable for this origin ({crux?.reason || "private/localhost target or no CRUX_API_KEY configured"}). Lab measurements remain strictly labeled as synthetic lab telemetry.
-            </div>
-          )}
-        </section>
-      </div>
-
-      {/* Per-route Lab Web Vitals Table */}
-      <section className="mb-6 overflow-hidden rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-        <div className="border-b border-[var(--border-subtle)] px-4 py-3">
-          <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-            Measured browser Core Web Vitals by route
-          </h2>
-        </div>
-        <div className="overflow-x-auto">
-          <table className="w-full border-collapse text-left text-xs">
-            <thead>
-              <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)]">
-                <th className="px-4 py-2.5 font-medium">Route</th>
-                <th className="px-4 py-2.5 font-medium">TTFB</th>
-                <th className="px-4 py-2.5 font-medium">FCP</th>
-                <th className="px-4 py-2.5 font-medium">LCP</th>
-                <th className="px-4 py-2.5 font-medium">CLS</th>
-                <th className="px-4 py-2.5 font-medium">Transfer</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[var(--border-subtle)] font-mono">
-              {vitals.map((v, i) => (
-                <tr key={`${v.url}-${i}`}>
-                  <td className="max-w-xs truncate px-4 py-2.5 text-[var(--text-primary)]">{v.url}</td>
-                  <td className="px-4 py-2.5 text-[var(--text-secondary)]">
-                    {formatMilliseconds(v.ttfb ?? v.ttfb_ms)}
-                  </td>
-                  <td className="px-4 py-2.5 text-[var(--text-secondary)]">
-                    {formatMilliseconds(v.fcp ?? v.fcp_ms)}
-                  </td>
-                  <td className="px-4 py-2.5 text-[var(--text-primary)]">
-                    {formatMilliseconds(v.lcp ?? v.lcp_ms)}
-                  </td>
-                  <td className="px-4 py-2.5 text-[var(--text-primary)]">
-                    {v.cls !== undefined ? v.cls.toFixed(3) : "—"}
-                  </td>
-                  <td className="px-4 py-2.5 text-[var(--text-secondary)]">
-                    {v.transfer_kb !== undefined ? `${Math.round(v.transfer_kb)} KB` : "—"}
-                  </td>
-                </tr>
-              ))}
-              {vitals.length === 0 && (
-                <tr>
-                  <td colSpan={6} className="px-4 py-6 text-center font-sans text-[var(--text-muted)]">
-                    Per-route vitals will appear here after the performance engine completes.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      {/* Performance Findings */}
-      <section className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
-        <h2 className="mb-3 text-sm font-semibold text-[var(--text-primary)]">
-          Performance regressions & diagnostics ({perfFindings.length})
-        </h2>
-        <div className="space-y-2.5">
-          {perfFindings.map((f) => (
-            <Link
-              key={f.id}
-              href={`/runs/${runId}/findings/${f.id}`}
-              className="flex flex-wrap items-center justify-between gap-3 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 hover:border-[var(--border-strong)]"
-            >
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2">
-                  <SeverityBadge severity={f.severity} />
-                  <ProvenanceBadge provenance={f.provenance} />
-                  <span className="truncate text-sm font-medium text-[var(--text-primary)]">{f.title}</span>
-                </div>
-                <p className="mt-1 text-xs text-[var(--text-secondary)]">{f.summary}</p>
-              </div>
-              <span className="text-xs font-medium text-[var(--accent)]">Inspect evidence</span>
-            </Link>
-          ))}
-          {perfFindings.length === 0 && (
-            <p className="text-xs text-[var(--text-muted)]">No performance budget violations flagged.</p>
-          )}
-        </div>
-      </section>
-    </AppShell>
+        </Ready>
+      </Panel>
+      <Panel title="Measured in our lab" description="The middle of several loads, on our network and hardware. Your visitors can see other values.">
+        {!vitals.length ? <Empty title="No page was measured" /> : (
+          <TableScroll label="Lab measurements">
+            <table className="table">
+              <thead><tr>
+                <th scope="col">Page</th><th scope="col">Device</th><th scope="col">First byte</th><th scope="col">First content</th><th scope="col">Main content</th>
+                <th scope="col">Layout shift</th><th scope="col">Blocked time</th><th scope="col">Route change</th>
+              </tr></thead>
+              <tbody>
+                {vitals.map((row, index) => (
+                  <tr key={index}>
+                    <td className="max-w-xs break-all">{row.url}{row.interaction && <span className="block text-xs text-[var(--text-muted)]">After “{row.interaction}”</span>}</td>
+                    <td>{words(row.profile)}</td><td>{ms(row.ttfb)}</td><td>{ms(row.fcp)}</td><td>{ms(row.lcp)}</td>
+                    <td>{row.cls == null ? "—" : row.cls.toFixed(3)}</td><td>{ms(row.blocking_ms)}</td><td>{ms(row.route_ms)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </TableScroll>
+        )}
+        {!!missed.length && <Notice tone="warn" className="mt-3">Not measured: {missed.join("; ")}.</Notice>}
+      </Panel>
+      {(perf?.lighthouse ?? []).filter((report) => report.scores).map((report, index) => (
+        <Panel key={index} title="Lighthouse" description={report.url}>
+          <dl className="grid gap-4 sm:grid-cols-4">
+            {Object.entries(SCORES).map(([key, label]) => <Stat key={key} label={label} value={report.scores?.[key] == null ? "—" : Math.round(report.scores[key])} />)}
+          </dl>
+        </Panel>
+      ))}
+      <Panel title="Real visitors in Chrome" description="From the Chrome UX Report of Google. Three of four visits were at least this good.">
+        {field ? (
+          <dl className="grid gap-4 sm:grid-cols-3">
+            <Stat label="Main content" value={p75("largest_contentful_paint") == null ? "—" : `${p75("largest_contentful_paint")} ms`} />
+            <Stat label="Reaction to input" value={p75("interaction_to_next_paint") == null ? "—" : `${p75("interaction_to_next_paint")} ms`} />
+            <Stat label="Layout shift" value={p75("cumulative_layout_shift") ?? "—"} />
+          </dl>
+        ) : <p className="text-sm text-[var(--text-secondary)]">Google has no public data for this site, or the data was not requested. That is normal for test copies and small sites.</p>}
+      </Panel>
+    </div>
   );
 }

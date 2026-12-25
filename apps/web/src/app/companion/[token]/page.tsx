@@ -1,198 +1,59 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useParams } from "next/navigation";
-import { CheckCircle2 } from "lucide-react";
-import { BrandMark } from "@/components/AppShell";
-import { ProvenanceBadge } from "@/components/ProvenanceBadge";
-import { apiFetch } from "@/lib/api";
+import { BrandMark } from "@/components/BrandMark";
+import { Button, Field, Outcome, Panel, Ready } from "@/components/ui";
+import { post } from "@/lib/api";
+import { useAction, useResource } from "@/lib/hooks";
 
-interface CompanionTask {
-  task_title: string;
-  task_instructions: string;
-  submissions_count: number;
-}
+/** A volunteer opens this from a link, without an account. */
+export default function CompanionPage() {
+  const { token } = useParams<{ token: string }>();
+  const task = useResource<{ task_title: string; task_instructions: string }>(`/api/public/companion/${encodeURIComponent(token)}`);
+  const [form, setForm] = useState({ participant_label: "", completed: "", minutes: 1, stuck_step_url: "", notes: "" });
+  const [sent, setSent] = useState(false);
+  const action = useAction();
+  const done = useRef<HTMLHeadingElement>(null);
+  useEffect(() => { if (sent) done.current?.focus(); }, [sent]);
+  const set = (key: keyof typeof form) => (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => setForm({ ...form, [key]: event.target.value });
 
-export default function HumanCompanionSubmissionPage() {
-  const params = useParams<{ token: string }>();
-  const token = params?.token || "";
-  const [task, setTask] = useState<CompanionTask | null>(null);
-  const [participantLabel, setParticipantLabel] = useState("");
-  const [completed, setCompleted] = useState(true);
-  const [durationSeconds, setDurationSeconds] = useState(60);
-  const [stuckUrl, setStuckUrl] = useState("");
-  const [notes, setNotes] = useState("");
-  const [submitting, setSubmitting] = useState(false);
-  const [submitted, setSubmitted] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!token) return;
-    apiFetch<CompanionTask>(`/api/public/companion/${token}`)
-      .then(setTask)
-      .catch((e: Error) => setError(e.message));
-  }, [token]);
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSubmitting(true);
-    setError(null);
-    try {
-      await apiFetch(`/api/public/companion/${token}/submit`, {
-        method: "POST",
-        body: JSON.stringify({
-          participant_label: participantLabel.trim() || "Volunteer",
-          completed,
-          duration_seconds: durationSeconds,
-          stuck_step_url: stuckUrl.trim() || null,
-          notes: notes.trim(),
-        }),
+  const submit = (event: React.FormEvent) => {
+    event.preventDefault();
+    void action.run("send", async () => {
+      await post(`/api/public/companion/${encodeURIComponent(token)}/submit`, {
+        participant_label: form.participant_label.trim(), completed: form.completed === "yes",
+        duration_seconds: Math.max(1, Math.round(Number(form.minutes) * 60)), stuck_step_url: form.stuck_step_url.trim() || null, notes: form.notes.trim(),
       });
-      setSubmitted(true);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to record submission.");
-    } finally {
-      setSubmitting(false);
-    }
+      setSent(true);
+    });
   };
 
   return (
     <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-      <header className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-6 py-4">
-        <div className="mx-auto flex max-w-2xl items-center justify-between">
-          <BrandMark />
-          <ProvenanceBadge provenance="human_validated" />
-        </div>
-      </header>
-
-      <main className="mx-auto max-w-2xl px-6 py-10">
-        {error && (
-          <div className="mb-4 rounded border border-rose-500/40 bg-rose-500/10 p-3 text-sm text-rose-300">
-            {error}
-          </div>
-        )}
-
-        {submitted ? (
-          <div className="rounded border border-emerald-500/40 bg-emerald-500/10 p-6">
-            <div className="flex items-center gap-2 text-emerald-400">
-              <CheckCircle2 className="h-5 w-5" />
-              <h1 className="text-base font-semibold">Human validation recorded</h1>
-            </div>
-            <p className="mt-2 text-sm text-[var(--text-secondary)]">
-              Thank you. Your response is tagged as consenting Human Validated evidence and kept strictly separate from synthetic AI agent observations.
-            </p>
-          </div>
-        ) : task ? (
-          <div className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6">
-            <h1 className="text-lg font-semibold text-[var(--text-primary)]">{task.task_title}</h1>
-            <p className="mt-2 text-sm text-[var(--text-secondary)]">{task.task_instructions}</p>
-            <p className="mt-2 font-mono text-xs text-[var(--text-muted)]">
-              {task.submissions_count} participant submissions recorded so far
-            </p>
-
-            <form onSubmit={handleSubmit} className="mt-6 space-y-4">
-              <div>
-                <label
-                  htmlFor="participant-label"
-                  className="mb-1 block text-xs font-medium text-[var(--text-secondary)]"
-                >
-                  Participant label (alias or role)
-                </label>
-                <input
-                  id="participant-label"
-                  type="text"
-                  required
-                  value={participantLabel}
-                  onChange={(e) => setParticipantLabel(e.target.value)}
-                  placeholder="e.g., First-time buyer (mobile Safari)"
-                  className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-sm text-[var(--text-primary)]"
-                />
-              </div>
-
-              <div className="grid gap-4 sm:grid-cols-2">
-                <div>
-                  <label
-                    htmlFor="completed-select"
-                    className="mb-1 block text-xs font-medium text-[var(--text-secondary)]"
-                  >
-                    Did you complete the task?
-                  </label>
-                  <select
-                    id="completed-select"
-                    value={completed ? "yes" : "no"}
-                    onChange={(e) => setCompleted(e.target.value === "yes")}
-                    className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-sm text-[var(--text-primary)]"
-                  >
-                    <option value="yes">Yes, completed cleanly</option>
-                    <option value="no">No, blocked or abandoned</option>
-                  </select>
-                </div>
-                <div>
-                  <label
-                    htmlFor="duration-sec"
-                    className="mb-1 block text-xs font-medium text-[var(--text-secondary)]"
-                  >
-                    Approximate duration (seconds)
-                  </label>
-                  <input
-                    id="duration-sec"
-                    type="number"
-                    min={1}
-                    max={3600}
-                    value={durationSeconds}
-                    onChange={(e) => setDurationSeconds(Number(e.target.value))}
-                    className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 font-mono text-sm text-[var(--text-primary)]"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label
-                  htmlFor="stuck-url"
-                  className="mb-1 block text-xs font-medium text-[var(--text-secondary)]"
-                >
-                  URL where you got stuck or hesitated (optional)
-                </label>
-                <input
-                  id="stuck-url"
-                  type="url"
-                  value={stuckUrl}
-                  onChange={(e) => setStuckUrl(e.target.value)}
-                  placeholder="https://..."
-                  className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
-                />
-              </div>
-
-              <div>
-                <label
-                  htmlFor="notes"
-                  className="mb-1 block text-xs font-medium text-[var(--text-secondary)]"
-                >
-                  Qualitative observations
-                </label>
-                <textarea
-                  id="notes"
-                  rows={4}
-                  value={notes}
-                  onChange={(e) => setNotes(e.target.value)}
-                  placeholder="Describe any confusing labels, layout overlaps, or broken controls..."
-                  className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 text-sm text-[var(--text-primary)]"
-                />
-              </div>
-
-              <button
-                type="submit"
-                disabled={submitting}
-                className="rounded bg-[var(--accent)] px-5 py-2 text-sm font-medium text-[var(--accent-foreground)] hover:opacity-95 disabled:opacity-60"
-              >
-                {submitting ? "Submitting..." : "Submit validation observation"}
-              </button>
-            </form>
-          </div>
+      <header className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-4"><div className="mx-auto max-w-2xl"><BrandMark /></div></header>
+      <main className="mx-auto max-w-2xl px-4 py-10">
+        {sent ? (
+          <Panel><h1 ref={done} tabIndex={-1} className="text-lg font-semibold">Thank you</h1><p className="mt-2 text-sm text-[var(--text-secondary)]">Your answer has been saved. You can close this page.</p></Panel>
         ) : (
-          <div className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6 text-sm text-[var(--text-muted)]">
-            Loading validation task...
-          </div>
+          <Ready of={task} rows={2}>
+            {(data) => (
+              <Panel>
+                <h1 className="text-lg font-semibold">{data.task_title}</h1>
+                <p className="mt-2 whitespace-pre-line text-sm">{data.task_instructions}</p>
+                <form onSubmit={submit} className="mt-6 space-y-4 border-t border-[var(--border-subtle)] pt-6">
+                  <Field label="Who are you?" hint="A role is enough, for example “new customer”. You do not have to give your name."><input required maxLength={80} value={form.participant_label} onChange={set("participant_label")} /></Field>
+                  <Field label="Did you finish the task?"><select required value={form.completed} onChange={set("completed")}><option value="" disabled>Choose</option><option value="yes">Yes</option><option value="no">No, I got stuck or gave up</option></select></Field>
+                  <Field label="About how many minutes did it take?"><input type="number" required min={0.5} max={60} step={0.5} value={form.minutes} onChange={set("minutes")} /></Field>
+                  <Field label="Where did you hesitate? (optional)" hint="Copy the address of the page."><input type="url" maxLength={2048} value={form.stuck_step_url} onChange={set("stuck_step_url")} placeholder="https://" /></Field>
+                  <Field label="What was unclear? (optional)" hint="Please leave out passwords and personal data."><textarea rows={4} maxLength={1000} value={form.notes} onChange={set("notes")} /></Field>
+                  <p className="hint">Your answer goes to the team that sent you this link. It is deleted together with their test results.</p>
+                  <Button type="submit" variant="primary" busy={!!action.busy}>Send answer</Button>
+                  <Outcome of={action} />
+                </form>
+              </Panel>
+            )}
+          </Ready>
         )}
       </main>
     </div>

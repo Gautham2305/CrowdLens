@@ -1,12 +1,14 @@
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
+
 import pytest
-from sqlalchemy import select, text
-from backend.app.db.models import Membership, UserSession, Project
+from backend.app.auth.capabilities import CAPABILITIES, allowed
 from backend.app.auth.service import hash_session_token
+from backend.app.db.models import Membership, Project, UserSession
 from backend.app.db.session import get_admin_session, get_tenant_session
 from backend.tests.test_run_admission_integration import workspaces  # noqa
 from backend.tests.test_stage4_routes import ROUTES
+from sqlalchemy import select, text
 
 
 @pytest.mark.asyncio
@@ -31,7 +33,7 @@ async def test_role_matrix(workspaces):
                 continue
             method, path = key.split()
             path = path.replace("{project_id}", str(project)).replace("{env_id}", str(env))
-            if role == "expired" or gate == "require_admin" or role == "member" and gate == "require_workspace_manager":
+            if role == "expired" or gate == "require_admin" or gate in CAPABILITIES and not allowed(role, gate):
                 result = await client.request(method, path, headers=headers, json={})
                 assert result.status_code == (401 if role == "expired" else 403), (role, key, result.status_code)
         if role != "expired":
@@ -65,6 +67,7 @@ async def test_restricted_admission(workspaces):
 async def test_health_during_resolution_and_revocation(workspaces, monkeypatch):
     import asyncio
     import time
+
     from backend.app.security import egress_proxy as proxy
     client, _ = workspaces
     server = proxy.EgressProxyServer()
@@ -90,9 +93,9 @@ async def test_health_during_resolution_and_revocation(workspaces, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_mailbox_alone_never_links_provider(workspaces):
-    from fastapi import HTTPException
     from backend.app.auth.service import upsert_google_user_and_create_session
     from backend.app.db.models import User
+    from fastapi import HTTPException
     _, [(org, *_), _] = workspaces
     async with get_admin_session() as db:
         user = await db.scalar(select(User).join(Membership, Membership.user_id == User.id)
@@ -109,14 +112,14 @@ async def test_mailbox_alone_never_links_provider(workspaces):
 
 @pytest.mark.asyncio
 async def test_admit_credit_partitions_and_reject_before_queue(workspaces, monkeypatch):
-    from fastapi import HTTPException
-    from backend.app.db.models import DurableJob, Organization, Run, DomainVerification, Environment
-    from backend.app.llm.allocation import Allocation, MASTER, VERIFICATION, MIN_DECISIONS, COMPLEX, check_wallet
+    from backend.app.db.models import DomainVerification, DurableJob, Environment, Organization, Run
+    from backend.app.llm.allocation import COMPLEX, MASTER, MIN_DECISIONS, VERIFICATION, Allocation, check_wallet
     from backend.app.orchestrator import admission
+    from fastapi import HTTPException
 
     _, accounts = workspaces
-    price = MASTER + VERIFICATION + MIN_DECISIONS * COMPLEX
-    policy = admission.get_settings().model_copy(update=dict(app_env="production", live_validation_admission=False,
+    price = MIN_DECISIONS * COMPLEX
+    policy = admission.get_settings().model_copy(update=dict(app_env="production",
         max_experiment_budget_usd=1000, max_workspace_cost_usd=1000, max_run_cost_usd=1000))
     monkeypatch.setattr(admission, "get_settings", lambda: policy)
     for (org, _, env, _), count in zip(accounts, (1, 20), strict=True):
@@ -138,9 +141,11 @@ async def test_admit_credit_partitions_and_reject_before_queue(workspaces, monke
             assert (await db.get(Organization, org)).credit_balance == original
             policy.inference_micros_per_credit = price
             run = await admission.admit_funded_run(db, **args)
-            assert run.credits_reserved == count and run.inference_ceiling_micros == price * count
+            assert run.credits_reserved == count and run.inference_ceiling_micros == MASTER + VERIFICATION + price * count
             wallet = Allocation(count, run.inference_ceiling_micros)
             run.status = "running"
             for bucket in ("discovery", "judge"):
-                with pytest.raises(ValueError):
-                    await check_wallet(db, run, bucket, wallet.limit(bucket, None) + 1)
+                # Provider attempts are readable only by the control role, exactly as the gateway uses it.
+                async with get_admin_session() as control:
+                    with pytest.raises(ValueError):
+                        await check_wallet(control, run, bucket, wallet.limit(bucket, None) + 1)

@@ -18,6 +18,8 @@ from fastapi import HTTPException
 from backend.app.billing.provider import CheckoutSessionResult, VerifiedWebhookEvent
 from backend.app.config import get_settings
 
+ENDED = frozenset({"canceled", "expired", "completed"})
+
 
 class WebhookSignatureError(ValueError):
     """Raised when Whop Standard Webhooks signature or replay timestamp validation fails."""
@@ -192,6 +194,12 @@ class WhopBillingProvider:
                 json={"cancel_at_period_end": True},
             )
             if resp.status_code not in {200, 201, 204}:
+                if resp.is_client_error:
+                    # A membership that has already ended cannot be cancelled again, and needs no cancellation.
+                    current = await client.get(f"{self.settings.whop_base_url}/memberships/{external_membership_id}", headers=self._headers())
+                    facts = current.json() if current.is_success else {}
+                    if isinstance(facts, dict) and facts.get("id") == external_membership_id and facts.get("status") in ENDED:
+                        return {"status": facts["status"]}
                 raise HTTPException(
                     status_code=502,
                     detail=f"Whop membership cancel failed ({resp.status_code}).",
@@ -212,6 +220,29 @@ class WhopBillingProvider:
         if not isinstance(receipt, dict) or receipt.get("id") != external_payment_id:
             raise HTTPException(status_code=502, detail="Whop returned the wrong payment identity.")
         return receipt
+
+    async def list_payments(self, *, created_after: str, max_pages: int = 20) -> list[dict[str, Any]]:
+        """Newest first. Used to find settlements whose webhook never arrived."""
+        found: list[dict[str, Any]] = []
+        cursor = None
+        async with httpx.AsyncClient(timeout=20.0, trust_env=False) as client:
+            for _ in range(max_pages):
+                params: dict[str, Any] = {"account_id": self.settings.whop_company_id, "mode": "account_sales",
+                                          "created_after": created_after, "first": 50}
+                if cursor:
+                    params["after"] = cursor
+                response = await client.get(f"{self.settings.whop_base_url}/payments", headers=self._headers(), params=params)
+                if not response.is_success:
+                    raise HTTPException(status_code=502, detail=f"Whop payment listing failed ({response.status_code}).")
+                page = response.json()
+                if not isinstance(page, dict) or not isinstance(page.get("data"), list):
+                    raise HTTPException(status_code=502, detail="Whop returned an unexpected payment listing.")
+                found += [item for item in page["data"] if isinstance(item, dict)]
+                info = page.get("page_info") or {}
+                cursor = info.get("end_cursor")
+                if not info.get("has_next_page") or not cursor:
+                    return found
+        raise HTTPException(status_code=502, detail="Whop payment listing exceeded the page limit.")
 
     async def refund_payment(self, external_payment_id: str, reason: str = "") -> dict[str, Any]:
         if not re.fullmatch(r"pay_[A-Za-z0-9]+", external_payment_id):
@@ -270,9 +301,11 @@ class WhopBillingProvider:
         settings = self.settings
         if not (settings.whop_app_id and settings.whop_token_issuer and settings.whop_token_public_key):
             raise HTTPException(status_code=503, detail="Marketplace sign-in is unavailable.")
+        published = settings.whop_token_public_key.strip()
         try:
+            # Whop publishes its key as a JWK. A PEM key works too.
             claims = jwt.decode(
-                whop_user_token, settings.whop_token_public_key, algorithms=["ES256", "RS256"],
+                whop_user_token, jwt.PyJWK.from_json(published).key if published.startswith("{") else published, algorithms=["ES256"],
                 audience=settings.whop_app_id, issuer=settings.whop_token_issuer,
                 options={"require": ["exp", "iat", "iss", "aud", "sub"], "strict_aud": True},
             )

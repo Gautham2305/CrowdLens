@@ -1,237 +1,184 @@
-"""Engine 9: Passive Security & Privacy Hygiene Engine (no active exploits)."""
+"""Read what a site sends to every visitor and report weak browser protections. Nothing here attempts an attack."""
 
 from __future__ import annotations
 
+import math
 import re
-from typing import Any
-from urllib.parse import parse_qs, urljoin, urlparse
+from collections import Counter, defaultdict
+from typing import Any, Literal
+from urllib.parse import parse_qsl, urljoin, urlsplit
+
+import httpx
 
 from backend.app.agent.runtime import AgentSessionOutcome, CandidateFinding
-from backend.app.security.http_client import http_origin, pinned_http_client
+from backend.app.security.http_client import http_origin, pinned_http_client, read_limited
 from backend.app.security.redactor import redact_evidence_url
 
-REQUIRED_SECURITY_HEADERS = (
-    "content-security-policy",
-    "x-frame-options",
-    "x-content-type-options",
-    "referrer-policy",
-)
+REQUIRED_SECURITY_HEADERS = ("content-security-policy", "x-frame-options", "x-content-type-options", "referrer-policy")
+SENSITIVE_QUERY_KEYS = {"token", "access_token", "api_key", "apikey", "secret", "password", "auth", "jwt", "session", "sessionid", "id_token", "refresh_token"}
+MAX_DOCUMENTS = 12
 
-SENSITIVE_QUERY_KEYS = {"token", "access_token", "api_key", "secret", "password", "auth", "jwt", "session"}
+
+def parse_policy(value: str) -> dict[str, list[str]]:
+    policy: dict[str, list[str]] = {}
+    for part in value.split(";"):
+        words = part.split()
+        if words:
+            policy.setdefault(words[0].lower(), [word.lower() for word in words[1:]])
+    return policy
+
+
+def policy_weaknesses(value: str) -> list[str]:
+    """Name the parts of a content security policy that leave injected scripts able to run."""
+    policy = parse_policy(value)
+    scripts = policy.get("script-src-elem", policy.get("script-src", policy.get("default-src")))
+    if scripts is None:
+        return ["no script-src or default-src"]
+    # A nonce or a hash makes browsers ignore 'unsafe-inline', and 'strict-dynamic' makes them ignore host lists.
+    pinned = any(word.startswith(("'nonce-", "'sha256-", "'sha384-", "'sha512-")) for word in scripts)
+    weak = []
+    if "'unsafe-inline'" in scripts and not pinned:
+        weak.append("'unsafe-inline' scripts")
+    if "'unsafe-eval'" in scripts:
+        weak.append("'unsafe-eval'")
+    if {"*", "http:", "https:", "data:"} & set(scripts) and not ("'strict-dynamic'" in scripts and pinned):
+        weak.append("scripts from any host")
+    if "base-uri" not in policy and pinned:
+        weak.append("no base-uri")
+    return weak
+
+
+def missing_protections(headers: httpx.Headers, body: str, https: bool) -> list[str]:
+    enforced = "; ".join(headers.get_list("content-security-policy"))
+    in_page = re.findall(r"<meta[^<>]+http-equiv=[\"']content-security-policy[\"'][^<>]*content=\"([^\"]+)\"", body, re.IGNORECASE)
+    policy = parse_policy(enforced)
+    missing = []
+    if not enforced and not in_page:
+        missing.append("content-security-policy")
+    # The newer directive replaces the older header. A policy in a meta tag cannot set it.
+    if "x-frame-options" not in headers and "frame-ancestors" not in policy:
+        missing.append("x-frame-options")
+    if headers.get("x-content-type-options", "").strip().lower() != "nosniff":
+        missing.append("x-content-type-options")
+    if "referrer-policy" not in headers and not re.search(r"<meta[^<>]+name=[\"']referrer[\"']", body, re.IGNORECASE):
+        missing.append("referrer-policy")
+    if https and "strict-transport-security" not in headers:
+        missing.append("strict-transport-security")
+    return missing
+
+
+def _looks_secret(value: str) -> bool:
+    """Long and unpredictable, unlike `session=morning` or `token=1`."""
+    if len(value) < 16 or re.fullmatch(r"[A-Za-z]+", value):
+        return False
+    counts = Counter(value)
+    return -sum(n / len(value) * math.log2(n / len(value)) for n in counts.values()) >= 2.8
 
 
 async def run_security_hygiene_engine(
-    *,
-    entry_url: str,
-    discovered_states: list[dict[str, Any]],
-    agent_outcomes: list[AgentSessionOutcome],
+    *, entry_url: str, discovered_states: list[dict[str, Any]], agent_outcomes: list[AgentSessionOutcome],
 ) -> tuple[list[CandidateFinding], dict[str, Any]]:
-    """Audit passive HTTP headers, cookie flags, exposed source maps, URL secret leaks & prompt injections."""
+    """Fetch each document once and report each weakness once, with every address that has it."""
     findings: list[CandidateFinding] = []
-    seen_keys: set[str] = set()
-    summary: dict[str, Any] = {
-        "headers_checked": False,
-        "missing_headers": [],
-        "document_headers": {},
-        "exposed_source_maps": [],
-        "insecure_cookies": [],
-        "query_leaks": [],
-        "prompt_injections": 0,
-    }
-
-    # Include prompt-injection detections captured during browser agent sessions
-    for o in agent_outcomes:
-        for cf in o.candidate_findings:
-            if cf.engine == "security_hygiene":
-                k = f"inj|{cf.url}|{cf.title}"
-                if k not in seen_keys:
-                    seen_keys.add(k)
-                    summary["prompt_injections"] += 1
-                    findings.append(cf)
-
-    urls_to_check = [entry_url] + [str(s["url"]) for s in discovered_states[:8]]
-    checked_urls: set[str] = set()
-
     origin = http_origin(entry_url)
+    headers_by_page: dict[str, list[str]] = {}
+    weak_by_page: dict[str, list[str]] = {}
+    cookies: dict[str, dict[str, Any]] = {}
+    leaks: dict[tuple[str, str], str] = {}
+    scripts: dict[str, None] = {}
+    maps: list[str] = []
+    unread: list[str] = []
+
+    def report(title: str, summary: str, cause: str, url: str, *, hint: Literal["critical", "high", "medium", "low", "info"] = "medium", **detail: Any) -> None:
+        findings.append(CandidateFinding(
+            category="security_hygiene", engine="security_hygiene", title=title, summary=summary, provenance="measured", severity_hint=hint, confidence=0.95,
+            url=url, step_index=None, persona_id="detector:security_hygiene", persona_name="Passive Security Hygiene", device_name="http", modality="passive",
+            evidence_detail={"root_cause": cause, **detail}))
+
+    injections = {(row.url, row.title): row for outcome in agent_outcomes for row in outcome.candidate_findings if row.engine == "security_hygiene"}
+    findings.extend(injections.values())
+
+    def look_for_secrets(address: str, seen_on: str) -> None:
+        parts = urlsplit(address)
+        for key, value in parse_qsl(parts.query):
+            if key.lower() in SENSITIVE_QUERY_KEYS and _looks_secret(value):
+                leaks.setdefault((parts.path, key), seen_on)
+
     async with pinned_http_client(entry_url, request_timeout=8.0) as client:
-        for url in urls_to_check:
-            if url in checked_urls:
-                continue
-            checked_urls.add(url)
+        for url in list(dict.fromkeys([entry_url, *(str(state["url"]) for state in discovered_states)]))[:MAX_DOCUMENTS]:
+            shown = redact_evidence_url(url)
             try:
                 if http_origin(url) != origin:
                     continue
-            except ValueError:
+                look_for_secrets(url, shown)
+                response = await read_limited(client, url)
+            except (ValueError, httpx.HTTPError):
+                unread.append(shown)
                 continue
+            if not response.is_success:
+                unread.append(shown)
+                continue
+            https = urlsplit(url).scheme == "https"
+            headers_by_page[shown] = missing_protections(response.headers, response.text, https)
+            weak_by_page[shown] = policy_weaknesses("; ".join(response.headers.get_list("content-security-policy"))) if "content-security-policy" in response.headers else []
+            for line in response.headers.get_list("set-cookie"):
+                name = line.split("=", 1)[0].strip()
+                value = line.split("=", 1)[-1].split(";", 1)[0]
+                flags = {part.strip().split("=", 1)[0].lower() for part in line.split(";")[1:]}
+                # Scripts have to read a request-forgery token, so HttpOnly would break it.
+                readable = bool(re.search(r"csrf|xsrf", name, re.IGNORECASE))
+                absent = [flag for flag, needed in (("Secure", https), ("HttpOnly", not readable), ("SameSite", True)) if needed and flag.lower() not in flags]
+                if absent:
+                    cookies.setdefault(name, {"missing": absent, "url": shown, "session": bool(re.search(r"sess|sid\b|auth|token|jwt|login", name, re.IGNORECASE)) and not readable
+                                              and len(value) >= 8})
+            for link in re.findall(r"href=[\"']([^\"']+)[\"']", response.text):
+                look_for_secrets(urljoin(url, link.replace("&amp;", "&")), shown)
+            for source in re.findall(r"<script[^<>]+src=[\"']([^\"']+)[\"']", response.text):
+                scripts.setdefault(urljoin(url, source))
 
-            # Check query strings for leaked tokens/secrets
-            parsed = urlparse(url)
-            display_url = redact_evidence_url(url)
-            qs = parse_qs(parsed.query)
-            for qk in qs:
-                if qk.lower() in SENSITIVE_QUERY_KEYS:
-                    k = f"qleak|{parsed.path}|{qk.lower()}"
-                    if k not in seen_keys:
-                        seen_keys.add(k)
-                        summary["query_leaks"].append({"url": display_url, "param": qk})
-                        findings.append(
-                            CandidateFinding(
-                                category="security_hygiene",
-                                engine="security_hygiene",
-                                title=f"Sensitive parameter '{qk}' exposed in URL query string",
-                                summary=f"Route {display_url} exposes sensitive parameter '{qk}' in page URLs.",
-                                provenance="measured",
-                                severity_hint="medium",
-                                confidence=0.96,
-                                url=display_url,
-                                step_index=None,
-                                persona_id="detector:security_hygiene",
-                                persona_name="Passive Security Hygiene Engine",
-                                device_name="http",
-                                modality="passive",
-                                evidence_detail={"param": qk, "url": display_url},
-                            )
-                        )
-
+        for script in list(scripts)[:20]:
             try:
-                resp = await client.get(url)
-            except Exception:
-                continue
-            if not resp.is_success:
-                continue
-
-            lower_headers = {k.lower(): v for k, v in resp.headers.items()}
-            summary["document_headers"][display_url] = [h for h in REQUIRED_SECURITY_HEADERS if h not in lower_headers]
-            summary["headers_checked"] = True
-            missing = [h for h in REQUIRED_SECURITY_HEADERS if h not in lower_headers]
-            summary["missing_headers"] = sorted(set(summary["missing_headers"]) | set(missing))
-            if missing:
-                findings.append(
-                    CandidateFinding(
-                        category="security_hygiene",
-                        engine="security_hygiene",
-                        title=f"Missing passive security headers ({', '.join(missing[:3])})",
-                        summary=f"HTTP response for {display_url} omitted recommended defensive headers: {', '.join(missing)}.",
-                        provenance="measured",
-                        severity_hint="medium",
-                        confidence=0.99,
-                        url=display_url,
-                        step_index=None,
-                        persona_id="detector:security_hygiene",
-                        persona_name="Passive Security Hygiene Engine",
-                        device_name="http",
-                        modality="passive",
-                        evidence_detail={"missing_headers": missing, "advisory": True},
-                    )
-                )
-
-            # Cookie flags check
-            for sc in resp.headers.get_list("set-cookie"):
-                sc_l = sc.lower()
-                missing_flags = []
-                attributes = {part.strip().split("=", 1)[0] for part in sc_l.split(";")[1:]}
-                if parsed.scheme == "https" and "secure" not in attributes:
-                    missing_flags.append("Secure")
-                if "httponly" not in attributes:
-                    missing_flags.append("HttpOnly")
-                if "samesite" not in attributes:
-                    missing_flags.append("SameSite")
-                if missing_flags:
-                    cname = sc.split("=", 1)[0].strip()
-                    k = f"cookie|{cname}"
-                    if k not in seen_keys:
-                        seen_keys.add(k)
-                        summary["insecure_cookies"].append({"cookie": cname, "missing": missing_flags})
-                        findings.append(
-                            CandidateFinding(
-                                category="security_hygiene",
-                                engine="security_hygiene",
-                                title=f"Cookie '{cname}' missing {', '.join(missing_flags)} security flag(s)",
-                                summary=f"Set-Cookie on {url} omitted {', '.join(missing_flags)}.",
-                                provenance="measured",
-                                severity_hint="medium",
-                                confidence=0.98,
-                                url=url,
-                                step_index=None,
-                                persona_id="detector:security_hygiene",
-                                persona_name="Passive Security Hygiene Engine",
-                                device_name="http",
-                                modality="passive",
-                                evidence_detail={"cookie": cname, "missing": missing_flags},
-                            )
-                        )
-
-            # Check for query tokens in links on page AND exposed JS source maps
-            body_text = resp.text
-            for link_match in re.findall(r'href=["\']([^"\']+)["\']', body_text):
-                abs_link = urljoin(url, link_match)
-                lp = urlparse(abs_link)
-                for qk in parse_qs(lp.query):
-                    if qk.lower() in SENSITIVE_QUERY_KEYS:
-                        k = f"qleak|{lp.path}|{qk.lower()}"
-                        if k not in seen_keys:
-                            seen_keys.add(k)
-                            display_link = redact_evidence_url(abs_link)
-                            summary["query_leaks"].append({"url": display_link, "param": qk})
-                            findings.append(
-                                CandidateFinding(
-                                    category="security_hygiene",
-                                    engine="security_hygiene",
-                                    title=f"Sensitive parameter '{qk}' exposed in link query string",
-                                    summary=f"Link on {display_url} exposes sensitive '{qk}' parameter at {display_link}.",
-                                    provenance="measured",
-                                    severity_hint="medium",
-                                    confidence=0.96,
-                                    url=display_link,
-                                    step_index=None,
-                                    persona_id="detector:security_hygiene",
-                                    persona_name="Passive Security Hygiene Engine",
-                                    device_name="http",
-                                    modality="passive",
-                                    evidence_detail={"param": qk, "url": display_link},
-                                )
-                            )
-
-            for js_src in re.findall(r'<script[^>]+src=["\']([^"\']+)["\']', body_text):
-                js_url = urljoin(url, js_src)
-                try:
-                    if http_origin(js_url) != origin:
-                        continue
-                    js_resp = await client.get(js_url)
-                except Exception:
+                if http_origin(script) != origin:
                     continue
-                m = re.search(r"//[#@]\s*sourceMappingURL=([^\s]+)", js_resp.text)
-                if m:
-                    map_url = urljoin(js_url, m.group(1).strip())
-                    try:
-                        if http_origin(map_url) != origin:
-                            continue
-                        map_resp = await client.get(map_url)
-                        map_url = redact_evidence_url(map_url)
-                        if map_resp.status_code == 200 and '"mappings"' in map_resp.text:
-                            k = f"map|{map_url}"
-                            if k not in seen_keys:
-                                seen_keys.add(k)
-                                summary["exposed_source_maps"].append(map_url)
-                                findings.append(
-                                    CandidateFinding(
-                                        category="security_hygiene",
-                                        engine="security_hygiene",
-                                        title=f"Publicly exposed JavaScript source map ({urlparse(map_url).path})",
-                                        summary=f"Production bundle exposed source map at {map_url}, revealing original source structure.",
-                                        provenance="measured",
-                                        severity_hint="high",
-                                        confidence=0.99,
-                                        url=map_url,
-                                        step_index=None,
-                                        persona_id="detector:security_hygiene",
-                                        persona_name="Passive Security Hygiene Engine",
-                                        device_name="http",
-                                        modality="passive",
-                                        evidence_detail={"map_url": map_url},
-                                    )
-                                )
-                    except Exception:
-                        continue
+                found = re.findall(r"//[#@]\s*sourceMappingURL=(\S+)", (await read_limited(client, script)).text)
+                if not found or found[-1].startswith("data:"):
+                    continue
+                address = urljoin(script, found[-1])
+                if http_origin(address) == origin:
+                    response = await read_limited(client, address)
+                    if response.status_code == 200 and re.search(r'"(?:mappings|sources)"', response.text):
+                        maps.append(redact_evidence_url(address))
+            except (ValueError, httpx.HTTPError):
+                continue
 
-    return findings, summary
+    absent_on: dict[str, list[str]] = defaultdict(list)
+    for page, names in headers_by_page.items():
+        for name in names:
+            absent_on[name].append(page)
+    if absent_on:
+        everywhere = [name for name, pages in absent_on.items() if len(pages) == len(headers_by_page)]
+        partial = {name: pages for name, pages in absent_on.items() if len(pages) < len(headers_by_page)}
+        parts = [f"Every page lacks {', '.join(everywhere)}."] if everywhere else []
+        parts += [f"{name} is absent on {len(pages)} of {len(headers_by_page)} pages: {', '.join(urlsplit(page).path or '/' for page in pages[:4])}." for name, pages in partial.items()]
+        affected = sorted({page for pages in absent_on.values() for page in pages})
+        report("Browser protection headers are missing", " ".join(parts), "missing_security_headers", affected[0], advisory=True,
+               missing_headers=sorted(absent_on), affected_urls=affected[:20], pages_by_header={name: pages[:20] for name, pages in absent_on.items()})
+    weak = {page: names for page, names in weak_by_page.items() if names}
+    if weak:
+        reasons = sorted({name for names in weak.values() for name in names})
+        report("The content security policy does not stop injected scripts", f"The policy allows {', '.join(reasons)} on {len(weak)} of {len(headers_by_page)} pages.",
+               "weak_content_security_policy", next(iter(weak)), advisory=True, weaknesses=reasons, affected_urls=sorted(weak)[:20])
+    for name, row in cookies.items():
+        report(f"Cookie '{name}' lacks {', '.join(row['missing'])}", f"The response for {row['url']} sets this cookie without {', '.join(row['missing'])}.",
+               "cookie_flags", row["url"], hint="medium" if row["session"] else "low", cookie_name=name, missing=row["missing"], **({} if row["session"] else {"advisory": True}))
+    for (path, key), page in leaks.items():
+        report(f"A link carries the secret '{key}' in its address", f"An address under {path} contains '{key}'. Addresses end up in logs, history and referrer headers.",
+               "secret_in_address", page, param=key, path=path)
+    for address in maps:
+        report("A source map is public", f"{address} lets anyone read the original source of this script.", "public_source_map", address, hint="low", map_url=address)
+    return findings, {
+        "headers_checked": bool(headers_by_page), "missing_headers": sorted(absent_on), "document_headers": headers_by_page, "weak_policies": weak,
+        "insecure_cookies": [{"cookie_name": name, "missing": row["missing"]} for name, row in cookies.items()],
+        "query_leaks": [{"url": page, "param": key} for (_, key), page in leaks.items()], "exposed_source_maps": maps, "pages_unread": unread,
+        "prompt_injections": len(injections),
+    }

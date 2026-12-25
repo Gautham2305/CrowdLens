@@ -1,0 +1,8 @@
+[
+  {
+    "id": "CVE-2026-137940",
+    "package": "pillow",
+    "reason": "The crash needs ImageMath with a crafted TIFF. The application never imports ImageMath and opens only PNG files that its own browser made. No fixed release exists.",
+    "expires": "2027-02-28"
+  }
+]

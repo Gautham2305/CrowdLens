@@ -5,25 +5,34 @@ from __future__ import annotations
 import hashlib
 import secrets
 import uuid
-from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
-from sqlalchemy import select, func
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.app.auth.service import AuthContext, require_workspace_manager, get_tenant_db_for_auth
+from backend.app.auth.capabilities import require_capability
+from backend.app.auth.service import TENANT_DB, AuthContext
+from backend.app.billing.entitlements import dispute_hold, resolve_access
 from backend.app.billing.ledger import (
-    process_whop_webhook_idempotently, reconcile_whop_payment_receipt, refund_fraction, whop_full_refund, whop_refund_notification_payment,
+    process_whop_webhook_idempotently,
+    reconcile_whop_payment_receipt,
+    refund_fraction,
+    whop_full_refund,
+    whop_refund_notification_payment,
 )
 from backend.app.billing.whop import WebhookSignatureError, WhopBillingProvider
-from backend.app.billing.entitlements import dispute_hold, resolve_access
 from backend.app.config import get_settings
-from backend.app.db.models import BillingCheckoutIntent, BillingWebhookEvent, CreditLedgerEntry, Subscription, WhopAccountLink
-from backend.app.db.session import get_admin_session, get_tenant_session
+from backend.app.db.models import (
+    BillingWebhookEvent,
+    CreditLedgerEntry,
+    Subscription,
+    WhopAccountLink,
+)
+from backend.app.db.session import get_service_session, get_tenant_session
 
 router = APIRouter(tags=["billing"])
 
@@ -46,8 +55,8 @@ async def get_billing_plans() -> dict[str, Any]:
 
 @router.get("/api/billing/summary")
 async def get_billing_summary(
-    auth: AuthContext = Depends(require_workspace_manager),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    auth: AuthContext = Depends(require_capability("billing.view")),
+    db: AsyncSession = TENANT_DB,
 ) -> dict[str, Any]:
     access = await resolve_access(db, auth.org.id)
     held = await dispute_hold(db, auth.org.id)
@@ -102,7 +111,7 @@ async def get_billing_summary(
 @router.post("/api/billing/checkout")
 async def create_whop_checkout(
     body: CheckoutRequest,
-    auth: AuthContext = Depends(require_workspace_manager),
+    auth: AuthContext = Depends(require_capability("billing.manage")),
 ) -> dict[str, Any]:
     s = get_settings()
     provider = WhopBillingProvider()
@@ -144,11 +153,23 @@ async def create_whop_checkout(
     }
 
 
+@router.get("/api/billing/checkouts/{checkout_id}")
+async def get_checkout_state(
+    checkout_id: str, auth: AuthContext = Depends(require_capability("billing.view")), db: AsyncSession = TENANT_DB,
+) -> dict[str, Any]:
+    """Where one checkout stands. Only a signed provider event moves it to paid, never the customer's return."""
+    row = (await db.execute(text("SELECT * FROM public.cl_checkout_state(:checkout)"), {"checkout": checkout_id[:128]})).one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Checkout not found")
+    return {"checkout_id": checkout_id, "state": row.state, "plan_slug": row.plan_slug, "expires_at": row.expires_at.isoformat(),
+            "credit_balance": auth.org.credit_balance}
+
+
 @router.post("/api/billing/cancel/{subscription_id}")
 async def cancel_whop_subscription(
     subscription_id: uuid.UUID,
-    auth: AuthContext = Depends(require_workspace_manager),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    auth: AuthContext = Depends(require_capability("billing.manage")),
+    db: AsyncSession = TENANT_DB,
 ) -> dict[str, Any]:
     sub = (
         await db.execute(select(Subscription).where(Subscription.id == subscription_id))
@@ -183,7 +204,7 @@ async def whop_webhook_receiver(request: Request) -> dict[str, Any]:
         except (HTTPException, ValueError, httpx.HTTPError):
             # The authenticated notification is retained for operator reconciliation.
             pass
-    async with get_admin_session() as db:
+    async with get_service_session("billing") as db:
         result = await process_whop_webhook_idempotently(db, event=verified, raw_body=raw_body)
         if receipt is not None and not result.get("conflicting_payload"):
             delivery = await db.get(BillingWebhookEvent, verified.webhook_id)

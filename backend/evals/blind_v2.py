@@ -101,7 +101,7 @@ def score(plan, results, frozen_sha256):
     for name in ("journeys", "precision_published", "precision_confirmed", "recall"):
         pairs = [(v[name]["numerator"], v[name]["denominator"]) for v in rows.values()]
         metric = ratio(sum(n for n, _ in pairs), sum(d for _, d in pairs))
-        rng = Random(42)
+        rng = Random(42)  # noqa: S311
         values = []
         for _ in range(10000):
             sample = rng.choices(pairs, k=len(pairs))

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import uuid
@@ -11,19 +12,24 @@ from fastapi import HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.app.billing.ledger import reserve_credits_for_run, settle_run_credits
 from backend.app.billing.entitlements import require_access
+from backend.app.billing.ledger import reserve_credits_for_run, settle_run_credits
 from backend.app.config import get_settings
-from backend.app.llm.allocation import Allocation
-from backend.app.llm.spending import SPEND_LOCK_ID, _cap_micros
-from backend.app.verification.service import has_current_authority
-from backend.app.db.models import AgentSession, Artifact, CreditLedgerEntry, DurableJob, Environment, Organization, Project, Run
-from backend.app.evidence.store import EvidenceStore, sign_run_manifest
-from backend.app.orchestrator.coordination import CoordinationMode
-from backend.app.security.apg_diagnostic import (
-    APG_PLAYGROUND_ADMISSION_KEY, APG_WIKI_ADMISSION_KEY, APG_WIKI_ENTRY, APG_WIKI_FAILED_RUN, configured_apg_stages,
+from backend.app.db.models import (
+    AgentSession,
+    Artifact,
+    CreditLedgerEntry,
+    DurableJob,
+    Environment,
+    Organization,
+    Project,
+    Run,
 )
-from backend.app.security.validation_scope import VALIDATION_ENGINES
+from backend.app.evidence.store import evidence_store, sign_run_manifest
+from backend.app.llm.allocation import Allocation, run_ceiling, workspace_cap
+from backend.app.llm.spending import SPEND_LOCK_ID, _cap_micros
+from backend.app.orchestrator.coordination import CoordinationMode
+from backend.app.verification.service import has_current_authority
 
 
 async def get_run_environment(
@@ -42,7 +48,7 @@ async def get_run_environment(
     if env.allowed_third_party_origins:
         raise HTTPException(status_code=403, detail="Third-party scope requires separate authorization.")
     settings = get_settings()
-    require_proof = env.mode != "observe" or (settings.app_env == "production" and not settings.live_validation_admission)
+    require_proof = env.mode != "observe" or (settings.app_env == "production")
     if require_proof and not await has_current_authority(db, env):
         raise HTTPException(status_code=403, detail="Current domain ownership verification required.")
     if env.mode in {"sandbox", "load"} and not env.is_sandbox_attested:
@@ -83,8 +89,8 @@ async def admit_funded_run(
 
     # Serialize admission and ledger changes for this workspace. At READ COMMITTED a
     # concurrent retry checks the request only after the original transaction commits.
-    locked_org = await db.scalar(select(Organization.id).where(Organization.id == org_id).with_for_update())
-    if locked_org is None:
+    processing = await db.scalar(select(Organization.model_processing).where(Organization.id == org_id).with_for_update())
+    if processing is None:
         raise HTTPException(status_code=404, detail="Workspace not found")
     run_id = uuid.uuid4()
     fingerprint = None
@@ -110,6 +116,9 @@ async def admit_funded_run(
         raise HTTPException(403, "Environment no longer in token scope.")
     if coordination != "legacy" and env.mode != "observe":
         raise HTTPException(status_code=422, detail="Follow-up coordination requires Observe mode.")
+    if not processing:
+        raise HTTPException(status_code=409, detail="Model processing is off for this workspace, and personas cannot work without it. "
+                                                    "An owner can turn it on in Settings. No credits reserved.")
     settings = get_settings()
     await require_access(db, org_id, agent_count, scheduled=schedule_id is not None)
     # Existing admissions remain retrievable while the tenant queue is saturated.
@@ -120,32 +129,6 @@ async def admit_funded_run(
     if len(active) >= settings.max_workspace_open_runs:
         raise HTTPException(status_code=429, detail="Workspace execution queue is full. No credits reserved.",
                             headers={"Retry-After": "30"})
-    if settings.validation_apg_profile and (
-        not settings.live_validation_admission or settings.validation_heldout_profile or env.mode != "observe"
-        or (env.base_url, agent_count) not in configured_apg_stages(settings)
-        or (settings.validation_apg_playground_workload and request_key != APG_PLAYGROUND_ADMISSION_KEY)
-        or concurrency != 1 or schedule_id is not None
-        or set(focus_areas or ()) != VALIDATION_ENGINES or env.allowed_third_party_origins
-        or baseline_run_id is not None
-    ):
-        raise HTTPException(status_code=422, detail="The run is outside the private APG diagnostic schedule.")
-    if settings.validation_apg_profile:
-        previous_runs = (await db.execute(select(Run.id, Run.status).join(
-            Environment, Run.environment_id == Environment.id
-        ).where(Run.org_id == org_id, Run.project_id == env.project_id, Run.agent_count == agent_count,
-                Environment.base_url == env.base_url).limit(2))).all()
-        if previous_runs:
-            # One newly authorized identity can follow the exact discovery-only failure.
-            authorized_stage = (
-                settings.validation_apg_wiki_workload and env.base_url == APG_WIKI_ENTRY
-                and request_key == APG_WIKI_ADMISSION_KEY
-                and previous_runs == [(uuid.UUID(APG_WIKI_FAILED_RUN), "failed")]
-                and not await db.scalar(select(AgentSession.id).where(
-                    AgentSession.run_id == uuid.UUID(APG_WIKI_FAILED_RUN), AgentSession.org_id == org_id,
-                ).limit(1))
-            )
-            if not authorized_stage:
-                raise HTTPException(status_code=409, detail="This sealed APG stage has already been admitted.")
     if coordination == "sonnet" and (settings.unified_intelligence or not settings.enable_orchestration_adviser):
         raise HTTPException(status_code=403, detail="The orchestration adviser is disabled.")
     if settings.unified_intelligence and env.mode == "observe":
@@ -158,8 +141,8 @@ async def admit_funded_run(
             raise HTTPException(status_code=404, detail="Baseline run not found")
 
     ceiling = 0
-    if settings.app_env == "production" and settings.unified_intelligence and not settings.live_validation_admission:
-        ceiling = min(agent_count * settings.inference_micros_per_credit, _cap_micros(settings.max_run_cost_usd))
+    if settings.unified_intelligence:
+        ceiling = run_ceiling(agent_count, _cap_micros(settings.max_run_cost_usd), settings.inference_micros_per_credit)
         try:
             Allocation(agent_count, ceiling)
         except ValueError as exc:
@@ -168,7 +151,7 @@ async def admit_funded_run(
         await db.execute(select(func.pg_advisory_xact_lock(SPEND_LOCK_ID)))
         if not await db.scalar(select(func.public.cl_can_commit(
             org_id, ceiling, _cap_micros(settings.max_experiment_budget_usd),
-            _cap_micros(settings.max_workspace_cost_usd),
+            await workspace_cap(db, org_id, _cap_micros(settings.max_workspace_cost_usd), settings.inference_micros_per_credit),
         ))):
             raise HTTPException(status_code=402, detail="Insufficient period headroom to protect every seat.")
 
@@ -207,12 +190,12 @@ async def release_run(db: AsyncSession, run: Run, *, status: str) -> None:
                 db, org_id=run.org_id, run_id=run.id, credits_reserved=run.credits_reserved, credits_consumed=0,
             )
     run.status = status
-    run.completed_at = datetime.now(UTC)
+    run.completed_at = finished = datetime.now(UTC)
     if interrupted:
-        await _recover_journey_checkpoints(db, run)
+        await _recover_journey_checkpoints(db, run, finished)
 
 
-async def _recover_journey_checkpoints(db: AsyncSession, run: Run) -> None:
+async def _recover_journey_checkpoints(db: AsyncSession, run: Run, finished: datetime) -> None:
     checkpoints = (await db.scalars(select(Artifact).where(
         Artifact.org_id == run.org_id, Artifact.run_id == run.id,
         Artifact.kind.in_(("journey_checkpoint_json", "discovery_failure_json")),
@@ -221,7 +204,7 @@ async def _recover_journey_checkpoints(db: AsyncSession, run: Run) -> None:
         AgentSession.org_id == run.org_id, AgentSession.run_id == run.id,
     ))).all()
     try:
-        store = EvidenceStore() if checkpoints else None
+        store = evidence_store() if checkpoints else None
     except OSError:
         store = None
     verified = []
@@ -229,7 +212,7 @@ async def _recover_journey_checkpoints(db: AsyncSession, run: Run) -> None:
         if store is None or artifact.storage_key != f"{run.org_id}/{run.id}/{artifact.sha256}":
             continue
         try:
-            valid = store.verify_bytes(artifact.storage_key, artifact.sha256)
+            valid = await asyncio.to_thread(store.verify_bytes, artifact.storage_key, artifact.sha256)
         except OSError:
             continue
         if valid:
@@ -241,7 +224,7 @@ async def _recover_journey_checkpoints(db: AsyncSession, run: Run) -> None:
                         "unavailable_checkpoints": sum(artifact.kind == "journey_checkpoint_json" for artifact in checkpoints)
                         - sum(artifact["kind"] == "journey_checkpoint_json" for artifact in verified)}
     if verified and not run.manifest_signature:
-        manifest = {"run_id": str(run.id), "org_id": str(run.org_id), "completed_at": run.completed_at.isoformat(),
+        manifest = {"run_id": str(run.id), "org_id": str(run.org_id), "completed_at": finished.isoformat(),
                     "partial": True, "artifacts": verified}
         run.manifest_json = manifest
         run.manifest_signature = sign_run_manifest(manifest)

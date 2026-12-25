@@ -17,17 +17,16 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.agent.runtime import AgentSessionOutcome, CandidateFinding
 from backend.app.appintel.explorer import DiscoveryResult
 from backend.app.config import get_settings
-from backend.app.security.keyring import envelope, select_key, unpack
 from backend.app.db.models import DurableJob, Run
-from backend.app.db.session import get_tenant_session
+from backend.app.db.session import database_now, get_tenant_session
 from backend.app.evidence.store import EvidenceStore, StoredArtifact
 from backend.app.personas.generator import GeneratedPersona
+from backend.app.security.keyring import envelope, select_key, unpack
 
 KEY = "observe_units_v1"
 MAX_BYTES = 4 * 1024 * 1024
@@ -122,7 +121,7 @@ class Claim:
         job = await db.get(DurableJob, self.job, with_for_update=True, populate_existing=True)
         if (not job or job.org_id != self.org or job.run_id != self.run or job.status != "running"
                 or job.job_type != "execute_run" or job.locked_by != self.worker or job.attempts != self.attempt
-                or not job.lease_expires_at or job.lease_expires_at <= await db.scalar(select(func.clock_timestamp()))):
+                or not job.lease_expires_at or job.lease_expires_at <= await database_now(db)):
             raise RuntimeError("Work unit lease has expired.")
         return job
 
@@ -151,6 +150,8 @@ def current_claim(org: uuid.UUID, run: uuid.UUID) -> Claim | None:
 
 @contextmanager
 def active_claim(job: DurableJob):
+    if job.run_id is None or job.locked_by is None:
+        raise ValueError("Only a claimed run can hold a lease.")
     token = _active.set(Claim(job.org_id, job.run_id, job.id, job.locked_by, job.attempts, job.payload_json.get(KEY)))
     try:
         yield

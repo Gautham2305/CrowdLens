@@ -1,0 +1,56 @@
+# promtool test rules deploy/monitoring/alerts_test.yml
+rule_files: [alerts.yml]
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    name: a healthy system raises nothing
+    input_series:
+      - {series: 'up{job="crowdlens-api"}', values: '1x30'}
+      - {series: 'crowdlens_measured_timestamp_seconds', values: '0+60x30'}
+      - {series: 'crowdlens_service_last_seen_seconds{service="worker"}', values: '10x30'}
+      - {series: 'crowdlens_queue_oldest_seconds', values: '45x30'}
+      - {series: 'crowdlens_service_last_seen_seconds{service="backup"}', values: '80000x30'}
+      - {series: 'crowdlens_change_log_age_seconds', values: '290x30'}
+      - {series: 'crowdlens_runs_last_hour{status="failed"}', values: '3x30'}
+      - {series: 'crowdlens_runs_last_hour{status="completed"}', values: '40x30'}
+      - {series: 'crowdlens_storage_up', values: '1x30'}
+      - {series: 'crowdlens_http_requests_total{status="200"}', values: '0+100x30'}
+      - {series: 'crowdlens_http_requests_total{status="500"}', values: '0+1x30'}
+    alert_rule_test:
+      - {eval_time: 20m, alertname: ServiceDown}
+      - {eval_time: 20m, alertname: FiguresStale}
+      - {eval_time: 20m, alertname: WorkerLost}
+      - {eval_time: 20m, alertname: QueueStalled}
+      - {eval_time: 20m, alertname: RunsFailing}
+      - {eval_time: 20m, alertname: InferenceOverrun}
+      - {eval_time: 20m, alertname: InferenceHoldAged}
+      - {eval_time: 20m, alertname: PaymentUnreconciled}
+      - {eval_time: 20m, alertname: EvidenceStorageDown}
+      - {eval_time: 20m, alertname: EvidenceErrors}
+      - {eval_time: 20m, alertname: ApiErrors}
+      - {eval_time: 20m, alertname: OpenCondition}
+      - {eval_time: 20m, alertname: BackupStale}
+      - {eval_time: 20m, alertname: ChangeLogNotSaved}
+  - interval: 1m
+    name: every fault raises its own alert
+    input_series:
+      - {series: 'up{job="crowdlens-api"}', values: '0x30'}
+      - {series: 'crowdlens_measured_timestamp_seconds', values: '0x30'}
+      - {series: 'crowdlens_service_last_seen_seconds{service="worker"}', values: '0+60x30'}
+      - {series: 'crowdlens_queue_oldest_seconds', values: '0+120x30'}
+      - {series: 'crowdlens_service_last_seen_seconds{service="backup"}', values: '100000x30'}
+      - {series: 'crowdlens_change_log_age_seconds', values: '3600x30'}
+      - {series: 'crowdlens_runs_last_hour{status="failed"}', values: '4x30'}
+      - {series: 'crowdlens_runs_last_hour{status="completed"}', values: '2x30'}
+      - {series: 'crowdlens_inference_attempts{status="overrun"}', values: '1x30'}
+      - {series: 'crowdlens_inference_oldest_hold_seconds', values: '7200x30'}
+      - {series: 'crowdlens_billing_oldest_pending_seconds', values: '7200x30'}
+      - {series: 'crowdlens_storage_up', values: '0x30'}
+      - {series: 'crowdlens_artifact_errors_total{reason="mismatch"}', values: '0+1x30'}
+      - {series: 'crowdlens_http_requests_total{status="200"}', values: '0+100x30'}
+      - {series: 'crowdlens_http_requests_total{status="500"}', values: '0+20x30'}
+      - {series: 'crowdlens_alerts_open{code="ledger_mismatch"}', values: '1x30'}
+    promql_expr_test:
+      - expr: count(count by (alertname) (ALERTS{alertstate="firing"}))
+        eval_time: 20m
+        exp_samples: [{labels: '{}', value: 14}]

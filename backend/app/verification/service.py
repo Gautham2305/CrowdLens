@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import re
 import secrets
 import uuid
@@ -16,21 +17,40 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.config import get_settings
 from backend.app.db.models import DomainVerification, Environment, LoadAuthorization
-from backend.app.security.http_client import pinned_http_client
+from backend.app.security.http_client import pinned_http_client, read_limited
 from backend.app.security.ssrf import SSRFBlockedError
+
+PROOF_LIFETIME = timedelta(days=30)
+LOAD_PROOF_LIFETIME = timedelta(hours=24)
 
 
 async def has_current_authority(db: AsyncSession, env: Environment) -> bool:
+    return await current_proof(db, env) is not None
+
+
+async def current_proof(db: AsyncSession, env: Environment) -> DomainVerification | None:
+    """The newest ownership proof that still counts for this exact host."""
     if not env.is_verified or env.origin_host != normalize_target_host(env.base_url):
-        return False
+        return None
     now = datetime.now(UTC)
-    proof = await db.scalar(select(DomainVerification.id).where(
+    return await db.scalar(select(DomainVerification).where(
         DomainVerification.org_id == env.org_id, DomainVerification.environment_id == env.id,
         DomainVerification.target_host == env.origin_host, DomainVerification.status == "verified",
         DomainVerification.method.in_(("dns_txt", "well_known")),
-        DomainVerification.verified_at > now - timedelta(days=30), DomainVerification.verified_at <= now,
-    ).limit(1))
-    return proof is not None
+        DomainVerification.verified_at > now - PROOF_LIFETIME, DomainVerification.verified_at <= now,
+    ).order_by(DomainVerification.verified_at.desc()).limit(1))
+
+
+async def has_fresh_authority(db: AsyncSession, env: Environment) -> bool:
+    """Load can hurt a site, so an older proof is looked up again. A domain may have a new owner within its 30 days."""
+    proof = await current_proof(db, env)
+    if proof is None or proof.verified_at is None:
+        return False
+    if proof.verified_at > datetime.now(UTC) - LOAD_PROOF_LIFETIME:
+        return True
+    if proof.method == "dns_txt":
+        return (await verify_domain_dns_txt(proof.target_host, proof.token))[0]
+    return (await verify_domain_well_known(env.base_url, proof.token))[0]
 
 
 def generate_verification_token() -> str:
@@ -64,7 +84,7 @@ async def verify_domain_well_known(base_url: str, expected_token: str) -> tuple[
     check_url = f"{parsed.scheme}://{parsed.netloc}/.well-known/crowdlens-verification.txt"
     try:
         async with pinned_http_client(check_url, request_timeout=8.0) as client:
-            resp = await client.get(check_url)
+            resp = await read_limited(client, check_url, 4096)
         if resp.status_code == 200 and resp.text.strip() == expected_token:
             return True, f"Verified file at {check_url}"
         return False, f"Expected token not found at {check_url} (HTTP {resp.status_code})"
@@ -77,14 +97,14 @@ async def verify_domain_well_known(base_url: str, expected_token: str) -> tuple[
 async def verify_domain_meta_tag(base_url: str, expected_token: str) -> tuple[bool, str]:
     try:
         async with pinned_http_client(base_url, request_timeout=8.0) as client:
-            resp = await client.get(base_url)
+            resp = await read_limited(client, base_url)
         if resp.status_code == 200:
             pattern = re.compile(
-                rf'<meta[^>]+name=["\']crowdlens-verification["\'][^>]+content=["\'][^"\']*{re.escape(expected_token)}',
+                rf'<meta[^<>]+name=["\']crowdlens-verification["\'][^<>]+content=["\'][^"\']*{re.escape(expected_token)}',
                 re.IGNORECASE,
             )
             pattern_rev = re.compile(
-                rf'<meta[^>]+content=["\'][^"\']*{re.escape(expected_token)}[^"\']*["\'][^>]+name=["\']crowdlens-verification["\']',
+                rf'<meta[^<>]+content=["\'][^"\']*{re.escape(expected_token)}[^"\']*["\'][^<>]+name=["\']crowdlens-verification["\']',
                 re.IGNORECASE,
             )
             if pattern.search(resp.text) or pattern_rev.search(resp.text):
@@ -106,11 +126,10 @@ def sign_load_authorization(
     window_start: datetime,
     window_end: datetime,
 ) -> str:
-    secret = get_settings().manifest_signing_key.encode("utf-8")
-    msg = (
-        f"{org_id}|{environment_id}|{owner_name}|{max_vus}|{max_duration_seconds}|"
-        f"{window_start.isoformat()}|{window_end.isoformat()}"
-    ).encode()
+    # A key of its own, derived from the stored secret: the key that signs evidence cannot make or check a permission.
+    secret = hmac.new(get_settings().manifest_signing_key.encode(), b"crowdlens load permission v2", hashlib.sha256).digest()
+    msg = json.dumps([str(org_id), str(environment_id), owner_name, max_vus, max_duration_seconds,
+                      window_start.isoformat(), window_end.isoformat()]).encode()
     return hmac.new(secret, msg, hashlib.sha256).hexdigest()
 
 

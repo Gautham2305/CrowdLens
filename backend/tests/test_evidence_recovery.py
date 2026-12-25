@@ -4,7 +4,6 @@ import json
 import shutil
 
 import pytest
-
 from backend.app.config import get_settings
 from backend.app.evidence.store import EvidenceStore, sign_run_manifest, verify_run_manifest
 from backend.app.security.redactor import redact_session_memory, redact_text

@@ -2,79 +2,46 @@
 
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
-import { BrandMark } from "@/components/AppShell";
+import { BrandMark } from "@/components/BrandMark";
+import { Button, Notice, Outcome, Panel } from "@/components/ui";
 import { apiFetch } from "@/lib/api";
-
-interface ProviderStatus {
-  google_configured: boolean;
-  whop_oauth_configured: boolean;
-  test_session_enabled: boolean;
-}
+import { useAction, useResource } from "@/lib/hooks";
 
 export default function LoginPage() {
-  const [status, setStatus] = useState<ProviderStatus | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const providers = useResource<{ google_configured: boolean }>("/api/auth/providers");
+  const [failed, setFailed] = useState(false);
+  const action = useAction();
 
   useEffect(() => {
-    apiFetch<ProviderStatus>("/api/auth/providers")
-      .then(setStatus)
-      .catch(() => setStatus(null));
+    document.title = "Sign in · CrowdLens";
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- the address is known only in the browser
+    setFailed(new URLSearchParams(window.location.search).has("error"));
   }, []);
 
-  const startGoogle = async () => {
-    setError(null);
-    setBusy(true);
-    try {
-      const res = await apiFetch<{ authorize_url: string }>("/api/auth/google/start?redirect_to=/dashboard");
-      window.location.href = res.authorize_url;
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not initiate Google sign-in.");
-      setBusy(false);
-    }
-  };
+  const start = () => action.run("google", async () => {
+    // The server accepts only a path of this site as the place to return to.
+    const next = new URLSearchParams(window.location.search).get("next") || "/dashboard";
+    const { authorize_url: url } = await apiFetch<{ authorize_url: string }>(`/api/auth/google/start?redirect_to=${encodeURIComponent(next)}`);
+    window.location.assign(url);
+  });
 
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center bg-[var(--bg-canvas)] px-4 text-[var(--text-primary)]">
-      <div className="obs-panel w-full max-w-md p-7">
-        <Link href="/" className="inline-block no-underline">
-          <BrandMark />
-        </Link>
+    <main className="flex min-h-screen items-center justify-center bg-[var(--bg-canvas)] px-4 text-[var(--text-primary)]">
+      <Panel className="w-full max-w-md">
+        <Link href="/" className="inline-block"><BrandMark /></Link>
         <h1 className="mt-6 text-2xl font-semibold">Sign in to CrowdLens</h1>
-        <p className="mt-2 text-sm text-[var(--text-secondary)]">
-          Use your Google account to manage verified environments, autonomous 20-agent simulations,
-          and Whop subscriptions.
+        <p className="mb-6 mt-2 text-sm text-[var(--text-secondary)]">Your first sign-in creates your workspace.</p>
+        {failed && !action.error && <Notice tone="bad" className="mb-4">The sign-in did not finish. Try again.</Notice>}
+        <Button variant="primary" className="w-full" busy={!!action.busy} disabled={providers.data?.google_configured === false} onClick={start}>
+          {action.busy ? "Opening Google…" : "Continue with Google"}
+        </Button>
+        {providers.data?.google_configured === false && <Notice tone="warn" className="mt-3">Sign-in is not set up on this server.</Notice>}
+        <Outcome of={action} />
+        <p className="mt-6 border-t border-[var(--border-subtle)] pt-4 text-xs text-[var(--text-muted)]">
+          Did you buy on Whop? Sign in here first, then link your Whop account under Billing and credits. By signing in you accept
+          the <Link className="link" href="/legal/terms">terms</Link> and the <Link className="link" href="/legal/privacy">privacy policy</Link>.
         </p>
-
-        <button
-          type="button"
-          onClick={startGoogle}
-          disabled={busy}
-          className="mt-6 flex w-full items-center justify-center gap-2.5 rounded bg-[var(--accent)] px-4 py-2.5 text-sm font-medium text-[var(--accent-foreground)] hover:bg-[var(--accent-hover)] disabled:opacity-60"
-        >
-          <span>{busy ? "Redirecting to Google..." : "Continue with Google"}</span>
-        </button>
-
-        {status && !status.google_configured && (
-          <div className="mt-4 rounded border border-[var(--prov-observed)] bg-[var(--bg-elevated)] p-3 text-xs text-[var(--text-secondary)]">
-            <strong className="text-[var(--text-primary)]">Local OAuth setup required:</strong>{" "}
-            Configure <code className="font-mono">GOOGLE_CLIENT_ID</code> and{" "}
-            <code className="font-mono">GOOGLE_CLIENT_SECRET</code> in <code className="font-mono">.env</code>{" "}
-            with callback <code className="font-mono">http://localhost:3000/api/auth/google/callback</code>.
-          </div>
-        )}
-
-        {error && (
-          <p role="alert" className="mt-3 text-xs text-[var(--prov-reproduced)]">
-            {error}
-          </p>
-        )}
-
-        <div className="mt-6 border-t border-[var(--border-subtle)] pt-4 text-xs text-[var(--text-muted)]">
-          Launching from Whop Marketplace? Sign in with Google once, then link your Whop account
-          under <Link href="/settings/billing" className="underline">Billing &amp; credits</Link>.
-        </div>
-      </div>
-    </div>
+      </Panel>
+    </main>
   );
 }

@@ -1,7 +1,8 @@
 """Held-out usability cases. Nothing from this module is sent to the policy model."""
 
-from backend.evals.usability_fixtures import Control as C, Scenario, Screen as S
-
+from backend.evals.usability_fixtures import Control as C
+from backend.evals.usability_fixtures import Scenario
+from backend.evals.usability_fixtures import Screen as S
 
 HELDOUT = (
     Scenario("commerce-control", "https://juniper-lab.test",

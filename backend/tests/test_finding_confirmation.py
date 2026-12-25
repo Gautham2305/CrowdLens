@@ -3,8 +3,7 @@ import xml.etree.ElementTree as ET
 
 from backend.app.evidence.confirmation import VERIFICATION_KEY, evidence_status, published_provenance
 from backend.app.reporting.exporters import generate_junit_xml, generate_sarif_report
-from backend.app.security.validation_scope import validation_request_allowed
-from backend.evals.final_live import finances, score_site
+from backend.evals.final_live import score_site
 
 
 def test_archive_claims_and_unlinked_proofs_are_never_confirmed():
@@ -26,19 +25,6 @@ def test_archive_claims_and_unlinked_proofs_are_never_confirmed():
     assert ET.fromstring(generate_junit_xml("verified", [finding])).attrib["failures"] == "1"
     finding["metrics"]["route_check"] = "already_current"
     assert ET.fromstring(generate_junit_xml("contradicted", [finding])).attrib["failures"] == "0"
-
-
-def test_validation_scopes_and_exact_financial_envelopes():
-    assert validation_request_allowed("https://automationexercise.com/product_details/1", "GET", "document")
-    assert validation_request_allowed("https://books.toscrape.com/static/main.css", "GET", "stylesheet")
-    assert not validation_request_allowed("https://automationexercise.com/add_to_cart/1", "GET", "document")
-    assert not validation_request_allowed("https://automationexercise.com/products?add=1", "GET", "document")
-    assert not validation_request_allowed("https://automationexercise.com/product_details/1", "POST", "document")
-    assert not validation_request_allowed("https://example.test/product_details/1", "GET", "document")
-    plan = finances(175713)
-    assert plan["no_cache_combined_local_bound_micros"] == 15092553
-    assert plan["conservative_combined_local_bound_micros"] == 27259553
-    assert plan["paid_dispatch_authorized"] is False
 
 
 def test_scoring_requires_changed_action_and_exact_frozen_browser_evidence():

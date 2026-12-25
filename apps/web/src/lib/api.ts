@@ -1,19 +1,3 @@
-export interface AuthMe {
-  user: { id: string; email: string; name: string; avatar_url: string | null; role: string };
-  organization: {
-    id: string;
-    name: string;
-    slug: string;
-    plan_slug: string;
-    credit_balance: number;
-    spendable_credits?: number;
-    dispute_hold?: boolean;
-    reserved_credits: number;
-    retention_days: number;
-  };
-  membership_role: string;
-}
-
 export class ApiError extends Error {
   status: number;
   constructor(status: number, message: string) {
@@ -23,16 +7,22 @@ export class ApiError extends Error {
 }
 
 export async function apiFetch<T = unknown>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
-    ...init,
-    credentials: "include",
-    headers: {
-      ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
-      ...(init?.headers || {}),
-    },
-  });
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      ...init,
+      credentials: "include",
+      headers: {
+        ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
+        ...(init?.headers || {}),
+      },
+    });
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") throw error;
+    throw new ApiError(0, "The server could not be reached. Check your connection and try again.");
+  }
   if (!res.ok) {
-    let msg = `Request failed (${res.status})`;
+    let msg = res.status >= 500 ? "Something went wrong on our side. Try again in a moment." : `Request failed (${res.status})`;
     try {
       const data = await res.json();
       const reason = data.detail ?? data.message;
@@ -46,3 +36,9 @@ export async function apiFetch<T = unknown>(path: string, init?: RequestInit): P
   const text = await res.text();
   return text ? (JSON.parse(text) as T) : ({} as T);
 }
+
+export const post = <T = unknown>(path: string, body?: unknown) =>
+  apiFetch<T>(path, { method: "POST", body: body === undefined ? undefined : JSON.stringify(body) });
+
+export const messageOf = (error: unknown) =>
+  error instanceof Error && error.message ? error.message : "Something went wrong. Try again.";

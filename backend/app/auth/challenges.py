@@ -11,7 +11,7 @@ from fastapi import HTTPException
 from sqlalchemy import delete
 
 from backend.app.db.models import OAuthChallenge
-from backend.app.db.session import get_admin_session
+from backend.app.db.session import get_service_session
 
 CHALLENGE_AGE_SECONDS = 600
 
@@ -26,7 +26,7 @@ async def issue_oauth_challenge(
 ) -> tuple[str, str]:
     state, nonce = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
     now = datetime.now(UTC)
-    async with get_admin_session() as db:
+    async with get_service_session("auth") as db:
         await db.execute(delete(OAuthChallenge).where(OAuthChallenge.expires_at <= now))
         db.add(OAuthChallenge(
             state_digest=_digest(state), browser_digest=_digest(nonce), flow=flow,
@@ -42,7 +42,7 @@ async def consume_oauth_challenge(
 ) -> OAuthChallenge:
     if nonce is None or len(state) > 128 or len(nonce) > 128:
         raise HTTPException(status_code=400, detail="Missing or invalid OAuth browser challenge.")
-    async with get_admin_session() as db:
+    async with get_service_session("auth") as db:
         claim = (await db.execute(delete(OAuthChallenge).where(
             OAuthChallenge.state_digest == _digest(state), OAuthChallenge.browser_digest == _digest(nonce),
             OAuthChallenge.flow == flow, OAuthChallenge.expires_at > datetime.now(UTC),

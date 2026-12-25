@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
@@ -13,21 +14,31 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from sqlalchemy import func, select, text
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from sqlalchemy import select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from backend.app.api.admin_routes import router as admin_router
 from backend.app.api.auth_routes import router as auth_router
 from backend.app.api.billing_routes import router as billing_router
+from backend.app.api.limits import RequestLimits
 from backend.app.api.projects_routes import router as projects_router
 from backend.app.api.runs_routes import router as runs_router
+from backend.app.api.team_routes import router as team_router
 from backend.app.auth.service import SESSION_COOKIE_NAME
-from backend.app.browser.pool import get_browser_pool
 from backend.app.billing.entitlements import require_access
+from backend.app.browser.pool import get_browser_pool
 from backend.app.config import get_settings
 from backend.app.db.models import DurableJob, ScheduledRun
-from backend.app.db.session import UnsafeDatabaseRole, get_app_engine, get_tenant_session
-from backend.app.inbox.service import get_inbox_service
+from backend.app.db.session import (
+    UnsafeDatabaseRole,
+    database_now,
+    get_app_engine,
+    get_service_session,
+    get_tenant_session,
+)
+from backend.app.evidence.store import evidence_store
+from backend.app.orchestrator import customer_jobs
 from backend.app.orchestrator.admission import (
     admit_funded_run,
     get_run_environment,
@@ -35,10 +46,22 @@ from backend.app.orchestrator.admission import (
     lock_job_run,
     release_run,
 )
+from backend.app.orchestrator.changes import changes
+from backend.app.orchestrator.maintenance import run_forever
 from backend.app.orchestrator.queue import get_job_queue
+from backend.app.orchestrator.recovery import KEY as UNITS_KEY
+from backend.app.orchestrator.recovery import active_claim
 from backend.app.orchestrator.runner import execute_full_run
-from backend.app.orchestrator.recovery import KEY as UNITS_KEY, active_claim
 from backend.app.security.egress_proxy import get_global_egress_proxy
+from backend.app.telemetry import RequestMetrics, configure_logging, metrics_allowed
+from backend.app.verification.service import has_current_authority
+
+logger = logging.getLogger("crowdlens")
+
+
+async def _service_ready(name: Any) -> None:
+    async with get_service_session(name) as db:
+        await db.execute(text("SELECT 1"))
 
 
 async def _handle_execute_run(job: DurableJob) -> None:
@@ -48,7 +71,7 @@ async def _handle_execute_run(job: DurableJob) -> None:
             current is None or current.job_type != "execute_run" or current.status != "running"
             or current.locked_by != job.locked_by or not current.locked_by or current.attempts != job.attempts
             or current.org_id != job.org_id or current.run_id != job.run_id
-            or current.lease_expires_at is None or current.lease_expires_at <= await db.scalar(select(func.clock_timestamp()))
+            or current.lease_expires_at is None or current.lease_expires_at <= await database_now(db)
         ):
             return
         run = await lock_job_run(db, current)
@@ -73,6 +96,7 @@ async def _handle_execute_run(job: DurableJob) -> None:
             if coordination not in ("legacy", "deterministic", "sonnet") or (coordination != "legacy" and env.mode != "observe"):
                 raise HTTPException(status_code=409, detail="The job coordination mode is no longer eligible.")
             settings = get_settings()
+            verified = await has_current_authority(db, env)
             if coordination == "sonnet" and (settings.unified_intelligence or not settings.enable_orchestration_adviser):
                 raise HTTPException(status_code=403, detail="The orchestration adviser is disabled.")
             if settings.unified_intelligence and env.mode == "observe":
@@ -84,15 +108,14 @@ async def _handle_execute_run(job: DurableJob) -> None:
             current.lease_expires_at = None
             run.cancel_requested = True
             await release_run(db, run, status="failed")
+            run.summary_json = {**(run.summary_json or {}), "stopped_reason": str(exc.detail)}
             return
         run.status = "running"
         if not resume:
             run.started_at = datetime.now(UTC)
         run_id = run.id
-    from backend.app.browser.capabilities import approved_reads, authorized_reads
-    grants = (approved_reads(env.base_url, env.observe_read_paths)
-              if run.mode == "observe" and settings.app_env == "production"
-              and not settings.live_validation_admission else None)
+    from backend.app.browser.capabilities import authorized_reads, run_scope
+    grants = run_scope(env, verified=verified)
     with active_claim(current), authorized_reads(grants):
         if coordination == "legacy":
             await execute_full_run(run_id, org_id=job.org_id)
@@ -108,7 +131,7 @@ async def _handle_scheduled_trigger(job: DurableJob) -> None:
             current is None or current.job_type != "trigger_scheduled_run" or current.status != "running"
             or not current.locked_by or current.locked_by != job.locked_by or current.attempts != job.attempts
             or current.org_id != job.org_id or current.payload_json.get("scheduled_run_id") != str(sched_id)
-            or current.lease_expires_at is None or current.lease_expires_at <= await db.scalar(select(func.clock_timestamp()))
+            or current.lease_expires_at is None or current.lease_expires_at <= await database_now(db)
         ):
             return
         sched = await db.scalar(select(ScheduledRun).where(
@@ -134,20 +157,28 @@ async def _handle_scheduled_trigger(job: DurableJob) -> None:
 @contextlib.asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
-    settings.validate_production_readiness()
-    if settings.service_role == "worker":
-        raise RuntimeError("The worker uses its dedicated entry point.")
-    await get_global_egress_proxy()
     if settings.app_env != "test":
-        get_inbox_service().start_smtp()
+        configure_logging("api")
+    settings.validate_production_readiness()
+    logger.info("CrowdLens API configuration %s", settings.fingerprint())
+    if settings.service_role in {"worker", "maintenance"}:
+        raise RuntimeError("This service role uses its dedicated entry point.")
+    await get_global_egress_proxy()
+    halt, upkeep = asyncio.Event(), None
     q = get_job_queue()
     q.register_handler("execute_run", _handle_execute_run)
     q.register_handler("trigger_scheduled_run", _handle_scheduled_trigger)
+    for name, handler in customer_jobs.HANDLERS.items():
+        q.register_handler(name, handler)
     if settings.app_env != "test" and settings.service_role == "all":
         q.start_background()
+        upkeep = asyncio.create_task(run_forever(halt))
     yield
+    halt.set()
+    if upkeep:
+        await upkeep
     await q.stop_background()
-    get_inbox_service().stop_smtp()
+    await changes.stop()
     await get_browser_pool().shutdown()
     proxy = await get_global_egress_proxy()
     await proxy.stop()
@@ -172,6 +203,9 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    # Added first, so it runs inside the layer below and every refusal carries the security headers too.
+    app.add_middleware(RequestLimits)
 
     @app.middleware("http")
     async def _security_headers(request: Request, call_next: Any) -> Response:
@@ -199,11 +233,13 @@ def create_app() -> FastAPI:
         resp.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         return resp
 
+    app.add_middleware(RequestMetrics)
     app.include_router(auth_router)
     app.include_router(projects_router)
     app.include_router(billing_router)
     app.include_router(runs_router)
     app.include_router(admin_router)
+    app.include_router(team_router)
 
     @app.get("/readyz")
     async def ready() -> Response:
@@ -223,9 +259,18 @@ def create_app() -> FastAPI:
                         "SELECT has_function_privilege(current_user,'public.cl_logout(text,boolean)','EXECUTE')"
                     )):
                         return Response(status_code=503)
+                if settings.app_env == "production":
+                    await asyncio.gather(*(_service_ready(name) for name in ("auth", "billing", "platform")))
+                await asyncio.to_thread(evidence_store().probe)
         except (SQLAlchemyError, OSError, TimeoutError, UnsafeDatabaseRole):
             return Response(status_code=503)
         return Response(status_code=204)
+
+    @app.get("/metrics", include_in_schema=False)
+    async def metrics(request: Request) -> Response:
+        if not metrics_allowed(request.headers.get("authorization")):
+            return Response(status_code=404)
+        return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
     @app.get("/livez")
     async def live() -> Response:

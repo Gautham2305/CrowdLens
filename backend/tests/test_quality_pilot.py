@@ -4,7 +4,6 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-
 from backend.app.llm.pricing import RequestEstimate, rates_for
 from backend.app.perception.serializer import render_inference_layout
 from backend.evals.intelligence_pilot import PilotStop

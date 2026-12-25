@@ -14,7 +14,7 @@ from PIL import Image, ImageDraw
 from playwright.async_api import Error as BrowserError
 from playwright.async_api import Page
 
-from backend.app.security.redactor import mask_screenshot_boxes, redact_text
+from backend.app.security.redactor import mask_screenshot_boxes, observed_secrets, redact_text
 
 PROMPT_INJECTION_PATTERNS = [
     re.compile(r"ignore\s+(?:all\s+)?previous\s+instructions", re.IGNORECASE),
@@ -29,6 +29,13 @@ LOCAL_CONTROL_JS = """el => !el.closest('form,a,[contenteditable],[inert],[aria-
     !el.matches(':disabled,[form],[formaction],[type=submit],[type=reset],[download]') &&
     (el.matches('details > summary:first-of-type') ||
      el.matches('button[type=button],button:not([type]),[role=button],[role=menuitem],[role=tab],[role=option],[role=combobox]'))"""
+
+# Any control a visitor could press. The request boundary decides what pressing it may do.
+PRESSABLE_JS = """el => !el.closest('[contenteditable],[inert],[aria-disabled=true]') && !el.matches(':disabled,[download]') &&
+    !el.closest('form')?.querySelector('input[type=password],[autocomplete^=cc-]') &&
+    (el.matches('button,summary,input[type=button],input[type=submit],input[type=checkbox],input[type=radio]') ||
+     el.matches('[role=button],[role=menuitem],[role=tab],[role=option],[role=switch],[role=checkbox],[role=radio]') &&
+     !el.matches('a[href]:not([href^="#"]):not([href^="javascript:"])'))"""
 
 EXTRACT_ELEMENTS_JS = """
 (pendingSelector) => {
@@ -112,6 +119,17 @@ EXTRACT_ELEMENTS_JS = """
 
   const elements = [];
   const sensitiveBoxes = [];
+  const personalValues = [];
+  const personal = [['name', /(^|[ -])(name|given-name|family-name|additional-name|nickname)$/, /(first|last|full|given|family|sur|middle)[-_ ]?name/i],
+    ['contact', /(email|tel[a-z-]*|street-address|address-line\\d|postal-code|bday[a-z-]*)$/, /e-?mail|phone|mobile|address|post(al)?[-_ ]?code|birth|\\bdob\\b|passport|ssn/i]];
+  for (const field of document.querySelectorAll('input:not([type=hidden],[type=password],[type=checkbox],[type=radio],[type=submit],[type=button],[type=image],[type=file],[type=range],[type=color]),textarea')) {
+    if (!field.value) continue;
+    // A value in a field belongs to whoever typed it, so the picture never keeps one.
+    const rect = field.getBoundingClientRect();
+    sensitiveBoxes.push([Math.round(rect.x), Math.round(rect.y), Math.round(rect.width), Math.round(rect.height)]);
+    const kind = personal.find(([, auto, named]) => auto.test((field.autocomplete || '').toLowerCase()) || named.test(`${field.name} ${field.id}`));
+    if (kind) personalValues.push([kind[0], field.value.slice(0, 200)]);
+  }
   let idx = 1;
   document.querySelectorAll(interactiveSelector).forEach((el) => {
     if (!isVisible(el)) return;
@@ -143,6 +161,7 @@ EXTRACT_ELEMENTS_JS = """
       panel_text: panelVisible ? (panel.innerText || '').trim().slice(0, 1200) : '',
       panel_has_table: panelVisible && (panel.matches('table,[role=table]') || [...panel.querySelectorAll('table,[role=table]')].some(isVisible)),
       panel_control: !isSensitive && (""" + LOCAL_CONTROL_JS + """)(el),
+      pressable: !isSensitive && (""" + PRESSABLE_JS + """)(el),
       type: typeAttr,
       href: el.getAttribute('href') || '',
       test_id: el.getAttribute('data-testid') || '',
@@ -223,10 +242,26 @@ EXTRACT_ELEMENTS_JS = """
     url: window.location.href,
     elements,
     sensitive_boxes: sensitiveBoxes,
+    personal_values: personalValues.slice(0, 40),
     text_blocks: textBlocks.slice(0, 60),
     viewport_blocks: textBlocks.filter(b => b.viewport).slice(0, 35),
     scroll: [Math.round(scrollY), innerHeight, document.documentElement.scrollHeight],
     hidden_texts: hiddenInjectionTexts.slice(0, 10),
+    page_tokens: (() => {
+      const named = /csrf|xsrf|token|nonce|auth|session|secret|jwt/i, found = [];
+      for (const el of document.querySelectorAll('input[type=hidden],meta[name][content]')) {
+        const name = el.name || el.id || '';
+        if (named.test(name)) found.push([name, (el.value ?? el.content ?? '').slice(0, 4096)]);
+      }
+      for (const kind of ['localStorage', 'sessionStorage']) {
+        try {
+          for (const [name, value] of Object.entries(window[kind])) {
+            if (named.test(name)) found.push([name, String(value).slice(0, 4096)]);
+          }
+        } catch { /* Storage is unavailable in an opaque origin. */ }
+      }
+      return found.slice(0, 60);
+    })(),
     headings,
     viewport_headings: viewportHeadings,
     content_sections: contentSections,
@@ -260,6 +295,7 @@ class InteractiveElement:
     landmark: str = ""
     focused: bool = False
     panel_control: bool = False
+    pressable: bool = False
     panel_visible: bool = False
     panel_text: str = ""
     panel_has_table: bool = False
@@ -322,7 +358,7 @@ def render_inference_layout(elements: list[InteractiveElement], *, width: int, h
             if source:
                 area = (int(x / scale * source.width / width), int(y / scale * source.height / height),
                         int((right + 1) / scale * source.width / width), int((bottom + 1) / scale * source.height / height))
-                tone = source.crop(area).resize((1, 1), Image.Resampling.BOX).getpixel((0, 0)) // 64
+                tone = source.crop(area).resize((1, 1), Image.Resampling.BOX).tobytes()[0] // 64
                 fill = ("#999999", "#bbbbbb", "#dddddd", "#ffffff")[tone]
             draw.rectangle((x, y, right, bottom), fill=fill, outline="#1e3a5f")
             draw.text((x + 2, y + 1), str(element.index), fill="#111827")
@@ -380,13 +416,17 @@ async def capture_observation(
 ) -> PageObservation:
     """Capture DOM, AX-tree, Set-of-Mark screenshot, and apply mechanical persona filters."""
     raw = await page.evaluate(EXTRACT_ELEMENTS_JS, PENDING_UPDATE_SELECTOR)
+    for name, value in raw.get("page_tokens", []):
+        observed_secrets().add(name, value)
+    for kind, value in raw.get("personal_values", []):
+        observed_secrets().add_personal(kind, value)
     elements = [InteractiveElement(**e) for e in raw["elements"]]
     for element in elements:
         element.name = redact_text(element.name, extra_secrets)
     headings = [redact_text(h, extra_secrets) for h in raw["headings"]]
     sig = compute_structural_signature(raw["url"], elements, headings)
 
-    # Detect prompt-injection payloads hidden or visible in target page
+    # Text that no visitor can see but that addresses an AI agent. Visible text may simply write about such orders.
     injections: list[str] = []
     for hidden in raw.get("hidden_texts", []):
         for pat in PROMPT_INJECTION_PATTERNS:
@@ -398,9 +438,6 @@ async def capture_observation(
     filtered_lines: list[str] = []
     for block in raw.get("text_blocks", []):
         txt = redact_text(block["text"], extra_secrets)
-        for pat in PROMPT_INJECTION_PATTERNS:
-            if pat.search(txt) and txt not in injections:
-                injections.append(txt[:240])
         if reading_mode == "scan" and block["tag"] in {"p", "div", "li"}:
             words = txt.split()
             if len(words) > 12:

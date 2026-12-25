@@ -24,7 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.auth import run_grant
 from backend.app.config import get_settings
 from backend.app.db.models import AuditLog, Membership, Organization, User, UserSession, WhopAccountLink
-from backend.app.db.session import bind_session_tenant, get_admin_session
+from backend.app.db.session import bind_session_tenant, get_service_session
 
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"  # noqa: S105
@@ -140,7 +140,7 @@ async def upsert_google_user_and_create_session(
         google_sub is not None and (not google_sub or google_sub != google_sub.strip() or not google_sub.isprintable())
     ):
         raise HTTPException(status_code=403, detail="A stable provider identity is required.")
-    async with get_admin_session() as db:
+    async with get_service_session("auth") as db:
         user: User | None = None
         if google_sub:
             res = await db.execute(select(User).where(User.google_sub == google_sub))
@@ -171,7 +171,6 @@ async def upsert_google_user_and_create_session(
                 name=f"{user.name}'s Workspace",
                 slug=f"{slug_base}-{secrets.token_hex(3)}",
                 plan_slug="instant_audit",
-                credit_balance=20 if settings.app_env == "test" else 0,
                 owner_user_id=user.id,
             )
             db.add(org)
@@ -184,8 +183,13 @@ async def upsert_google_user_and_create_session(
             user.role = "admin" if is_admin else "user"
             user.last_login_at = datetime.now(UTC)
 
-            m_res = await db.execute(select(Membership).where(Membership.user_id == user.id))
-            membership = m_res.scalars().first()
+            # Return to the workspace that the person used last. After that, prefer their own.
+            last = await db.scalar(select(UserSession.active_org_id).where(UserSession.user_id == user.id)
+                                   .order_by(UserSession.created_at.desc()).limit(1))
+            membership = await db.scalar(select(Membership).join(Organization, Organization.id == Membership.org_id)
+                .where(Membership.user_id == user.id).order_by(
+                    (Organization.status == "active").desc(), (Membership.org_id == last).desc().nulls_last(),
+                    (Membership.role == "owner").desc(), Membership.created_at, Membership.id).limit(1))
             if membership is None:
                 org = Organization(
                     name=f"{user.name}'s Workspace",
@@ -199,6 +203,8 @@ async def upsert_google_user_and_create_session(
             else:
                 o_res = await db.execute(select(Organization).where(Organization.id == membership.org_id))
                 org = o_res.scalar_one()
+                if org.status != "active":
+                    raise HTTPException(status_code=403, detail="This workspace is being closed. Try again after erasure ends.")
 
         raw_token = _record_login(db, user, org, "google" if google_sub else "test_harness", user_agent, ip_address)
         return user, org, raw_token
@@ -224,13 +230,13 @@ def _record_login(
 async def start_linked_whop_session(
     whop_user_id: str, *, user_agent: str | None, ip_address: str | None,
 ) -> tuple[User, Organization, str]:
-    async with get_admin_session() as db:
+    async with get_service_session("auth") as db:
         matches = (await db.execute(select(User, Organization)
             .select_from(WhopAccountLink)
             .join(User, User.id == WhopAccountLink.user_id)
             .join(Organization, Organization.id == WhopAccountLink.org_id)
             .join(Membership, (Membership.user_id == User.id) & (Membership.org_id == Organization.id))
-            .where(WhopAccountLink.whop_user_id == whop_user_id, User.is_active.is_(True)).limit(2))).all()
+            .where(WhopAccountLink.whop_user_id == whop_user_id, User.is_active.is_(True), Organization.status == "active").limit(2))).all()
         if len(matches) != 1:
             raise HTTPException(status_code=403, detail="Link the Whop identity from an active workspace first.")
         user, org = matches[0]
@@ -300,17 +306,13 @@ async def get_current_auth(
         return AuthContext(user=user, org=org, role=row["member_role"], session_id=row["session_id"], grant=grant)
 
 
-async def require_workspace_manager(auth: AuthContext = Depends(get_current_auth)) -> AuthContext:
-    if auth.role not in {"admin", "owner"}:
-        raise HTTPException(status_code=403, detail="Workspace administrator permission required.")
-    return auth
-
-
 async def require_admin(request: Request, auth: AuthContext = Depends(get_current_auth)) -> AuthContext:
     if auth.user.role != "admin" or auth.user.email.lower() not in get_settings().admin_email_set:
         raise HTTPException(status_code=403, detail="Founder admin privilege required")
-    async with get_admin_session() as db:
-        session = await db.get(UserSession, auth.session_id)
+    async with get_service_session("platform") as db:
+        session = (await db.execute(select(
+            UserSession.revoked_at, UserSession.expires_at, UserSession.created_at,
+        ).where(UserSession.id == auth.session_id))).one_or_none()
         now = datetime.now(UTC)
         if (not session or session.revoked_at or session.expires_at <= now
                 or session.created_at <= now - timedelta(minutes=15)):
@@ -335,3 +337,7 @@ async def get_tenant_db_for_auth(auth: AuthContext = Depends(get_current_auth)) 
         except Exception:
             await session.rollback()
             raise
+
+
+# "function" ends the transaction before the response leaves, so a change that could not be saved is never reported as saved.
+TENANT_DB = Depends(get_tenant_db_for_auth, scope="function")

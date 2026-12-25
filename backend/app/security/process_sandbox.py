@@ -52,6 +52,10 @@ def isolated_command(
     for path in ("/etc/fonts", "/etc/passwd", "/etc/group", "/etc/ssl/certs"):
         if os.path.exists(path):
             args.extend(("--ro-bind", path, path))
+    # A virtualenv launcher lives outside the mounted runtime; the relay only needs the base interpreter.
+    interpreter = Path(os.path.realpath(sys.executable))
+    if not interpreter.is_relative_to("/usr"):
+        args.extend(("--ro-bind", str(interpreter.parents[1]), str(interpreter.parents[1])))
     for source, destination in mounts:
         if not destination.is_absolute():
             raise ValueError("Sandbox mount destinations must be absolute.")
@@ -63,5 +67,5 @@ def isolated_command(
             raise ValueError("Sandbox environment field is not allowed.")
         args.extend(("--setenv", name, value))
     mode = "load" if load_summary else "stream"
-    args.extend(("--", sys.executable, "-I", "/sandbox/relay.py", str(PROXY_PORT), *namespaces, mode, *command))
+    args.extend(("--", str(interpreter), "-I", "/sandbox/relay.py", str(PROXY_PORT), *namespaces, mode, *command))
     return tuple(args)

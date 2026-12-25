@@ -2,28 +2,33 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
 import hashlib
 import json
 import os
+import sys
 import time
 import uuid
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
 import pytest
-from playwright.async_api import Error as BrowserError
-from sqlalchemy import select
-
 from backend.app import main
 from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
 from backend.app.config import get_settings
 from backend.app.db.models import DurableJob, Environment, Organization, Project, Run, ScheduledRun
-from backend.app.db.session import get_admin_engine, get_admin_session, get_app_engine, get_tenant_session, reset_engines
+from backend.app.db.session import (
+    get_admin_engine,
+    get_admin_session,
+    get_app_engine,
+    get_tenant_session,
+    reset_engines,
+)
 from backend.app.detectors.accessibility import _find_axe_script, install_axe
 from backend.app.llm.gateway import CassetteAdapter, LLMGateway
+from backend.app.llm.spending import _exposure
 from backend.app.orchestrator import runner
 from backend.app.orchestrator.queue import DurableJobQueue
 from backend.app.perception.serializer import capture_observation
@@ -33,6 +38,8 @@ from backend.app.security.redactor import redact_text
 from backend.evals.launch_apps import APPLICATIONS, TERMINAL, serve_application
 from backend.evals.launch_diagnostics import observe_original_objective
 from backend.evals.launch_product import LaunchGateway, exchange
+from playwright.async_api import Error as BrowserError
+from sqlalchemy import select
 
 ENGINES = ["functional", "usability", "accessibility", "responsive", "performance"]
 
@@ -182,7 +189,7 @@ async def run_job(client, tenant, outsider, app, entry, queue, scheduled, agent_
 
 async def isolation_probe():
     async with isolated_egress_proxy(EgressScopePolicy(run_id="launch-proof", primary_hosts=set())) as (_, proxy):
-        command = isolated_command(("/usr/bin/python3", "-S", "-c", "import os; "
+        command = isolated_command((os.path.realpath(sys.executable), "-S", "-c", "import os; "
                                     "assert not os.path.exists('/test-broker.sock'); "
                                     "assert not os.path.exists('/launch-assets'); "
                                     "assert not any(key.startswith('ANTHROPIC') for key in os.environ)"), proxy_socket=proxy)
@@ -202,6 +209,9 @@ async def test_independent_product_cohort(monkeypatch):
     monkeypatch.setattr(settings, "max_concurrent_browsers", 1)
     monkeypatch.setattr(settings, "max_experiment_budget_usd", 0.25)
     reset_engines()
+    async with get_admin_session() as db:  # What earlier tests of this month left behind does not count.
+        used = (await _exposure(db, uuid.uuid4(), uuid.uuid4())).global_micros
+    monkeypatch.setattr(settings, "max_experiment_budget_usd", 0.25 + used / 1_000_000)
     await isolation_probe()
     cohort = await exchange({"operation": "cohort"})
     if cohort["workload"]:

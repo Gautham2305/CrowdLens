@@ -1,7 +1,6 @@
 """Record server-created checkout bindings and enforce economic idempotence."""
 
 import sqlalchemy as sa
-from backend.app.db.models import BillingCheckoutIntent
 
 from alembic import op
 
@@ -10,7 +9,17 @@ down_revision = "004_tenant_boundaries"
 
 
 def upgrade() -> None:
-    BillingCheckoutIntent.__table__.create(op.get_bind(), checkfirst=True)
+    # The table as this release created it. Later columns belong to later migrations.
+    op.execute("""
+    CREATE TABLE IF NOT EXISTS billing_checkout_intents (
+      nonce_digest varchar(64) NOT NULL PRIMARY KEY,
+      org_id uuid NOT NULL REFERENCES organizations(id),
+      user_id uuid NOT NULL REFERENCES users(id),
+      checkout_id varchar(128) NOT NULL UNIQUE,
+      plan_id varchar(128) NOT NULL,
+      plan_slug varchar(64) NOT NULL,
+      expires_at timestamptz NOT NULL,
+      used_payment_id varchar(128) UNIQUE)""")
     op.execute("ALTER TABLE billing_webhook_events ADD COLUMN IF NOT EXISTS payment_id varchar(128)")
     op.create_index("ix_billing_webhook_events_payment_id", "billing_webhook_events", ["payment_id"])
     op.execute("""

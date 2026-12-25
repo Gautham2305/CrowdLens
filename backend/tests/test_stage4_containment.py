@@ -10,11 +10,8 @@ from uuid import uuid4
 import httpx
 import jwt
 import pytest
-from cryptography.hazmat.primitives.asymmetric import rsa
-from fastapi import HTTPException
-
 from backend.app.api.runs_routes import CompanionSubmitRequest
-from backend.app.auth.service import require_workspace_manager
+from backend.app.auth.capabilities import require_capability
 from backend.app.billing.ledger import apply_credit_delta
 from backend.app.billing.whop import WhopBillingProvider
 from backend.app.main import create_app
@@ -22,6 +19,8 @@ from backend.app.orchestrator.queue import DurableJobQueue
 from backend.app.reporting.exporters import generate_csv_export
 from backend.app.security.egress_proxy import EgressProxyServer, EgressScopePolicy
 from backend.app.security.ssrf import SSRFBlockedError, validate_and_pin_url
+from cryptography.hazmat.primitives.asymmetric import ec
+from fastapi import HTTPException
 
 
 @pytest.mark.asyncio
@@ -31,33 +30,37 @@ async def test_anonymous_surfaces_and_membership():
             # GET /runs/{run_id} still owns this path shape, with no POST handler.
             ("POST", "/api/runs/instant-audit", 405),
             ("GET", f"/api/audit/{uuid4()}", 404),
-            ("GET", "/api/public/companion/unknown", 401),
-            ("POST", "/api/public/companion/unknown/submit", 401),
+            ("GET", "/api/public/companion/unknown", 404),
+            ("POST", "/api/public/companion/unknown/submit", 422),
             ("DELETE", "/api/auth/account", 401),
         ]:
             response = await client.request(method, url, headers={"X-Forwarded-For": "192.0.2.1"})
             assert response.status_code == status
             assert "frame-ancestors 'none'" in response.headers["content-security-policy"]
     with pytest.raises(HTTPException):
-        await require_workspace_manager(SimpleNamespace(role="member"))
+        await require_capability("run.manage")(SimpleNamespace(role="member"))
     with pytest.raises(ValueError):
         CompanionSubmitRequest(participant_label="A", completed=True, duration_seconds=3, stuck_step_url="x" * 2049)
 
 
 @pytest.mark.asyncio
 async def test_marketplace_requires_signed_app_bound_identity():
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    key = ec.generate_private_key(ec.SECP256R1())
     provider = WhopBillingProvider()
     provider.settings = SimpleNamespace(whop_app_id="app_local", whop_token_issuer="https://identity.invalid",
-                                        whop_token_public_key=key.public_key())
+                                        whop_token_public_key=jwt.algorithms.ECAlgorithm.to_jwk(key.public_key()))
     now = int(time.time())
     claims = dict(iss="https://identity.invalid", sub="user_local", aud="app_local", iat=now, exp=now+60)
     for override in [dict(aud="other"), dict(exp=now-1), dict(iss="other"), dict(sub=""),
                      dict(sub=" user_local"), dict(azp="other"), dict(iat=True), dict(aud=["app_local","other"])]:
-        token = jwt.encode({**claims, **override}, key, algorithm="RS256")
+        token = jwt.encode({**claims, **override}, key, algorithm="ES256")
         with pytest.raises(HTTPException):
             await provider.verify_marketplace_user_token(token)
-    token = jwt.encode(claims, key, algorithm="RS256")
+    stranger = ec.generate_private_key(ec.SECP256R1())
+    for forged in (jwt.encode(claims, stranger, algorithm="ES256"), jwt.encode(claims, "", algorithm="none")):
+        with pytest.raises(HTTPException):
+            await provider.verify_marketplace_user_token(forged)
+    token = jwt.encode(claims, key, algorithm="ES256")
     assert await provider.verify_marketplace_user_token(token) == {"id": "user_local"}
 
 

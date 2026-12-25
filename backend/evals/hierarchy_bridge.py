@@ -23,8 +23,8 @@ from backend.app.llm.gateway import AnthropicAdapter, LLMCallResult, LLMGateway
 from backend.app.llm.pricing import estimate_request, usage_micros
 from backend.app.orchestrator.coordination import COORDINATOR_SYSTEM, Advice, Objective
 from backend.app.security.redactor import redact_text
-from backend.evals.hierarchy_checkpoint import StudyCheckpoint
 from backend.evals.hierarchy_cases import ARMS, CASES, PERSONAS, STEPS
+from backend.evals.hierarchy_checkpoint import StudyCheckpoint
 
 HAIKU = "claude-haiku-5-5"
 SONNET = "claude-sonnet-5-5"

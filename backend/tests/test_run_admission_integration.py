@@ -5,10 +5,10 @@ import json
 import os
 import threading
 import uuid
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -38,18 +38,19 @@ from backend.app.db.session import (
     get_tenant_session,
     reset_engines,
 )
-from backend.app.main import _handle_scheduled_trigger, app
 from backend.app.evidence.store import EvidenceStore, index_artifact
 from backend.app.llm.gateway import CassetteAdapter, LLMCallResult, LLMGateway
 from backend.app.llm.pricing import RequestEstimate
 from backend.app.llm.spending import reserve_attempt, settle_attempt
+from backend.app.main import _handle_scheduled_trigger, app
 from backend.app.orchestrator import admission
 from backend.app.orchestrator import runner as product_runner
 from backend.app.orchestrator.queue import DurableJobQueue
 from backend.app.security.egress_proxy import EgressScopePolicy, isolated_egress_proxy
 from backend.app.security.process_sandbox import isolated_command
-from backend.evals.product_bridge import ProductGateway
 from backend.evals.intelligence_pilot import _unwrap
+from backend.evals.live_trial import sheet
+from backend.evals.product_bridge import ProductGateway
 from sqlalchemy import delete, select, text
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
@@ -78,6 +79,8 @@ async def workspaces():
             async with get_admin_session() as db:
                 org = await db.get(Organization, org_id)
                 assert org is not None
+                # Tests that use this fixture count ledger rows, so its seed balance replaces the trial grant.
+                await db.execute(delete(CreditLedgerEntry).where(CreditLedgerEntry.org_id == org_id))
                 org.credit_balance = 3
                 url = "http://127.0.0.1:8765/saas"
                 project = Project(org_id=org_id, name="Synthetic test target", primary_url=url)
@@ -222,13 +225,20 @@ async def test_funded_run_commits_one_parent_reservation_and_job(workspaces):
     assert entries[0].delta == -2
 
 
-@pytest.mark.parametrize("interrupt", [False, True])
-async def test_unified_worker_runs_twenty_scheduled_personas_offline(workspaces, monkeypatch, tmp_path, interrupt):
+@pytest.mark.parametrize("scenario", [False, True, "two_seats_loop", "checks_break"])
+async def test_unified_worker_runs_twenty_scheduled_personas_offline(workspaces, monkeypatch, tmp_path, scenario):
+    interrupt, loops = scenario is True, scenario == "two_seats_loop"
     client, [(org_id, _, env_id, headers), (_, _, _, other_headers)] = workspaces
     settings = get_settings()
     assert not settings.anthropic_api_key
     monkeypatch.setattr(type(settings), "unified_intelligence", property(lambda _: True))
     monkeypatch.setattr(settings, "isolate_target_processes", True)
+    monkeypatch.setattr(settings, "inference_micros_per_credit", 200_000)  # The documented price, as in production.
+
+    # A harmless button that calls itself a submit button. Its panel is a state of its own, which the closing inspection must cope with.
+    panel = ("<button type='submit' aria-expanded='false' aria-controls='hours' onclick=\"const box = document.getElementById('hours'); box.hidden = !box.hidden;"
+             "this.setAttribute('aria-expanded', String(!box.hidden))\">Opening hours</button><div id='hours' hidden><p>Open on weekdays.</p></div>")
+    tabs, returned = Counter(), set()
 
     class Fixture(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -236,7 +246,7 @@ async def test_unified_worker_runs_twenty_scheduled_personas_offline(workspaces,
             if not entry and self.path != "/guide":
                 self.send_error(404)
                 return
-            page = ("<h1>Parcel desk</h1><a href='/guide'>Collection guide</a><button></button>" if entry else
+            page = (f"<h1>Parcel desk</h1>{panel if interrupt else ''}<a href='/guide'>Collection guide</a><button></button>" if entry else
                     "<h1>Collection guide</h1><p>Parcel collection opens at 08:35.</p>")
             body = f'<!doctype html><html lang="en"><title>Parcel desk</title><main>{page}</main>'.encode()
             self.send_response(200)
@@ -262,10 +272,20 @@ async def test_unified_worker_runs_twenty_scheduled_personas_offline(workspaces,
                     "motivation": "Read the collection guide before visiting."} for slot in range(1, 21)]}
         data = json.loads(_unwrap(user_text.split(" | ", 2)[2]))
         actions = data["actions"]
+        if loops and data["persona"]["role"] in {"Parcel visitor 1", "Parcel visitor 2"}:
+            return {"choice": "finish", "rationale": "Offline seat that never makes progress."}
         if data["persona"]["role"] == "Parcel visitor 1" and user_text.startswith(("Step 1/", "Step 2/")):
             return {"choice": "finish", "rationale": "Offline rejected completion decision."}
+        if interrupt and "tab" in actions and tabs[data["persona"]["role"]] < 2:
+            tabs[data["persona"]["role"]] += 1
+            return {"choice": "tab", "rationale": "Offline keyboard visitor on the way to the link."}
+        # With the panel, some visitors get a second goal: they go back from the guide and open it.
+        if interrupt and "back" in actions and "Collection guide" not in actions.values():
+            returned.add(data["persona"]["role"])
+            return {"choice": "back", "rationale": "Offline visitor with a second goal."}
+        wanted = "Opening hours" if data["persona"]["role"] in returned else "Collection guide"
         choice = ("activate_focus" if "activate_focus" in actions else "tab" if "tab" in actions else
-                  next(key for key, label in actions.items() if label == "Collection guide"))
+                  next(key for key, label in actions.items() if label == wanted))
         return {"choice": choice, "rationale": "Offline fixture decision using the observed catalog."}
 
     gateway = LLMGateway(adapter=CassetteAdapter(tmp_path / "offline", handler=cassette))
@@ -286,12 +306,23 @@ async def test_unified_worker_runs_twenty_scheduled_personas_offline(workspaces,
             return result
 
         async def lose_worker(**kwargs):
-            raise RuntimeError("injected specialist interruption")
+            raise asyncio.CancelledError("injected loss of the worker")
 
         monkeypatch.setattr(product_runner, "run_functional_engine", count_functional)
         monkeypatch.setattr(product_runner, "run_accessibility_engine", lose_worker)
+    if scenario == "checks_break":
+        async def breaks(**kwargs):
+            raise RuntimeError("synthetic fault in one check")
+
+        async def never_ends(**kwargs):
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(product_runner, "run_accessibility_engine", breaks)
+        monkeypatch.setattr(product_runner, "run_usability_engine", never_ends)
+        monkeypatch.setattr(product_runner, "CHECK_SECONDS", 40)
     async with get_admin_session() as db:
         (await db.get(Organization, org_id)).credit_balance = 25
+        (await db.get(Environment, env_id)).observe_read_paths = ["/guide"]
     with ThreadingHTTPServer(("127.0.0.1", 8765), Fixture) as service:
         server = threading.Thread(target=service.serve_forever, daemon=True)
         server.start()
@@ -305,11 +336,12 @@ async def test_unified_worker_runs_twenty_scheduled_personas_offline(workspaces,
             assert job is not None and job.run_id == run_id and job.payload_json["coordination"] == "deterministic"
             async with asyncio.timeout(420):
                 if interrupt:
-                    with pytest.raises(RuntimeError, match="injected specialist interruption"):
+                    with pytest.raises(asyncio.CancelledError):
                         await main._handle_execute_run(job)
                     from dataclasses import replace
-                    from backend.app.orchestrator.recovery import Claim
+
                     from backend.app.evidence.store import EvidenceStore
+                    from backend.app.orchestrator.recovery import Claim
 
                     dispatched = list(models)
                     async with get_admin_session() as db:
@@ -357,8 +389,9 @@ async def test_unified_worker_runs_twenty_scheduled_personas_offline(workspaces,
     async with get_tenant_session(org_id) as db:
         artifact = await db.scalar(select(Artifact).where(Artifact.run_id == run_id,
                                    Artifact.kind == "journey_checkpoint_json"))
-    from backend.app.evidence.store import EvidenceStore
     import hashlib
+
+    from backend.app.evidence.store import EvidenceStore
 
     artifact_path = report_url + "/artifacts/" + artifact.sha256
     download = await client.get(artifact_path, headers=headers)
@@ -369,14 +402,41 @@ async def test_unified_worker_runs_twenty_scheduled_personas_offline(workspaces,
         assert (await client.get(artifact_path, headers=headers)).status_code == 404
     assert report["summary"]["intelligence_profile"] == "unified"
     assert report["summary"]["coordination"]["mode"] == "deterministic"
+    if scenario == "checks_break":
+        # Twenty finished seats survive a check that throws and a check that never returns, and the report says so.
+        engines = report["summary"]["engine_execution"]
+        assert report["status"] == "completed" and report["credits_settled"] == 20, report["status"]
+        assert "fault on our side" in engines["accessibility"]["reason"] and "ran out of time" in engines["usability"]["reason"], engines
+        assert engines["functional"]["status"] in {"completed", "partial"}, engines
+        return
+    if loops:
+        # Two seats that waste every decision must not cost the other eighteen theirs, and must say how they ended.
+        cohort = report["summary"]["cohort"]
+        assert cohort["accounted"] == 20 and cohort["seats_without_decisions"] == 0, cohort
+        assert sum(session["outcome_verified"] for session in report["sessions"]) == 18 == cohort["terminations"]["goal_verified"], cohort
+        assert cohort["terminations"]["invalid_model_response"] == 2 == cohort["untested_seats"] and report["credits_settled"] == 18, cohort
+        assert max(cohort["decisions_per_seat"]) <= 12, cohort
+        return
     assert sum(session["outcome_verified"] for session in report["sessions"]) == len(report["sessions"]) == 20, [
         (s["persona_name"] if "persona_name" in s else s["persona_id"], s["outcome"]) for s in report["sessions"] if not s["outcome_verified"]]
+    assert bool(tabs) is interrupt  # Keyboard visitors did pass the button.
     assert models.count("claude-opus-5-5") == 1
     assert set(models) == {"claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"}
     assert any(decision["reason"] == "recovery" for item in report["summary"]["model_routing"] for decision in item["decisions"])
     assert report["summary"]["finding_verification"]["unnamed_controls_reproduced"] >= 1
     assert any(finding["metrics"].get("fresh_browser_replay") == "same_unnamed_control"
                and finding["evidence_status"] == "browser_reproduced" for finding in report["findings"])
+    # The review sheet for a live trial is made from this very export.
+    exported = (await client.get(report_url + "/export/json", headers=headers)).raise_for_status().json()
+    shown, key = sheet({"id": "desk", "journeys": [f"s{n}" for n in range(20)]}, exported)
+    ends = [{"url": "http://127.0.0.1:8765/guide", "headings": ["Collection guide"]}]
+    if returned:
+        ends.append({"url": "http://127.0.0.1:8765/saas", "headings": ["Parcel desk"]})
+    assert len(shown["journeys"]) == 20 and all(row["goal"] and row["ended_at"] in ends for row in shown["journeys"]), [
+        row["ended_at"] for row in shown["journeys"]]
+    assert any("Collection guide" in str(step["target"]) for row in shown["journeys"] for step in row["record"]), shown["journeys"][0]
+    assert len(shown["findings"]) + sum(key["not_claims"].values()) == exported["findings_total"] and shown["findings"], key
+    assert all(row["url"] and row["title"] for row in shown["findings"]), shown["findings"]
     async with get_tenant_session(org_id) as db:
         assert len((await db.scalars(select(Artifact).where(Artifact.run_id == run_id,
             Artifact.kind == "journey_checkpoint_json"))).all()) == 20
@@ -604,67 +664,34 @@ async def test_started_run_failure_preserves_first_reason_and_is_terminal(worksp
     assert jobs[0].attempts == 1 and jobs[0].last_error == reason
 
 
-async def test_discovery_rejection_preserves_signed_reason_without_starting_personas(workspaces, monkeypatch):
-    client, [(org_id, _, env_id, headers), (_, _, _, peer_headers)] = workspaces
-    settings = get_settings()
-    monkeypatch.setattr(type(settings), "unified_intelligence", property(lambda _: True))
-    async with get_admin_session() as db:
-        (await db.get(Organization, org_id)).credit_balance = 20
-        environment = await db.get(Environment, env_id)
-        entry = environment.base_url
-    response = await client.post("/api/runs", headers=headers, json={"environment_id": str(env_id),
-        "agent_count": product_runner.VALIDATION_PERSONAS_PER_RUN, "focus_areas": sorted(product_runner.VALIDATION_ENGINES)})
-    assert response.status_code == 200
-    run_id = uuid.UUID(response.json()["id"])
-    failure = {"code": "invalid_slot_coverage", "received": 9, "expected": 10, "distinct": 9}
-
-    async def rejected_discovery(**_):
-        return SimpleNamespace(app_model={"states": [], "intelligence": {"advisory_status": "rejected", "advisory_failure": failure}})
-
-    monkeypatch.setattr(settings, "live_validation_admission", True)
-    monkeypatch.setattr(product_runner, "validation_entries", lambda: {entry})
-    monkeypatch.setattr(product_runner, "discover_application", rejected_discovery)
-    worker = DurableJobQueue(worker_id="discovery-failure-evidence")
-    job = await worker.claim_next_job()
-    assert job.run_id == run_id
-    with pytest.raises(RuntimeError, match="requires accepted Opus assignments"):
-        await main._handle_execute_run(job)
-    await worker.fail_job(job.id, "Discovery rejected.", job.attempts)
-    url = f"/api/runs/{run_id}"
-    report = (await client.get(url, headers=headers)).json()
-    assert report["status"] == "failed" and report["manifest_verified"] and report["manifest_scope"] == "partial"
-    assert report["summary"]["discovery_admission"]["failure"] == failure and not report["sessions"]
-    async with get_tenant_session(org_id) as db:
-        persisted = await db.get(Run, run_id)
-        [artifact] = persisted.manifest_json["artifacts"]
-        assert artifact["kind"] == "discovery_failure_json" and (await db.get(Organization, org_id)).reserved_credits == 0
-    evidence_url = f"{url}/artifacts/{artifact['sha256']}"
-    assert (await client.get(evidence_url, headers=peer_headers)).status_code == 404
-    assert (await client.get(evidence_url, headers=headers)).json()["failure"] == failure
-
-
-async def test_one_versioned_private_admission_after_the_named_discovery_failure(workspaces, monkeypatch):
+async def test_a_failed_attempt_with_saved_seats_continues_and_one_without_them_refunds(workspaces):
+    from backend.app.orchestrator.recovery import KEY
     client, [(org_id, _, env_id, headers), _] = workspaces
-    async with get_admin_session() as db:
-        (await db.get(Organization, org_id)).credit_balance = 25
-    response = await client.post("/api/runs", headers=headers, json={"environment_id": str(env_id), "agent_count": 20})
-    assert response.status_code == 200
-    old_id = uuid.UUID(response.json()["id"])
-    async with get_admin_session() as db:
-        run = await db.get(Run, old_id)
-        await admission.release_run(db, run, status="failed")
-        (await db.get(DurableJob, old_id)).status = "failed"
-        (await db.get(Environment, env_id)).base_url = admission.APG_WIKI_ENTRY
-    monkeypatch.setattr(admission, "APG_WIKI_FAILED_RUN", str(old_id))
-    settings = get_settings()
-    for flag in ("validation_apg_profile", "live_validation_admission", "validation_apg_continuation",
-                 "validation_apg_wiki_workload"):
-        monkeypatch.setattr(settings, flag, True)
-    body = {"environment_id": str(env_id), "agent_count": 20, "concurrency": 1,
-            "focus_areas": sorted(product_runner.VALIDATION_ENGINES)}
-    assert (await client.post("/api/runs", headers={**headers, "Idempotency-Key": "unapproved"}, json=body)).status_code == 409
-    allowed = {**headers, "Idempotency-Key": admission.APG_WIKI_ADMISSION_KEY}
-    first = await client.post("/api/runs", headers=allowed, json=body)
-    assert first.status_code == 200 and first.json()["id"] != str(old_id)
-    assert (await client.post("/api/runs", headers=allowed, json=body)).json()["id"] == first.json()["id"]
-    assert (await client.post("/api/runs", headers={**headers, "Idempotency-Key": "another"}, json=body)).status_code == 409
+    worker = DurableJobQueue(worker_id="saved-seats", lease_seconds=60)
+
+    async def attempt(saved):
+        async with get_admin_session() as db:
+            (await db.get(Organization, org_id)).credit_balance = 3
+        assert (await client.post("/api/runs", headers=headers, json={"environment_id": str(env_id), "agent_count": 2})).status_code == 200
+        job = await worker.claim_next_job()
+        async with get_admin_session() as db:
+            (await db.get(Run, job.run_id)).status = "running"
+            row = await db.get(DurableJob, job.id)
+            row.payload_json = {**row.payload_json, **({KEY: "sealed"} if saved else {})}
+        await worker.fail_job(job.id, "synthetic", job.attempts)
+        async with get_admin_session() as db:
+            row, run = await db.get(DurableJob, job.id), await db.get(Run, job.run_id)
+            state = row.status, run.status, (await db.get(Organization, org_id)).reserved_credits
+            row.attempts, row.status, row.locked_by = row.max_attempts, "running", worker.worker_id
+            row.lease_expires_at = datetime.now(UTC) + timedelta(seconds=60)
+        if saved:
+            # The last attempt gives up and returns every credit.
+            await worker.fail_job(job.id, "synthetic", job.max_attempts)
+            async with get_admin_session() as db:
+                assert (await db.get(Run, job.run_id)).status == "failed"
+                assert (await db.get(Organization, org_id)).reserved_credits == 0
+                assert KEY not in (await db.get(DurableJob, job.id)).payload_json
+        return state
+
+    assert await attempt(saved=True) == ("pending", "running", 2)
+    assert await attempt(saved=False) == ("failed", "failed", 0)

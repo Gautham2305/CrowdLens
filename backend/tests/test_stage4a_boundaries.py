@@ -1,12 +1,12 @@
 """Stage 4A disposable integration checks. No provider, public jobs or production credentials."""
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
-
-from backend.app.db.models import Run, LLMSpendAttempt
+from backend.app.db.models import LLMSpendAttempt, Run
 from backend.app.db.session import get_admin_session
 from backend.app.llm import spending
-from backend.app.llm.allocation import Allocation, MASTER, COMPLEX, MIN_DECISIONS, VERIFICATION
+from backend.app.llm.allocation import COMPLEX, MASTER, MIN_DECISIONS, VERIFICATION, Allocation, run_ceiling
 from backend.app.llm.pricing import TARIFF_VERSION, estimate_from_token_limits
 from backend.app.orchestrator.queue import DurableJobQueue
 from backend.tests.test_llm_spend_integration import scopes  # noqa
@@ -16,11 +16,11 @@ from backend.tests.test_run_admission_integration import workspaces  # noqa
 @pytest.mark.asyncio
 async def test_overrun_blocks_only_affected_workspace(scopes, monkeypatch):
     settings, accounts = scopes
-    policy = settings.model_copy(update={"app_env":"production", "live_validation_admission":False})
+    policy = settings.model_copy(update={"app_env": "production"})
     monkeypatch.setattr(spending, "get_settings", lambda: policy)
     first, other = (account[0] for account in accounts)
     async with get_admin_session() as db:
-        for org, rid in [first, other]:
+        for org, rid in [first, other]:  # noqa: B007
             run = await db.get(Run, rid)
             run.status = "running"
             run.agent_count = run.credits_reserved = 1
@@ -53,6 +53,14 @@ def test_partitions_never_exceed_funded_credits():
         assert VERIFICATION <= wallet.limit("judge", None) < VERIFICATION + seats
 
 
+def test_the_documented_settings_can_fund_a_run_of_every_size():
+    example = dict(line.split("=", 1) for line in Path(__file__).parents[2].joinpath(".env.example").read_text().splitlines()
+                   if "=" in line and not line.startswith("#"))
+    cap, price = int(float(example["MAX_RUN_COST_USD"]) * 1_000_000), int(example["INFERENCE_MICROS_PER_CREDIT"])
+    for seats in range(1, 21):
+        assert Allocation(seats, run_ceiling(seats, cap, price)).per_persona >= COMPLEX * MIN_DECISIONS
+
+
 @pytest.mark.asyncio
 async def test_paid_priority_and_rotation_with_backlog(workspaces):
     _, [(one, *_), (two, *_)] = workspaces
@@ -74,7 +82,7 @@ async def test_isolated_contexts_drop_state(proving_ground_server):
     from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
     pool = get_browser_pool()
     try:
-        for index in range(2):
+        for index in range(2):  # noqa: B007
             spec = BrowserSessionSpec(str(uuid4()), uuid4().hex, allowed_primary_hosts={"127.0.0.1:8765"},
                                       record_har=False, record_video=False)
             async with pool.open_session(spec) as browser:
@@ -100,9 +108,10 @@ from backend.tests.test_engines_and_pipeline import proving_ground_server  # noq
 @pytest.mark.asyncio
 async def test_companion_parallel_expiry_cap_and_peer(workspaces):
     import asyncio
-    from sqlalchemy import select
     from datetime import UTC, datetime, timedelta
+
     from backend.app.db.models import HumanCompanionTask
+    from sqlalchemy import select, text
     client, [(org, _, env, auth), (_, _, _, peer)] = workspaces
     run = (await client.post("/api/runs", headers=auth, json={
         "environment_id": str(env), "agent_count": 1})).raise_for_status().json()
@@ -112,31 +121,35 @@ async def test_companion_parallel_expiry_cap_and_peer(workspaces):
     token = (await client.post(url, headers=auth, json=payload)).raise_for_status().json()["share_token"]
     path = "/api/public/companion/" + token
 
-    async def send(index, headers=auth):
-        return await client.post(path + "/submit", headers=headers, json={
+    client.cookies.clear()
+
+    # The link is the permission (SEC-08): a volunteer has no account. Its limits are what protect the task.
+    async def send(index):
+        return await client.post(path + "/submit", json={
             "participant_label": str(index), "duration_seconds": 10, "completed": True})
-    assert (await send(0, peer)).status_code == 404
-    assert (await client.get(path, headers=peer)).status_code == 404
-    for batch in (0, 50):
-        results = await asyncio.gather(*(send(i) for i in range(batch, batch+50)))
-        assert sorted(r.raise_for_status().json()["submissions_count"] for r in results) == list(range(batch+1,batch+51))
-    assert (await send(101)).status_code == 429
+    accepted = await asyncio.gather(*(send(i) for i in range(50)))
+    assert {r.status_code for r in accepted} == {200}
+    assert [r.status_code for r in await asyncio.gather(*(send(i) for i in range(50, 65)))].count(429) == 5  # 60 an hour per source
     async with get_admin_session() as db:
+        await db.execute(text("UPDATE companion_submissions SET source_digest = 'elsewhere' WHERE org_id = :o"), {"o": org})
+    assert [r.status_code for r in await asyncio.gather(*(send(i) for i in range(60, 105)))].count(429) == 5  # 100 in all
+    async with get_admin_session() as db:
+        assert await db.scalar(text("SELECT count(*) FROM companion_submissions WHERE org_id = :o"), {"o": org}) == 100
         task = await db.scalar(select(HumanCompanionTask).filter_by(org_id=org, share_token=token))
-        assert {row["participant_label"] for row in task.submissions_json} == {str(i) for i in range(100)}
-        task.created_at = datetime.now(UTC) - timedelta(days=8)
+        task.expires_at = datetime.now(UTC) - timedelta(seconds=1)
     assert (await send(0)).status_code == 404
-    assert (await client.get(path, headers=auth)).status_code == 404
+    assert (await client.get(path)).status_code == 404
 
 
 @pytest.mark.asyncio
 async def test_error_body_and_formula_boundaries(monkeypatch):
     import csv
     import io
+
     import httpx
-    from fastapi import HTTPException
     from backend.app.billing.whop import WhopBillingProvider
     from backend.app.reporting.exporters import generate_csv_export
+    from fastapi import HTTPException
     provider = WhopBillingProvider()
     monkeypatch.setattr(provider, "_headers", lambda: {})
 
@@ -155,6 +168,7 @@ async def test_error_body_and_formula_boundaries(monkeypatch):
 
 def test_page_text_cannot_create_action_or_evidence_authority():
     from types import SimpleNamespace
+
     from backend.app.agent.runtime import Journey, bound_observe_actions
     from backend.app.browser.capabilities import approved_reads, authorized_reads
     from backend.app.evidence.confirmation import publication_v2

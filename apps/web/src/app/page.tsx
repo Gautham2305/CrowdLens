@@ -1,278 +1,162 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
-import Link from "next/link";
-import {
-  Activity,
-  CheckCircle2,
-  Cpu,
-  Eye,
-  Gauge,
-  Globe,
-  KeyRound,
-  Layers,
-  Moon,
-  ShieldCheck,
-  Sun,
-  Zap,
-} from "lucide-react";
-import { BrandMark } from "@/components/AppShell";
-import { ProvenanceBadge } from "@/components/ProvenanceBadge";
-import { useTheme } from "@/components/ThemeProvider";
-import { apiFetch } from "@/lib/api";
+import React from "react";
+import { type Lane, CrowdBoard } from "@/components/CrowdBoard";
+import { DispositionBadge, dispositionAbout } from "@/components/ProvenanceBadge";
+import { PublicFrame } from "@/components/PublicFrame";
+import { ButtonLink, Ready } from "@/components/ui";
+import { plural } from "@/lib/format";
+import { useResource } from "@/lib/hooks";
+import type { Plan } from "@/lib/plans";
+import { ABOUT_ENGINE, ENGINES } from "@/lib/runs";
 
-interface BillingPlanInfo {
-  name: string;
-  price_usd: number;
-  credits: number;
-  billing_period?: string;
-  max_agents?: number;
-}
-
-const NINE_ENGINES = [
-  { name: "Functional reliability", icon: Cpu, detail: "Uncaught JS errors, HTTP 4xx/5xx, dead clicks, broken assets, form boundary probes." },
-  { name: "Usability & UX friction", icon: Eye, detail: "Path efficiency vs discovered AppModel, backtracks, patience abandonment, grounded heuristics." },
-  { name: "Accessibility & keyboard", icon: KeyRound, detail: "axe-core on every visited state, deterministic Tab walker, focus-trap & AX-tree perception probe." },
-  { name: "Responsive layout", icon: Layers, detail: "390px mobile, 768px tablet & 1440px desktop overflow, touch-target & elementFromPoint occlusion." },
-  { name: "Cross-browser differential", icon: Globe, detail: "Chromium, Firefox & WebKit engine comparisons on critical states and flows." },
-  { name: "Performance diagnostics", icon: Gauge, detail: "Real-interaction Web Vitals (LCP, CLS, INP), Lighthouse lab audits & CrUX real-user field data." },
-  { name: "Sandbox payments & billing", icon: CheckCircle2, detail: "Strict test-mode guard, price consistency, decline recovery & cancellation-friction ratio." },
-  { name: "Authorized load & capacity", icon: Zap, detail: "HAR-to-k6 compiler, signed load authorization, concurrent browser UX probe & kill switch." },
-  { name: "Passive security hygiene", icon: ShieldCheck, detail: "CSP/HSTS/XFO headers, cookie flags, exposed source maps, URL leaks & prompt-injection detection." },
+const EXAMPLE: Lane[] = [
+  { id: "a", who: "Phone, scans quickly", steps: 6, state: "reached", result: "Started the subscription" },
+  { id: "b", who: "Keyboard only", steps: 9, state: "stopped", result: "The Tab key cannot leave the card form" },
+  { id: "c", who: "Screen reader view", steps: 4, state: "stopped", result: "The plan button has no name" },
+  { id: "d", who: "Reads everything, 200% zoom", steps: 14, state: "reached", result: "Started the subscription" },
+  { id: "e", who: "Tablet, watches the price", steps: 7, state: "stopped", result: "$29 became $49 at checkout" },
+  { id: "f", who: "Expert, looks for shortcuts", steps: 5, state: "reached", result: "Started the subscription" },
 ];
 
-export default function LandingPage() {
-  const { theme, toggleTheme } = useTheme();
-  const [plans, setPlans] = useState<Record<string, BillingPlanInfo>>({});
+const TEST = `test('"Pro" has different prices', async ({ page }) => {
+  const pages = [["/pricing", "29"], ["/checkout", "49"]];
+  const stated = [];
+  for (const [url, amount] of pages) {
+    await page.goto(url);
+    const text = await page.locator('body').innerText();
+    stated.push(text.includes(amount) ? amount : 'changed');
+  }
+  const prices = stated.filter(value => value !== 'changed');
+  expect(new Set(prices).size).toBeLessThanOrEqual(1);
+});`;
 
-  useEffect(() => {
-    apiFetch<{ plans: Record<string, BillingPlanInfo> }>("/api/billing/plans")
-      .then((d) => setPlans(d.plans || {}))
-      .catch(() => {});
-  }, []);
+const LIMITS = [
+  ["It reads until you prove that the site is yours.", "You then choose which parts may be read, and what may be tested."],
+  ["It never submits a form on a live site.", "Forms, checkouts and test accounts are used only on a copy that you mark as a sandbox."],
+  ["Load tests need your permission first.", "You set how many visitors, and until when. You can withdraw the permission and stop a test while it runs."],
+  ["Whole-page pictures are never kept.", "Small pictures of a faulty element are off until you allow them, and text fields in them are covered."],
+];
 
-  const displayPlans = Object.entries(plans).filter(([slug]) =>
-    ["builder", "pro_team", "agency_scale"].includes(slug)
-  );
-
+function PriceList({ title, plans }: { title: string; plans: Plan[] }) {
   return (
-    <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-      {/* Minimal Structural Navigation */}
-      <header className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-        <div className="mx-auto flex h-14 max-w-6xl items-center justify-between px-4 sm:px-6">
-          <Link href="/" className="no-underline">
-            <BrandMark />
-          </Link>
-          <nav className="hidden items-center gap-6 text-sm text-[var(--text-secondary)] sm:flex">
-            <a href="#engines" className="hover:text-[var(--text-primary)]">Engines</a>
-            <a href="#methodology" className="hover:text-[var(--text-primary)]">Evidence tiers</a>
-            <a href="#pricing" className="hover:text-[var(--text-primary)]">Pricing</a>
-          </nav>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={toggleTheme}
-              aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
-              className="inline-flex h-8 w-8 items-center justify-center rounded border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"
-            >
-              {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-            </button>
-            <Link
-              href="/login"
-              className="whitespace-nowrap rounded border border-[var(--border-subtle)] px-2.5 py-1 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-elevated)] sm:px-3 sm:py-1.5 sm:text-sm"
-            >
-              Sign in
-            </Link>
-            <Link
-              href="/dashboard"
-              className="whitespace-nowrap rounded bg-[var(--accent)] px-2.5 py-1 text-xs font-medium text-[var(--accent-foreground)] hover:bg-[var(--accent-hover)] sm:px-3 sm:py-1.5 sm:text-sm"
-            >
-              <span className="sm:hidden">Observatory</span>
-              <span className="hidden sm:inline">Open observatory</span>
-            </Link>
-          </div>
-        </div>
-      </header>
-
-      {/* Hero — Optical Telemetry Bench */}
-      <section className="border-b border-[var(--border-subtle)]">
-        <div className="mx-auto grid max-w-6xl gap-10 px-4 py-16 sm:px-6 lg:grid-cols-12 lg:py-20">
-          <div className="lg:col-span-7">
-            <h1 className="max-w-2xl text-3xl font-semibold leading-tight text-[var(--text-primary)] sm:text-4xl lg:text-5xl">
-              Find out who gets stuck in your application, and prove why it broke.
-            </h1>
-            <p className="mt-5 max-w-xl text-base leading-relaxed text-[var(--text-secondary)]">
-              Verify a target you control, configure a funded run and review the evidence collected by each applicable engine.
-            </p>
-            <Link href="/dashboard" className="mt-8 inline-block rounded bg-[var(--accent)] px-5 py-2.5 text-sm font-medium text-[var(--accent-foreground)]">
-              Open your workspace
-            </Link>
-          </div>
-
-          {/* Right Specimen: Evidence Provenance Architecture */}
-          <div className="obs-panel flex flex-col justify-between p-5 lg:col-span-5">
-            <div>
-              <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-3">
-                <span className="text-sm font-medium text-[var(--text-primary)]">
-                  Evidence provenance discipline
-                </span>
-                <Activity className="h-4 w-4 text-[var(--accent)]" />
-              </div>
-              <p className="mt-3 text-xs leading-relaxed text-[var(--text-secondary)]">
-                Every finding published by CrowdLens carries at least one SHA-256 content-addressed
-                artifact and an explicit provenance tier separating deterministic measurements from
-                synthetic behavioral probes.
-              </p>
-              <div className="mt-4 space-y-2.5 text-xs">
-                <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2">
-                  <ProvenanceBadge provenance="measured" />
-                  <span className="text-right text-[var(--text-secondary)]">axe-core, Web Vitals, HTTP &amp; DOM geometry</span>
-                </div>
-                <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2">
-                  <ProvenanceBadge provenance="reproduced" />
-                  <span className="text-right text-[var(--text-secondary)]">3x zero-LLM replay + .spec.ts export</span>
-                </div>
-                <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2">
-                  <ProvenanceBadge provenance="observed" />
-                  <span className="text-right text-[var(--text-secondary)]">Captured with evidence; intermittent rate</span>
-                </div>
-                <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2">
-                  <ProvenanceBadge provenance="synthetic_behavioral" />
-                  <span className="text-right text-[var(--text-secondary)]">Mechanically constrained persona probes</span>
-                </div>
-                <div className="flex items-center justify-between gap-2">
-                  <ProvenanceBadge provenance="human_validated" />
-                  <span className="text-right text-[var(--text-secondary)]">Chrome UX Report &amp; volunteer companion tasks</span>
-                </div>
-              </div>
-            </div>
-            <div className="mt-5 rounded bg-[var(--bg-elevated)] p-3 font-mono text-[11px] text-[var(--text-secondary)]">
-              Safety policy: live payment keys (pk_live_) hard-blocked; CAPTCHAs reported, never bypassed; load tests require signed domain authorization.
-            </div>
-          </div>
-        </div>
-      </section>
-
-      {/* Nine Integrated Engines */}
-      <section id="engines" className="border-b border-[var(--border-subtle)] py-14">
-        <div className="mx-auto max-w-6xl px-4 sm:px-6">
-          <h2 className="text-2xl font-semibold text-[var(--text-primary)]">
-            Nine integrated testing engines
-          </h2>
-          <p className="mt-2 max-w-2xl text-sm text-[var(--text-secondary)]">
-            Deterministic instrumentation handles technical diagnostics without wasting LLM tokens,
-            while up to 20 mechanically enforced personas probe real workflows. Every inapplicable or
-            blocked engine is explicitly accounted for in the Coverage Map.
-          </p>
-          <div className="mt-8 grid gap-px overflow-hidden rounded-md border border-[var(--border-subtle)] bg-[var(--border-subtle)] sm:grid-cols-2 lg:grid-cols-3">
-            {NINE_ENGINES.map((eng) => {
-              const Icon = eng.icon;
-              return (
-                <div key={eng.name} className="bg-[var(--bg-surface)] p-5">
-                  <div className="flex items-center gap-2.5">
-                    <Icon className="h-4 w-4 text-[var(--accent)]" />
-                    <h3 className="text-sm font-semibold text-[var(--text-primary)]">{eng.name}</h3>
-                  </div>
-                  <p className="mt-2 text-xs leading-relaxed text-[var(--text-secondary)]">
-                    {eng.detail}
-                  </p>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      </section>
-
-      {/* Methodology Honesty */}
-      <section id="methodology" className="border-b border-[var(--border-subtle)] py-14">
-        <div className="mx-auto max-w-6xl px-4 sm:px-6">
-          <h2 className="text-2xl font-semibold text-[var(--text-primary)]">
-            Mechanically enforced constraints, never prompt theater
-          </h2>
-          <div className="mt-6 grid gap-6 md:grid-cols-3">
-            <div className="obs-panel p-5">
-              <h3 className="text-sm font-semibold">Real browser constraints</h3>
-              <p className="mt-2 text-xs leading-relaxed text-[var(--text-secondary)]">
-                Keyboard-only personas have pointer actions removed from their tool schema.
-                Accessibility-Tree-Only Perception Probes receive zero screenshots—only the linearized
-                browser AX tree—exposing unlabeled controls honestly while clearly stating they do not
-                replace real NVDA/VoiceOver human testing.
-              </p>
-            </div>
-            <div className="obs-panel p-5">
-              <h3 className="text-sm font-semibold">Independent completion verification</h3>
-              <p className="mt-2 text-xs leading-relaxed text-[var(--text-secondary)]">
-                Agents never grade their own homework. Task success is verified against DOM, URL,
-                and HTTP postconditions, and reproducible functional defects are replayed 3x in fresh
-                browser contexts with zero LLM calls.
-              </p>
-            </div>
-            <div className="obs-panel p-5">
-              <h3 className="text-sm font-semibold">Owned Playwright &amp; k6 outputs</h3>
-              <p className="mt-2 text-xs leading-relaxed text-[var(--text-secondary)]">
-                Export verified bug reproductions as standalone Playwright TypeScript tests,
-                authorized load recordings as correlated k6 scripts, plus SARIF, JUnit XML, CSV, JSON,
-                and print-engineered PDF reports.
-              </p>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      {/* Transparent Whop-Powered Pricing */}
-      <section id="pricing" className="py-14">
-        <div className="mx-auto max-w-6xl px-4 sm:px-6">
-          <h2 className="text-2xl font-semibold text-[var(--text-primary)]">
-            Transparent credit-based pricing
-          </h2>
-          <p className="mt-2 text-sm text-[var(--text-secondary)]">
-            1 credit equals 1 autonomous agent session (20 credits for a complete 20-agent
-            simulation with all applicable engines). Commercial checkout and subscriptions are
-            processed via Whop.
-          </p>
-          <div className="mt-8 grid gap-5 md:grid-cols-3">
-            {(displayPlans.length > 0
-              ? displayPlans
-              : ([
-                  ["builder", { name: "Builder", price_usd: 49, credits: 120, billing_period: "monthly" }],
-                  ["pro_team", { name: "Pro Team", price_usd: 149, credits: 400, billing_period: "monthly" }],
-                  ["agency_scale", { name: "Agency & Scale", price_usd: 349, credits: 1000, billing_period: "monthly" }],
-                ] as Array<[string, BillingPlanInfo]>)
-            ).map(([slug, plan]) => (
-              <div key={slug} className="obs-panel flex flex-col justify-between p-6">
-                <div>
-                  <h3 className="text-base font-semibold text-[var(--text-primary)]">{plan.name}</h3>
-                  <div className="mt-3 flex items-baseline gap-1">
-                    <span className="font-mono text-3xl font-semibold">${plan.price_usd}</span>
-                    <span className="text-xs text-[var(--text-secondary)]">/ month</span>
-                  </div>
-                  <p className="mt-2 font-mono text-xs text-[var(--accent-text)]">
-                    {plan.credits} credits / month ({Math.floor(plan.credits / 20)} full 20-agent runs)
-                  </p>
-                </div>
-                <Link
-                  href="/settings/billing"
-                  className="mt-6 block rounded border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-4 py-2 text-center text-sm font-medium text-[var(--text-primary)] hover:border-[var(--accent)]"
-                >
-                  Choose {plan.name}
-                </Link>
-              </div>
-            ))}
-          </div>
-        </div>
-      </section>
-
-      <footer className="border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] py-8 text-xs text-[var(--text-secondary)]">
-        <div className="mx-auto flex max-w-6xl flex-col items-start justify-between gap-4 px-4 sm:flex-row sm:items-center sm:px-6">
-          <BrandMark />
-          <div className="flex flex-wrap gap-5">
-            <Link href="/legal/terms" className="hover:text-[var(--text-primary)]">Terms of Service</Link>
-            <Link href="/legal/privacy" className="hover:text-[var(--text-primary)]">Privacy Policy</Link>
-            <Link href="/legal/refunds" className="hover:text-[var(--text-primary)]">Refund Policy</Link>
-            <Link href="/legal/aup" className="hover:text-[var(--text-primary)]">Acceptable Use Policy</Link>
-          </div>
-        </div>
-      </footer>
+    <div>
+      <h3 className="border-b-2 border-[var(--text-primary)] pb-3 text-lg font-bold">{title}</h3>
+      <ul>
+        {plans.map((plan) => (
+          <li key={plan.name} className="flex items-baseline justify-between gap-4 border-b border-[var(--border-subtle)] py-4">
+            <span><span className="text-lg font-bold">{plan.name}</span><span className="block text-[var(--text-secondary)]">{plural(plan.credits, "credit")}{plan.allow_schedules ? ", and runs on a schedule" : ""}</span></span>
+            <span className="text-3xl font-bold tabular-nums">${plan.price_usd}</span>
+          </li>
+        ))}
+      </ul>
     </div>
+  );
+}
+
+export default function LandingPage() {
+  const plans = useResource<{ plans: Record<string, Plan> }>("/api/billing/plans");
+  return (
+    <PublicFrame sign nav={<>
+      <a className="btn btn-quiet hidden sm:inline-flex" href="#checks">Checks</a>
+      <a className="btn btn-quiet hidden sm:inline-flex" href="#pricing">Pricing</a>
+      <ButtonLink variant="quiet" href="/dashboard">Sign in</ButtonLink>
+    </>}>
+      <main>
+        <div className="sign">
+          <div className="mx-auto max-w-6xl px-4 pb-14 pt-10 sm:px-6 sm:pt-16">
+            <div className="grid items-end gap-x-12 gap-y-6 lg:grid-cols-[minmax(0,7fr)_minmax(0,5fr)]">
+              <h1 className="text-[clamp(2.5rem,6.5vw,4.75rem)] font-bold leading-[1.02]">See where visitors stop, and why</h1>
+              <div>
+                <p className="text-lg text-[var(--text-secondary)]">
+                  CrowdLens sends up to 20 simulated visitors through your web application. Each one has a goal, a device and its own way of reading.
+                </p>
+                <ButtonLink variant="primary" className="mt-6" href="/onboarding">Test your application</ButtonLink>
+              </div>
+            </div>
+            <figure className="mt-12 sm:mt-16">
+              <CrowdBoard play lanes={EXAMPLE} label="Example of six visitors" />
+              <figcaption className="hint mt-4">An example with invented visitors who try to start a subscription. One piece of line is one step.</figcaption>
+            </figure>
+          </div>
+        </div>
+
+        <div className="mx-auto max-w-6xl space-y-24 px-4 py-20 sm:px-6">
+          <section className="grid gap-x-12 gap-y-8 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
+            <div>
+              <h2 className="text-3xl font-bold">From a stop to a fix that stays</h2>
+              <p className="mt-4 text-[var(--text-secondary)]">
+                Each defect comes with the page, the element, the reason for its rating and a way to fix it. When a second check confirms it, you
+                also get a Playwright test. The test fails today and passes once the defect is gone.
+              </p>
+              <p className="mt-4 text-[var(--text-secondary)]">You can also take the results as a PDF, or as JSON, CSV, SARIF and JUnit files for your own tools.</p>
+            </div>
+            <figure className="panel min-w-0">
+              <DispositionBadge value="confirmed_defect" />
+              <h3 className="mt-3 text-lg font-bold">“Pro” has different prices on different pages</h3>
+              <p className="mt-1 text-[var(--text-secondary)]">The price is $29 on /pricing and $49 on /checkout.</p>
+              <pre tabIndex={0} aria-label="Example of an exported test" className="mt-5 overflow-x-auto rounded-[3px] bg-[var(--bg-canvas)] p-4 text-xs leading-relaxed">{TEST}</pre>
+              <figcaption className="hint mt-3">The test is shortened here. The shop is an example.</figcaption>
+            </figure>
+          </section>
+
+          <section>
+            <h2 className="max-w-2xl text-3xl font-bold">It tells you how sure it is</h2>
+            <p className="mt-4 max-w-2xl text-[var(--text-secondary)]">
+              Automatic reviews often present a guess as a fact. Every finding here says what was seen, and by how many checks.
+            </p>
+            <dl className="mt-8 grid gap-x-12 gap-y-8 md:grid-cols-2">
+              {["confirmed_defect", "unconfirmed_candidate", "qualitative_observation", "testing_limitation"].map((key) => (
+                <div key={key}><dt><DispositionBadge value={key} /></dt><dd className="mt-2">{dispositionAbout(key)}</dd></div>
+              ))}
+            </dl>
+          </section>
+
+          <section id="checks" className="scroll-mt-8">
+            <h2 className="text-3xl font-bold">Nine checks run beside the visitors</h2>
+            <dl className="mt-8 border-t-2 border-[var(--text-primary)]">
+              {Object.entries(ENGINES).map(([key, name]) => (
+                <div key={key} className="grid items-baseline gap-x-12 gap-y-1 border-b border-[var(--border-subtle)] py-4 sm:grid-cols-[minmax(0,4fr)_minmax(0,8fr)]">
+                  <dt className="text-lg font-bold">{name}</dt><dd className="text-[var(--text-secondary)]">{ABOUT_ENGINE[key]}.</dd>
+                </div>
+              ))}
+            </dl>
+          </section>
+
+          <section>
+            <h2 className="text-3xl font-bold">It stays inside your limits</h2>
+            <ul className="mt-8 grid gap-x-12 gap-y-8 md:grid-cols-2">
+              {LIMITS.map(([rule, detail]) => <li key={rule}><p className="text-lg font-bold">{rule}</p><p className="mt-1 text-[var(--text-secondary)]">{detail}</p></li>)}
+            </ul>
+          </section>
+
+          <section id="pricing" className="scroll-mt-8">
+            <h2 className="text-3xl font-bold">One credit pays for one visitor</h2>
+            <p className="mt-4 max-w-2xl text-[var(--text-secondary)]">
+              You pay only for visitors that your application answered. If a run fails on our side, all its credits come back. Whop handles the payment.
+            </p>
+            <div className="mt-8">
+              <Ready of={plans} rows={2}>
+                {({ plans: offers }) => (
+                  <div className="grid gap-x-12 gap-y-10 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+                    <PriceList title="Every month" plans={Object.values(offers).filter((plan) => plan.price_usd > 0 && plan.billing_period !== "one_time")} />
+                    <PriceList title="Once, when you need more" plans={Object.values(offers).filter((plan) => plan.price_usd > 0 && plan.billing_period === "one_time")} />
+                  </div>
+                )}
+              </Ready>
+              <ButtonLink variant="primary" className="mt-6" href="/settings/billing">Choose a plan</ButtonLink>
+            </div>
+          </section>
+
+          <section className="max-w-2xl">
+            <h2 className="text-3xl font-bold">What it cannot tell you</h2>
+            <p className="mt-4 text-[var(--text-secondary)]">
+              The visitors are simulated. They find obstacles, but they do not predict how many real people will buy. No test finds every defect, so each
+              report also lists what was not checked. When you need real people, you can send them a task from the report.
+            </p>
+          </section>
+        </div>
+      </main>
+    </PublicFrame>
   );
 }

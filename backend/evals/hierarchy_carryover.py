@@ -30,7 +30,7 @@ GUARD = f"""CREATE TRIGGER guard_combined_exposure BEFORE INSERT ON attempts
 WHEN (SELECT count(*) FROM historical_hold) <> 1
   OR (SELECT coalesce(sum(reserved), 0) FROM historical_hold)
      + (SELECT coalesce(sum(coalesce(actual, reserved)), 0) FROM attempts) + NEW.reserved > {CAP}
-BEGIN SELECT RAISE(ABORT, 'combined authorization ceiling'); END"""
+BEGIN SELECT RAISE(ABORT, 'combined authorization ceiling'); END"""  # noqa: S608
 
 
 def require_private_file(path: Path):

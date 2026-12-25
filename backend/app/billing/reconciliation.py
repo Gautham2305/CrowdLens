@@ -6,7 +6,8 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from backend.app.db.models import CreditLedgerEntry as Entry, Organization
+from backend.app.db.models import CreditLedgerEntry as Entry
+from backend.app.db.models import Organization
 
 
 @dataclass(frozen=True)

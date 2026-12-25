@@ -3,14 +3,14 @@
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select, text
-
+from backend.app.billing.entitlements import resolve_access
 from backend.app.billing.ledger import grant_credits, reconcile_whop_payment_receipt
 from backend.app.config import get_settings
 from backend.app.db.models import AuditLog, Organization
 from backend.app.db.session import get_admin_session, get_tenant_session
 from backend.app.detectors.usability import _shortest_path_length, compute_journey_analytics
 from backend.tests.test_run_admission_integration import workspaces  # noqa: F401
+from sqlalchemy import select, text
 
 
 @pytest.mark.asyncio
@@ -24,7 +24,7 @@ async def test_restricted_session_lookup_and_scoped_audit(workspaces, monkeypatc
         assert not await db.scalar(text("SELECT session_id FROM public.cl_session('invalid')"))
     def forbidden():
         raise AssertionError("ordinary session lookup used privileged credentials")
-    monkeypatch.setattr("backend.app.auth.service.get_admin_session", forbidden)
+    monkeypatch.setattr("backend.app.auth.service.get_service_session", forbidden)
     response = await client.post("/api/runs/estimate", headers=headers, json={"agent_count": 5})
     assert response.status_code == 200 and response.json()["blocking_reason"]
     url = f"/api/environments/{env}/verification"
@@ -46,6 +46,10 @@ async def test_cumulative_partial_then_full_reversal(workspaces, monkeypatch):
     async with get_admin_session() as db:
         await grant_credits(db, org_id=org, delta=100, entry_type="grant_topup", reference_id="whop_pay:"+payment,
                             description="Synthetic local scenario")
+    async with get_tenant_session(org) as db:
+        # The pack is sold for runs with up to 20 personas, also without a subscription. It includes no schedule.
+        assert not (await resolve_access(db, org)).reason(20) and (await resolve_access(db, org)).reason(1, scheduled=True)
+        assert (await resolve_access(db, actors[1][0])).reason(20)
     for amount, expected in [(11, 93), (11, 93), (22, 83), (5, 83), (110, 3)]:
         async with get_admin_session() as db:
             event = {**receipt, "refunded_amount": amount}
@@ -54,6 +58,8 @@ async def test_cumulative_partial_then_full_reversal(workspaces, monkeypatch):
             await reconcile_whop_payment_receipt(db, receipt=event)
             account = await db.get(Organization, org)
             assert account.credit_balance == expected and not account.credit_debt
+        async with get_tenant_session(org) as db:
+            assert bool((await resolve_access(db, org)).reason(20)) is (amount == 110)
     async with get_admin_session() as db:
         with pytest.raises(ValueError):
             await reconcile_whop_payment_receipt(db, receipt={**receipt, "refunded_amount": 115})

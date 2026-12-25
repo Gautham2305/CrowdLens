@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import csv
-import html
 import io
 import json
+import re
 import xml.etree.ElementTree as ET
 from typing import Any
 
 from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
 from backend.app.evidence.confirmation import evidence_status, finding_disposition, published_provenance
+from backend.app.reporting.html_report import standalone_report
+from backend.app.reporting.regression_spec import regression_spec
 
 
 def _status(finding: dict[str, Any]) -> str:
@@ -30,58 +32,21 @@ def _disposition(finding: dict[str, Any]) -> str:
                                finding.get("evidence_refs"))
 
 
-def generate_playwright_spec(entry_url: str, findings: list[dict[str, Any]]) -> str:
-    """Emit standalone, human-readable Playwright TypeScript reproduction tests for verified findings."""
-    test_blocks: list[str] = []
-    for idx, f in enumerate(findings):
-        if f.get("contract_version") == 2:
-            if f.get("independent_verification") == "independently_verified" and _disposition(f) == "confirmed_defect":
-                affected = f["affected"]
-                test_blocks.append(
-                    f"test('Accessible button name {idx + 1}', async ({{ page }}) => {{\n"
-                    f"  await page.goto({json.dumps(affected['url'])});\n"
-                    f"  const target = page.locator({json.dumps('css=' + affected['selector'])});\n"
-                    "  await expect(target).toHaveCount(1);\n  await expect(target).toBeVisible();\n"
-                    "  await expect(target).toHaveRole('button');\n  await expect(target).toHaveAccessibleName(/\\S/);\n});"
-                )
-            continue
-        repro = f.get("reproduction") or {}
-        actions = repro.get("recorded_actions") or []
-        if _status(f) != "browser_reproduced" or not actions:
-            continue
-        target_url = (f.get("affected") or {}).get("url") or entry_url
-        safe_title = json.dumps(f"{idx + 1}: {f.get('title', 'Finding')}")
-        lines = [
-            f"test({safe_title}, async ({{ page }}) => {{",
-            "  const pageErrors: string[] = [];",
-            "  page.on('pageerror', (err) => pageErrors.push(err.message));",
-            f"  await page.goto({json.dumps(target_url)});",
-        ]
-        for act in actions:
-            atype = act.get("action_type")
-            bun = act.get("locator_bundle") or {}
-            css = bun.get("css")
-            if atype == "click" and css:
-                lines.append(f"  await page.locator({json.dumps(css)}).first().click();")
-            elif atype == "type" and css:
-                val = json.dumps(act.get("input_value") or "")
-                lines.append(f"  await page.locator({json.dumps(css)}).first().fill({val});")
-            elif atype == "press_key":
-                key = json.dumps(act.get("input_value") or "Tab")
-                lines.append(f"  await page.keyboard.press({key});")
-        lines.append("  expect(pageErrors, 'Expected zero uncaught page errors').toEqual([]);")
-        lines.append("});")
-        test_blocks.append("\n".join(lines))
-
-    if not test_blocks:
-        test_blocks.append(
-            f"test('baseline entry loads cleanly', async ({{ page }}) => {{\n  const res = await page.goto({json.dumps(entry_url)});\n  expect(res?.status()).toBeLessThan(400);\n}});"
-        )
-
-    return "import { test, expect } from '@playwright/test';\n\n" + "\n\n".join(test_blocks) + "\n"
+def export_problem(run: dict[str, Any]) -> str | None:
+    """Why an empty export of this run is not a clean result. A build that reads the file has to stop on it."""
+    if run["status"] != "completed":
+        return f"This run {'failed' if run['status'] == 'failed' else 'was stopped'} before it finished. Its list of defects is not complete."
+    if not run["manifest_verified"]:
+        return "The stored evidence of this run does not match its signature, so no finding counts as confirmed."
+    return None
 
 
-def generate_sarif_report(run_id: str, entry_url: str, findings: list[dict[str, Any]]) -> dict[str, Any]:
+def generate_playwright_spec(findings: list[dict[str, Any]], problem: str | None = None) -> str:
+    spec = regression_spec([row for row in findings if _disposition(row) == "confirmed_defect"])
+    return spec + f'\ntest("The CrowdLens run is valid", () => {{ throw new Error({json.dumps(problem)}); }});\n' if problem else spec
+
+
+def generate_sarif_report(run_id: str, entry_url: str, findings: list[dict[str, Any]], problem: str | None = None) -> dict[str, Any]:
     """Emit SARIF 2.1.0 compatible with GitHub Code Scanning / CI tools."""
     sev_to_level = {"critical": "error", "high": "error", "medium": "warning", "low": "note", "info": "note"}
     rules: list[dict[str, Any]] = []
@@ -125,6 +90,8 @@ def generate_sarif_report(run_id: str, entry_url: str, findings: list[dict[str, 
         "runs": [
             {
                 "tool": {"driver": {"name": "CrowdLens", "version": "0.1.0", "rules": rules}},
+                "invocations": [{"executionSuccessful": not problem, **({"toolExecutionNotifications": [
+                    {"level": "error", "message": {"text": problem}}]} if problem else {})}],
                 "results": results,
                 "properties": {"run_id": run_id},
             }
@@ -132,11 +99,17 @@ def generate_sarif_report(run_id: str, entry_url: str, findings: list[dict[str, 
     }
 
 
-def generate_junit_xml(run_id: str, findings: list[dict[str, Any]]) -> str:
+# XML 1.0 cannot hold these characters, not even escaped.
+_NOT_XML = re.compile("[^\t\n\r\u0020-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
+
+
+def generate_junit_xml(run_id: str, findings: list[dict[str, Any]], problem: str | None = None) -> str:
     failures = sum(_disposition(f) == "confirmed_defect" for f in findings)
-    suite = ET.Element("testsuite", name=f"CrowdLens Run {run_id}", tests=str(max(1, len(findings))),
+    suite = ET.Element("testsuite", name=f"CrowdLens Run {run_id}", tests=str(max(1, len(findings) + bool(problem))), errors=str(int(bool(problem))),
                        failures=str(failures), skipped=str(len(findings) - failures))
-    if not findings:
+    if problem:
+        ET.SubElement(ET.SubElement(suite, "testcase", classname="crowdlens.audit", name="run_is_valid"), "error", message=problem)
+    elif not findings:
         ET.SubElement(suite, "testcase", classname="crowdlens.audit", name="no_findings_reported")
     for f in findings:
         tc = ET.SubElement(suite, "testcase", classname=f"crowdlens.{f['engine']}", name=f["title"][:120])
@@ -145,6 +118,8 @@ def generate_junit_xml(run_id: str, findings: list[dict[str, Any]]) -> str:
             ET.SubElement(tc, "failure", message=f["summary"][:240], type=f["severity"])
         else:
             ET.SubElement(tc, "skipped", message=status)
+    for node in suite.iter():
+        node.attrib = {key: _NOT_XML.sub("\ufffd", value) for key, value in node.attrib.items()}
     return ET.tostring(suite, encoding="unicode")
 
 
@@ -185,60 +160,11 @@ def generate_standalone_html_report(
     coverage_map: list[dict[str, Any]],
     findings: list[dict[str, Any]],
     journey_analytics: dict[str, Any],
+    pictures: dict[str, bytes] | None = None,
+    problem: str | None = None,
 ) -> str:
-    rows_html = {key: [] for key in ("confirmed_defect", "reproduced_candidate", "advisory", "unconfirmed_candidate", "qualitative_observation", "measurement", "testing_limitation")}
-    for f in findings:
-        status = _disposition(f)
-        rows_html[status].append(
-            f"""<tr>
-              <td><span class="badge sev-{html.escape(f['severity'])}">{html.escape(f['severity'].upper())}</span></td>
-              <td><span class="badge prov">{html.escape(status.replace('_', ' '))}</span></td>
-              <td>{html.escape(f['category'])}</td>
-              <td><strong>{html.escape(f['title'])}</strong><br><small>{html.escape(f['summary'])}</small></td>
-              <td><code>{html.escape(json.dumps(f.get('affected') or {}, ensure_ascii=False))}<br>{html.escape(json.dumps(f.get('evidence_refs') or []))}</code></td>
-            </tr>"""
-        )
-
-    tables = "".join(f"<h2>{status.replace('_', ' ').title()} ({len(rows)})</h2><table>"
-                     "<thead><tr><th>Severity</th><th>Disposition</th><th>Category</th><th>Finding</th>"
-                     "<th>Affected element and evidence</th></tr></thead><tbody>" + "".join(rows) + "</tbody></table>"
-                     for status, rows in rows_html.items() if rows or status == "confirmed_defect")
-    terminal_engines = (run_meta.get("summary") or {}).get("engine_execution") or {}
-    coverage_rows = [{**item, **terminal_engines.get(item["engine"], {})} for item in coverage_map]
-    cov_html = "".join(f"<tr><td>{html.escape(c['engine'])}</td><td>{html.escape(c['status'])}</td>"
-                       f"<td>{html.escape(c['reason'])}</td></tr>" for c in coverage_rows)
-
-    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
-    <title>CrowdLens Report — {html.escape(str(app_brief.get('application_name', run_meta.get('id'))))}</title>
-    <style>
-      body{{font-family:'Plus Jakarta Sans',system-ui,sans-serif;color:#111827;margin:32px;line-height:1.5;}}
-      h1,h2{{margin:0 0 8px 0;}}
-      .meta{{color:#4b5563;font-size:13px;margin-bottom:24px;}}
-      table{{width:100%;border-collapse:collapse;margin:16px 0 28px 0;font-size:13px;}}
-      th,td{{border:1px solid #d8dfe9;padding:8px 10px;text-align:left;vertical-align:top;}}
-      th{{background:#eff2f6;font-weight:600;}}
-      .badge{{display:inline-block;padding:2px 7px;border-radius:4px;font-size:11px;font-weight:600;font-family:monospace;}}
-      .sev-critical{{background:#ffe4e6;color:#be123c;}} .sev-high{{background:#ffedd5;color:#c2410c;}}
-      .sev-medium{{background:#fef3c7;color:#b45309;}} .sev-low{{background:#e0f2fe;color:#0369a1;}}
-      .prov{{background:#eef2ff;color:#3730a3;}}
-      .disclaimer{{background:#f8fafc;border-left:3px solid #6366f1;padding:10px 14px;font-size:12px;color:#374151;margin:16px 0;}}
-    </style></head><body>
-    <h1>CrowdLens Assessment Report: {html.escape(str(app_brief.get('application_name', 'Target Application')))}</h1>
-    <div class="meta">Run ID: {html.escape(str(run_meta.get('id')))} | Mode: {html.escape(str(run_meta.get('mode')))} | Agents: {run_meta.get('agent_count')} | Cost: ${float(run_meta.get('actual_cost_usd', 0)):.4f}</div>
-    <div class="disclaimer">
-      <strong>Evidence provenance:</strong> Reproduced means a repeat check observed the same symptom. Measured findings show
-      instrument output and observed findings record an event from one journey. Review both against the affected context.
-      Synthetic behavioral observations summarize simulated persona interactions.
-    </div>
-    <h2>Executive Summary</h2>
-    <p>{html.escape(str(app_brief.get('purpose', '')))}</p>
-    <p>Verified task completions: {journey_analytics.get('completed_verified', 0)}/{journey_analytics.get('total_sessions', 0)} |
-       Average path efficiency: {journey_analytics.get('avg_path_efficiency') if journey_analytics.get('avg_path_efficiency') is not None else 'Unavailable'} |
-       Findings identified: {len(findings)}</p>
-    <h2>Engine Coverage & Applicability Map</h2>
-    <table><thead><tr><th>Engine</th><th>Status</th><th>Detail</th></tr></thead><tbody>{cov_html}</tbody></table>
-    {tables}
-    </body></html>"""
+    return standalone_report(run_meta=run_meta, app_brief=app_brief, coverage_map=coverage_map, findings=findings,
+                             journey_analytics=journey_analytics, disposition=_disposition, pictures=pictures, problem=problem)
 
 
 async def render_pdf_report(html_content: str) -> bytes:
@@ -279,5 +205,3 @@ def diff_findings_against_baseline(
         "fixed_signatures": list(base_sigs.keys() - cur_sigs.keys()),
     }
 
-
-_ = json.dumps

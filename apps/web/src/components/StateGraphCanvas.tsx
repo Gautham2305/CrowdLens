@@ -29,7 +29,6 @@ export interface ActiveAgentMarker {
   persona_id: string;
   persona_name: string;
   state_signature: string;
-  frustration: number;
 }
 
 export function StateGraphCanvas({
@@ -62,45 +61,24 @@ export function StateGraphCanvas({
 
       return {
         id: st.state_signature,
-        position: { x: col * 260 + 24, y: row * 145 + 24 },
+        position: { x: col * 340 + 24, y: row * 145 + 24 },
         data: {
           label: (
             <div className="min-w-[205px] text-left">
               <div className="flex items-center justify-between gap-2">
-                <span className="truncate font-mono text-[11px] text-[var(--accent)]">
+                <span className="truncate text-[13px] font-semibold text-[var(--accent-text)]">
                   {shortPath}
                 </span>
-                <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                <span className="text-[13px] text-[var(--text-muted)]">
                   {st.understanding?.page_type || "view"}
                 </span>
               </div>
-              <div className="mt-0.5 truncate text-xs font-medium text-[var(--text-primary)]">
+              <div className="mt-0.5 truncate text-sm font-medium text-[var(--text-primary)]">
                 {st.title || shortPath}
               </div>
               {here.length > 0 && (
-                <div className="mt-2 flex flex-wrap gap-1">
-                  {here.slice(0, 6).map((agent) => (
-                    <span
-                      key={agent.persona_id}
-                      title={`${agent.persona_name} (frustration ${agent.frustration.toFixed(2)})`}
-                      className="inline-flex items-center rounded px-1.5 py-0.5 font-mono text-[10px] font-medium text-white"
-                      style={{
-                        backgroundColor:
-                          agent.frustration >= 0.7
-                            ? "var(--prov-reproduced)"
-                            : agent.frustration >= 0.35
-                              ? "var(--prov-observed)"
-                              : "var(--accent)",
-                      }}
-                    >
-                      {agent.persona_name.slice(0, 3)}
-                    </span>
-                  ))}
-                  {here.length > 6 && (
-                    <span className="font-mono text-[10px] text-[var(--text-secondary)]">
-                      +{here.length - 6}
-                    </span>
-                  )}
+                <div className="mt-2 text-[13px] text-[var(--text-secondary)]">
+                  Here now: {here.slice(0, 3).map((agent) => agent.persona_name).join(", ")}{here.length > 3 && ` and ${here.length - 3} more`}
                 </div>
               )}
             </div>
@@ -111,9 +89,9 @@ export function StateGraphCanvas({
           color: "var(--text-primary)",
           border:
             here.length > 0
-              ? "1.5px solid var(--accent)"
+              ? "2px solid var(--accent-text)"
               : "1px solid var(--border-subtle)",
-          borderRadius: 6,
+          borderRadius: 4,
           padding: "8px 10px",
           width: 220,
         },
@@ -132,9 +110,9 @@ export function StateGraphCanvas({
         source: e.from,
         target: e.to,
         label: e.label ? e.label.slice(0, 22) : undefined,
-        markerEnd: { type: MarkerType.ArrowClosed, width: 14, height: 14, color: "#64748b" },
-        style: { stroke: "#475569", strokeWidth: 1.25 },
-        labelStyle: { fill: "#93a3b8", fontSize: 10, fontFamily: "IBM Plex Mono, monospace" },
+        markerEnd: { type: MarkerType.ArrowClosed, width: 14, height: 14, color: "var(--text-muted)" },
+        style: { stroke: "var(--text-muted)", strokeWidth: 1.25 },
+        labelStyle: { fill: "var(--text-secondary)", fontSize: 12 },
         labelBgStyle: { fill: "var(--bg-canvas)", fillOpacity: 0.9 },
       });
     });
@@ -142,17 +120,9 @@ export function StateGraphCanvas({
     return { rfNodes: nodes, rfEdges: flowEdges };
   }, [states, edges, activeAgents]);
 
-  if (states.length === 0) {
-    return (
-      <div className="flex h-72 items-center justify-center rounded border border-dashed border-[var(--border-subtle)] text-xs text-[var(--text-muted)]">
-        Awaiting application state discovery...
-      </div>
-    );
-  }
-
   return (
-    <div className="h-[360px] w-full overflow-hidden rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
-      <ReactFlow nodes={rfNodes} edges={rfEdges} fitView proOptions={{ hideAttribution: true }}>
+    <div role="group" aria-label={`Map of ${states.length} pages`} className="h-[360px] w-full overflow-hidden rounded-[4px] bg-[var(--bg-canvas)]">
+      <ReactFlow className="page-map" nodes={rfNodes} edges={rfEdges} fitView nodesDraggable={false} nodesConnectable={false} edgesFocusable={false} preventScrolling={false}>
         <Background gap={20} size={1} color="var(--border-subtle)" />
         <Controls showInteractive={false} />
       </ReactFlow>

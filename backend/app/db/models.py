@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     DateTime,
     Float,
@@ -79,6 +80,9 @@ class Organization(Base, TimestampMixin):
     credit_debt: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
     reserved_credits: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     retention_days: Mapped[int] = mapped_column(Integer, default=90, nullable=False)
+    model_processing: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true", nullable=False)
+    evidence_pictures: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
+    status: Mapped[str] = mapped_column(String(16), default="active", server_default="active", nullable=False)
     owner_user_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
@@ -167,6 +171,8 @@ class BillingWebhookEvent(Base):
     transition_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     status: Mapped[str] = mapped_column(String(32), default="processed", nullable=False)
     error_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+    amount_cents: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    currency: Mapped[str | None] = mapped_column(String(8), nullable=True)
     received_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, server_default=text("CURRENT_TIMESTAMP"), nullable=False
     )
@@ -183,6 +189,8 @@ class BillingCheckoutIntent(Base):
     plan_slug: Mapped[str] = mapped_column(String(64), nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     used_payment_id: Mapped[str | None] = mapped_column(String(128), unique=True, nullable=True)
+    payment_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    payment_failed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class Project(Base, TimestampMixin):
@@ -217,6 +225,7 @@ class Environment(Base, TimestampMixin):
     sandbox_attestation_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     allowed_third_party_origins: Mapped[list[str]] = mapped_column(JSONB, default=list, nullable=False)
     observe_read_paths: Mapped[list[str]] = mapped_column(JSONB, default=list, nullable=False)
+    observe_scope: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict, nullable=False)
 
 
 class DomainVerification(Base, TimestampMixin):
@@ -364,6 +373,7 @@ class Run(Base, TimestampMixin):
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    evidence_expired_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class Persona(Base, TimestampMixin):
@@ -549,6 +559,7 @@ class LoadTest(Base, TimestampMixin):
     duration_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
     k6_script_text: Mapped[str] = mapped_column(Text, nullable=False)
+    abort_requested: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
     abort_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     metrics_json: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict, nullable=False)
 
@@ -680,4 +691,7 @@ class HumanCompanionTask(Base, TimestampMixin):
     share_token: Mapped[str] = mapped_column(String(96), unique=True, nullable=False, index=True)
     task_title: Mapped[str] = mapped_column(String(240), nullable=False)
     task_instructions: Mapped[str] = mapped_column(Text, nullable=False)
+    # Imported into companion_submissions by migration 019. Kept only for rollback.
     submissions_json: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list, nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

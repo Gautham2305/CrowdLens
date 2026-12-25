@@ -6,14 +6,18 @@ from types import SimpleNamespace
 
 import httpx2
 import pytest
-
 from backend.app.agent.journey import Action, Journey, element_identity, page_context
 from backend.app.agent.runtime import verify_journey_completion
 from backend.app.appintel.explorer import DiscoveryResult, _deterministic_fallback_brief, discover_application
 from backend.app.appintel.intelligence import (
-    ApplicationInterpretation, ProductionInterpretation, ProductionMasterResponse, build_intelligence, observed_objectives,
+    ApplicationInterpretation,
+    ProductionInterpretation,
+    ProductionMasterResponse,
+    build_intelligence,
+    observed_objectives,
     production_master_schema,
 )
+from backend.app.browser.network import ResourceJournal
 from backend.app.llm.gateway import AnthropicAdapter
 from backend.app.llm.routing import FAST_MODEL, REASONING_MODEL, choose_persona_model
 from backend.app.llm.structured import StructuredOutputError, validate_output
@@ -72,7 +76,7 @@ async def test_discovery_keeps_fragment_views_and_excludes_failed_documents(monk
 
     @asynccontextmanager
     async def open_session(_):
-        yield SimpleNamespace(page=Page())
+        yield SimpleNamespace(page=Page(), resources=ResourceJournal())
 
     async def capture(page, **_):
         links = [SimpleNamespace(role="link", name=name, href=url, type="", is_sensitive=False)

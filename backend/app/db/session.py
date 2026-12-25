@@ -5,7 +5,10 @@ from __future__ import annotations
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import datetime
+from typing import Literal
 
+from fastapi import Depends
 from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -18,6 +21,8 @@ from backend.app.config import get_settings
 
 _app_engine: AsyncEngine | None = None
 _admin_engine: AsyncEngine | None = None
+Service = Literal["auth", "billing", "platform"]
+_service_engines: dict[str, AsyncEngine] = {}
 
 
 class UnsafeDatabaseRole(RuntimeError):
@@ -59,6 +64,8 @@ def get_admin_engine() -> AsyncEngine:
     global _admin_engine
     if _admin_engine is None:
         settings = get_settings()
+        if settings.app_env == "production" and settings.service_role == "api":
+            raise RuntimeError("The production API has no control-role access.")
         _admin_engine = create_async_engine(
             settings.database_admin_url,
             pool_size=5,
@@ -68,10 +75,24 @@ def get_admin_engine() -> AsyncEngine:
     return _admin_engine
 
 
+def get_service_engine(service: Service) -> AsyncEngine:
+    """Narrow request-path role. Only local development may fall back to the control role."""
+    if service not in _service_engines:
+        settings = get_settings()
+        url = settings.service_database_url(service)
+        if not url:
+            return get_admin_engine()
+        engine = create_async_engine(url, pool_size=3, max_overflow=5, pool_pre_ping=True)
+        event.listen(engine.sync_engine, "checkout", _assert_restricted_connection)
+        _service_engines[service] = engine
+    return _service_engines[service]
+
+
 def reset_engines() -> None:
     global _app_engine, _admin_engine
     _app_engine = None
     _admin_engine = None
+    _service_engines.clear()
 
 
 def _session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
@@ -79,16 +100,28 @@ def _session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
 
 
 @asynccontextmanager
-async def get_admin_session() -> AsyncIterator[AsyncSession]:
-    """System-level session (migrations, auth bootstrap, webhooks before org binding)."""
-    factory = _session_factory(get_admin_engine())
-    async with factory() as session:
+async def _transaction(engine: AsyncEngine) -> AsyncIterator[AsyncSession]:
+    async with _session_factory(engine)() as session:
         try:
             yield session
             await session.commit()
         except Exception:
             await session.rollback()
             raise
+
+
+@asynccontextmanager
+async def get_admin_session() -> AsyncIterator[AsyncSession]:
+    """Control session for the worker's queue, spend gateway and maintenance. Never used by a request handler."""
+    async with _transaction(get_admin_engine()) as session:
+        yield session
+
+
+@asynccontextmanager
+async def get_service_session(service: Service) -> AsyncIterator[AsyncSession]:
+    """Cross-tenant work limited to one service's own tables, under row security."""
+    async with _transaction(get_service_engine(service)) as session:
+        yield session
 
 
 @asynccontextmanager
@@ -118,6 +151,15 @@ async def get_db_dependency() -> AsyncIterator[AsyncSession]:
         except Exception:
             await session.rollback()
             raise
+
+
+# The transaction ends before the response leaves. See TENANT_DB.
+PUBLIC_DB = Depends(get_db_dependency, scope="function")
+
+
+async def database_now(db: AsyncSession) -> datetime:
+    """Leases compare against one clock. A worker's own clock can be wrong."""
+    return (await db.execute(text("SELECT clock_timestamp()"))).scalar_one()
 
 
 async def bind_session_tenant(session: AsyncSession, org_id: uuid.UUID) -> None:

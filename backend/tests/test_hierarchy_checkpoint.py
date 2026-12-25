@@ -3,7 +3,6 @@ import sqlite3
 from contextlib import closing
 
 import pytest
-
 from backend.app.llm.pricing import RequestEstimate
 from backend.evals import hierarchy_preflight
 from backend.evals.hierarchy_bridge import CAP, SONNET, PilotLedger, RelayError

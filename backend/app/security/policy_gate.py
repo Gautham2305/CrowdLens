@@ -12,6 +12,8 @@ from enum import IntEnum
 from typing import Literal
 from urllib.parse import unquote, urlparse
 
+from backend.app.security.ssrf import destination_in_scope
+
 
 class ActionRisk(IntEnum):
     READ = 0
@@ -69,6 +71,9 @@ class ProposedAction:
     is_credential_handle: bool = False
     target_is_external_link: bool = False
     observed_panel_control: bool = False
+    # Set only while the owner's read scope refuses every state-changing request at the network boundary.
+    # Labels can still deny the press. They never permit it.
+    effects_contained: bool = False
 
 
 @dataclass(frozen=True)
@@ -93,15 +98,8 @@ def _origin_matches(target_url: str, allowed_origins: set[str]) -> bool:
     parsed = urlparse(target_url)
     if not parsed.scheme:
         return not parsed.netloc and not target_url.startswith("//")
-    if parsed.scheme.lower() not in {"http", "https"}:
-        return False
-    host = (parsed.hostname or "").lower()
-    host_port = f"{host}:{parsed.port}" if parsed.port else host
-    return (
-        host in allowed_origins
-        or host_port in allowed_origins
-        or any(host.endswith("." + o) for o in allowed_origins if ":" not in o)
-    )
+    # The network proxy decides with this same function, so the two can never disagree about a host.
+    return destination_in_scope(target_url, allowed_origins)
 
 
 def classify_action_risk(action: ProposedAction, ctx: PolicyContext) -> ActionRisk:
@@ -113,7 +111,7 @@ def classify_action_risk(action: ProposedAction, ctx: PolicyContext) -> ActionRi
     if ctx.mode == "observe":
         if action.action_type == "click" and (
             not action.target_is_external_link or action.element_role != "link"
-        ) and not action.observed_panel_control:
+        ) and not action.observed_panel_control and not action.effects_contained:
             return ActionRisk.SUBMIT
         if action.action_type == "press_key" and action.element_label not in {"Tab", "Shift+Tab"} and not (
             action.observed_panel_control and action.element_role == "tab" and action.element_label in {"ArrowRight", "ArrowLeft"}
@@ -122,7 +120,7 @@ def classify_action_risk(action: ProposedAction, ctx: PolicyContext) -> ActionRi
         if action.action_type == "hover":
             return ActionRisk.SUBMIT
 
-    if action.action_type in {"scroll", "wait_for", "inspect_text", "back", "read_inbox", "finish", "abandon", "report_issue"}:
+    if action.action_type in {"scroll", "wait_for", "inspect_text", "back", "finish", "abandon", "report_issue"}:
         return ActionRisk.READ
 
     combined_text = f"{action.element_label} {action.element_role}".strip()
@@ -132,7 +130,10 @@ def classify_action_risk(action: ProposedAction, ctx: PolicyContext) -> ActionRi
         if re.search(r"\b(logout|unsubscribe|signout|delete|remove|confirm|submit)\b", combined_text, re.I):
             return ActionRisk.ACCOUNT_MUTATION
 
-    if action.is_payment_field or FINANCIAL_KEYWORDS.search(combined_text):
+    # "Annual billing" names a subject, not a payment. While the network boundary refuses every write, the subject alone is no reason
+    # to leave a control untested. Words that announce a payment still deny the press.
+    stated = re.sub(r"\bbilling\b", " ", combined_text, flags=re.I) if action.effects_contained and ctx.mode == "observe" else combined_text
+    if action.is_payment_field or FINANCIAL_KEYWORDS.search(stated):
         return ActionRisk.FINANCIAL
 
     if DESTRUCTIVE_KEYWORDS.search(combined_text):
@@ -151,8 +152,10 @@ def classify_action_risk(action: ProposedAction, ctx: PolicyContext) -> ActionRi
     if ACCOUNT_MUTATION_KEYWORDS.search(combined_text):
         return ActionRisk.ACCOUNT_MUTATION
 
-    if action.is_form_submit or (
-        action.action_type == "click" and action.element_role in {"button", "submit"} and not action.observed_panel_control
+    contained = action.effects_contained and ctx.mode == "observe"
+    if (action.is_form_submit and not contained) or (
+        action.action_type == "click" and action.element_role in {"button", "submit"}
+        and not action.observed_panel_control and not contained
     ):
         return ActionRisk.SUBMIT
 

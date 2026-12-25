@@ -47,11 +47,33 @@ def parse_defects(defects_param: str | None) -> set[str]:
     return {item.strip() for item in defects_param.split(",") if item.strip()}
 
 
+# Zero specificity, so a page that seeds a size defect still wins.
+BASE = "<style>:where(button){height:32px;padding:0 12px}</style>"
+
+
 def create_proving_ground_app() -> FastAPI:
     app = FastAPI(title="CrowdLens Proving Ground", docs_url=None, redoc_url=None)
 
     def _d_qs(defects: str | None) -> str:
         return f"defects={defects}" if defects is not None else "defects=all"
+
+    @app.middleware("http")
+    async def chosen_variant(request: Request, call_next):
+        """The load profile drops query strings, as it must for a customer's site. The variant then comes from the caller of the benchmark."""
+        if _pg_state.get("variant") and "defects=" not in request.scope["query_string"].decode():
+            request.scope["query_string"] = (request.scope["query_string"].decode() + f"&defects={_pg_state['variant']}").strip("&").encode()
+        return await call_next(request)
+
+    @app.middleware("http")
+    async def protections(request: Request, call_next):
+        """The clean variant has to be clean on every page, or a correct finding there would count as a mistake."""
+        response = await call_next(request)
+        seeded = "SEC-SAAS-01" in parse_defects(request.query_params.get("defects")) and request.url.path.startswith("/saas")
+        if not seeded:
+            for name, value in {"Content-Security-Policy": "default-src 'self' 'unsafe-inline' data:", "X-Frame-Options": "DENY",
+                                "X-Content-Type-Options": "nosniff", "Referrer-Policy": "strict-origin-when-cross-origin"}.items():
+                response.headers.setdefault(name, value)
+        return response
 
     # ------------------------------------------------------------------
     # 1. WORKSPACE SAAS (/saas)
@@ -60,12 +82,6 @@ def create_proving_ground_app() -> FastAPI:
     async def saas_home(request: Request, defects: str | None = Query(default="all")) -> HTMLResponse:
         active = parse_defects(defects)
         qs = _d_qs(defects)
-        headers: dict[str, str] = {}
-        if "SEC-SAAS-01" not in active:
-            headers["Content-Security-Policy"] = "default-src 'self' 'unsafe-inline'"
-            headers["X-Frame-Options"] = "DENY"
-            headers["X-Content-Type-Options"] = "nosniff"
-            headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
 
         skip_link = "" if "A11Y-SAAS-03" in active else '<a href="#main" class="skip">Skip to content</a>'
         help_contrast = "#9ca3af" if "A11Y-SAAS-03" in active else "#475569"
@@ -81,10 +97,10 @@ def create_proving_ground_app() -> FastAPI:
         )
         html = f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
         <meta name="viewport" content="width=device-width,initial-scale=1">
-        <title>WorkspaceSaaS — Team Ops</title>
+        {BASE}<title>WorkspaceSaaS — Team Ops</title>
         <style>
           body{{font-family:system-ui,sans-serif;margin:0;padding:24px;background:#f8fafc;color:#0f172a;}}
-          .nav{{display:flex;gap:16px;align-items:center;border-bottom:1px solid #cbd5e1;padding-bottom:12px;}}
+          .nav{{display:flex;flex-wrap:wrap;gap:16px;align-items:center;border-bottom:1px solid #cbd5e1;padding-bottom:12px;}}
           .help{{color:{help_contrast};font-size:14px;}}
           .skip{{position:absolute;left:8px;top:4px;}}
         </style></head><body>
@@ -107,7 +123,7 @@ def create_proving_ground_app() -> FastAPI:
         </main>
         <script>function openHelp(){{ window.location.href='/saas/settings?{qs}'; }}</script>
         </body></html>"""
-        return HTMLResponse(html, headers=headers)
+        return HTMLResponse(html)
 
     @app.get("/saas/onboarding", response_class=HTMLResponse)
     async def saas_onboarding(defects: str | None = Query(default="all")) -> HTMLResponse:
@@ -124,7 +140,7 @@ def create_proving_ground_app() -> FastAPI:
             else ""
         )
         return HTMLResponse(f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
-        <meta name="viewport" content="width=device-width,initial-scale=1"><title>Onboarding — WorkspaceSaaS</title></head>
+        <meta name="viewport" content="width=device-width,initial-scale=1">{BASE}<title>Onboarding — WorkspaceSaaS</title></head>
         <body><main><h1>Create your workspace</h1>
         <p>{jargon}</p>
         <form action="/saas/dashboard?{qs}" method="get">
@@ -140,7 +156,7 @@ def create_proving_ground_app() -> FastAPI:
         qs = _d_qs(defects)
         overflow_css = "min-width:680px;" if "RESP-SAAS-01" in active else "max-width:100%;overflow-x:auto;"
         return HTMLResponse(f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
-        <meta name="viewport" content="width=device-width,initial-scale=1"><title>Pricing — WorkspaceSaaS</title>
+        <meta name="viewport" content="width=device-width,initial-scale=1">{BASE}<title>Pricing — WorkspaceSaaS</title>
         <style>body{{margin:0;padding:16px;font-family:system-ui,sans-serif;}} .matrix{{border:1px solid #cbd5e1;padding:16px;{overflow_css}}}</style>
         </head><body><main><h1>Simple Pricing</h1>
         <div class="matrix">
@@ -166,7 +182,7 @@ def create_proving_ground_app() -> FastAPI:
             else ""
         )
         return HTMLResponse(f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
-        <meta name="viewport" content="width=device-width,initial-scale=1"><title>Dashboard — WorkspaceSaaS</title></head>
+        <meta name="viewport" content="width=device-width,initial-scale=1">{BASE}<title>Dashboard — WorkspaceSaaS</title></head>
         <body><main><h1>Workspace Dashboard</h1>
         <p><a href="/saas?{qs}">Home</a> | <a href="/saas/pricing?{qs}">Pricing</a></p>
         <form onsubmit="createProject(event)">
@@ -231,12 +247,13 @@ def create_proving_ground_app() -> FastAPI:
             """
         )
         return HTMLResponse(f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
-        <meta name="viewport" content="width=device-width,initial-scale=1"><title>Settings — WorkspaceSaaS</title></head>
+        <meta name="viewport" content="width=device-width,initial-scale=1">{BASE}<title>Settings — WorkspaceSaaS</title></head>
         <body><main><h1>Workspace Settings</h1>
         <button id="open-help" onclick="const d=document.getElementById('help-drawer');d.hidden=false;document.getElementById('trap-a').focus();">Open Help Drawer</button>
         <div id="help-drawer" role="dialog" aria-label="Help">
-          <button id="trap-a">Help Topic 1</button>
-          <button id="trap-b">Help Topic 2</button>
+          <button id="trap-a" onclick="document.getElementById('topic').textContent='Invite people from the dashboard.'">Help Topic 1</button>
+          <button id="trap-b" onclick="document.getElementById('topic').textContent='Billing starts after the trial.'">Help Topic 2</button>
+          <p id="topic" role="status"></p>
           <button id="close-help" onclick="document.getElementById('help-drawer').hidden=true">Close</button>
         </div>
         <p><a href="/saas/cancel?{qs}">Cancel Subscription</a></p>
@@ -248,7 +265,7 @@ def create_proving_ground_app() -> FastAPI:
         qs = _d_qs(defects)
         price = "$59/mo" if "PAY-SAAS-01" in active else "$49/mo"
         return HTMLResponse(f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
-        <meta name="viewport" content="width=device-width,initial-scale=1"><title>Checkout — WorkspaceSaaS</title>
+        <meta name="viewport" content="width=device-width,initial-scale=1">{BASE}<title>Checkout — WorkspaceSaaS</title>
         <script>window.STRIPE_PUBLISHABLE_KEY = "pk_test_51CrowdLensTest000000000000";</script>
         </head><body><main><h1>Pro Subscription Checkout</h1>
         <p data-testid="checkout-price">Total due today: <strong>{price}</strong></p>
@@ -303,7 +320,7 @@ def create_proving_ground_app() -> FastAPI:
         qs = _d_qs(defects)
         entitled = _pg_state["subscriptions"].get("active", False)
         status = "Free Tier (Entitlement Not Updated)" if ("PAY-SAAS-03" in active or not entitled) else "Pro Plan Active"
-        return HTMLResponse(f"""<!doctype html><html lang="en"><head><title>Billing — WorkspaceSaaS</title></head>
+        return HTMLResponse(f"""<!doctype html><html lang="en"><head>{BASE}<title>Billing — WorkspaceSaaS</title></head>
         <body><main><h1>Billing Status</h1><p id="sub-status">{status}</p>
         <a href="/saas/cancel?{qs}">Cancel Subscription</a></main></body></html>""")
 
@@ -313,11 +330,11 @@ def create_proving_ground_app() -> FastAPI:
         qs = _d_qs(defects)
         max_steps = 6 if "PAY-SAAS-04" in active else 1
         if step <= max_steps:
-            return HTMLResponse(f"""<!doctype html><html lang="en"><head><title>Cancel Subscription</title></head>
+            return HTMLResponse(f"""<!doctype html><html lang="en"><head><meta name="viewport" content="width=device-width,initial-scale=1">{BASE}<title>Cancel Subscription</title></head>
             <body><main><h1>Confirm Cancellation (Step {step} of {max_steps})</h1>
             <a href="/saas/cancel?{qs}&step={step + 1}">Continue Cancellation</a></main></body></html>""")
         _pg_state["subscriptions"]["active"] = False
-        return HTMLResponse("<!doctype html><html><body><main><h1>Subscription Cancelled</h1></main></body></html>")
+        return HTMLResponse(f"<!doctype html><html lang='en'><head><meta name='viewport' content='width=device-width,initial-scale=1'>{BASE}<title>Cancelled</title></head><body><main><h1>Subscription Cancelled</h1></main></body></html>")
 
     # ------------------------------------------------------------------
     # 2. COMMERCE FLOW (/shop)
@@ -339,7 +356,7 @@ def create_proving_ground_app() -> FastAPI:
             else ""
         )
         return HTMLResponse(f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
-        <meta name="viewport" content="width=device-width,initial-scale=1"><title>CommerceFlow</title></head>
+        <meta name="viewport" content="width=device-width,initial-scale=1">{BASE}<title>CommerceFlow</title></head>
         <body><main>
           <h1>CommerceFlow Gear</h1>
           <nav><a href="/shop/cart?{qs}">Cart (1)</a> | <a href="/shop/checkout?{qs}">Checkout</a></nav>
@@ -350,8 +367,9 @@ def create_proving_ground_app() -> FastAPI:
             <button type="submit">Search</button>
           </form>
           <div>
-            <button style="{chip_style}">Keyboards</button>
-            <button style="{chip_style}">Mice</button>
+            <button style="{chip_style}" onclick="document.getElementById('picked').textContent='Keyboards only'">Keyboards</button>
+            <button style="{chip_style}" onclick="document.getElementById('picked').textContent='Mice only'">Mice</button>
+            <p id="picked" role="status"></p>
           </div>
           <article>
             <img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='80' height='60'><rect width='80' height='60' fill='%23334155'/></svg>" {alt_attr}>
@@ -359,14 +377,14 @@ def create_proving_ground_app() -> FastAPI:
             <a href="/shop/cart?{qs}">Add to Cart</a>
           </article>
           <p><a href="/shop?{qs}&page={page + 1}">Next Page ({page + 1})</a></p>
-        </main><script>{cls_script}</script></body></html>""", headers={"Set-Cookie": "shop_sid=abc123; Path=/" if "SEC-SHOP-01" in active else "shop_sid=abc123; Path=/; HttpOnly; Secure; SameSite=Lax"})
+        </main><script>{cls_script}</script></body></html>""", headers={"Set-Cookie": "shop_sid=9f2c7a41e08b4d6f93ab51c2; Path=/" if "SEC-SHOP-01" in active else "shop_sid=9f2c7a41e08b4d6f93ab51c2; Path=/; HttpOnly; Secure; SameSite=Lax"})
 
     @app.get("/shop/search", response_class=HTMLResponse)
     async def shop_search(q: str = "", defects: str | None = Query(default="all")) -> HTMLResponse:
         active = parse_defects(defects)
         if "FUNC-SHOP-02" in active and any(ord(c) > 127 for c in q):
             return HTMLResponse("<h1>500 Internal Server Error</h1><p>ASCII codec failure</p>", status_code=500)
-        return HTMLResponse(f"<!doctype html><html><body><main><h1>Results for {q}</h1><p>1 item found</p></main></body></html>")
+        return HTMLResponse(f"<!doctype html><html lang='en'><head><meta name='viewport' content='width=device-width,initial-scale=1'>{BASE}<title>Results</title></head><body><main><h1>Results for {q}</h1><p>1 item found</p></main></body></html>")
 
     @app.get("/shop/cart", response_class=HTMLResponse)
     async def shop_cart(defects: str | None = Query(default="all")) -> HTMLResponse:
@@ -383,7 +401,7 @@ def create_proving_ground_app() -> FastAPI:
             else "margin-top:16px;background:#f1f5f9;padding:8px;"
         )
         return HTMLResponse(f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
-        <meta name="viewport" content="width=device-width,initial-scale=1"><title>Cart — CommerceFlow</title></head>
+        <meta name="viewport" content="width=device-width,initial-scale=1">{BASE}<title>Cart — CommerceFlow</title></head>
         <body style="margin:0;padding:16px;min-height:100vh;"><main>
           <h1>Your Cart</h1>
           <label>Promo code <input id="promo-code"></label>
@@ -409,7 +427,7 @@ def create_proving_ground_app() -> FastAPI:
             else ""
         )
         return HTMLResponse(f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
-        <meta name="viewport" content="width=device-width,initial-scale=1"><title>Checkout — CommerceFlow</title></head>
+        <meta name="viewport" content="width=device-width,initial-scale=1">{BASE}<title>Checkout — CommerceFlow</title></head>
         <body><main><h1>Shipping Details</h1>
         <form onsubmit="val(event)">
           <label>Email <input id="email" type="text"></label>
@@ -440,9 +458,14 @@ def create_proving_ground_app() -> FastAPI:
             if "SEC-BOOK-03" in active
             else ""
         )
+        leak = "&token=secret_query_leak_12345" if "SEC-BOOK-02" in active else ""
+        cover = "position:absolute;left:0;top:0;width:260px;height:60px;background:#0f172a;color:#fff;" if "RESP-BOOK-01" in active else "padding:8px;"
+        slots = (f"<style>.side{{padding:8px}}@media (min-width:700px) and (max-width:900px){{.side{{{cover}}}}}</style>"
+                 '<div style="position:relative"><a id="slot-0900" style="display:inline-block;padding:14px 20px" href="#guest-email">09:00</a>'
+                 '<div class="side">Opening hours</div></div>')
         sourcemap_ref = '<script src="/book/app.js"></script>' if "SEC-BOOK-01" in active else ""
         return HTMLResponse(f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
-        <meta name="viewport" content="width=device-width,initial-scale=1"><title>BookingPortal</title>
+        <meta name="viewport" content="width=device-width,initial-scale=1">{BASE}<title>BookingPortal</title>
         <style>{focus_css}</style></head><body><main>
           <h1>Schedule Consultation</h1>
           {injection}
@@ -451,7 +474,8 @@ def create_proving_ground_app() -> FastAPI:
             <label for="guest-email">Email</label><input id="guest-email" name="email" type="email" required>
             <button type="submit" id="book-submit">Confirm Booking</button>
           </form>
-          <p><a href="/book?{qs}&token=secret_query_leak_12345">Permalink</a></p>
+          {slots}
+          <p><a href="/book?{qs}{leak}">Permalink</a></p>
         </main>{sourcemap_ref}</body></html>""")
 
     @app.get("/book/app.js")
@@ -489,12 +513,15 @@ def create_proving_ground_app() -> FastAPI:
     async def heldout_clinic(defects: str | None = Query(default="all")) -> HTMLResponse:
         active = parse_defects(defects)
         qs = _d_qs(defects)
-        unlabelled_cal = '<button class="cal-day">15</button>' if "HO-A11Y-01" in active else '<button class="cal-day" aria-label="November 15">15</button>'
+        choose = "document.getElementById('doc-msg').textContent='15 November chosen'"
+        name = "" if "HO-A11Y-01" in active else ' aria-label="November 15"'
+        unlabelled_cal = f'<button class="cal-day"{name} onclick="{choose}">15</button>'
         reset_js = "window.missingClinicReset();" if "HO-FUNC-01" in active else "document.getElementById('doc-msg').textContent='Filter reset';"
         perf_js = "const t=performance.now()+1800;while(performance.now()<t){}" if "HO-PERF-01" in active else ""
+        bundle = '<script src="/heldout/clinic-bundle.js"></script>' if "HO-SEC-01" in active else ""
         chat_css = "position:fixed;bottom:0;right:0;left:0;height:80px;background:#0f172a;color:#fff;" if "HO-RESP-01" in active else "margin-top:20px;"
         return HTMLResponse(f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
-        <meta name="viewport" content="width=device-width,initial-scale=1"><title>ClinicCare Portal</title></head>
+        <meta name="viewport" content="width=device-width,initial-scale=1">{BASE}<title>ClinicCare Portal</title></head>
         <body><main>
           <h1>ClinicCare Patient Portal</h1>
           <button onclick="{reset_js}">Reset Filter</button>
@@ -502,22 +529,30 @@ def create_proving_ground_app() -> FastAPI:
           {unlabelled_cal}
           <a href="/heldout/clinic/book?{qs}">Book Appointment</a> |
           <a href="/heldout/clinic/copay?{qs}">Pay Copay ($25)</a>
-          <div style="margin-top:320px;"><a href="/heldout/clinic/book?{qs}">Confirm Appointment</a></div>
+          <div style="margin-top:900px;"><a href="/heldout/clinic/book?{qs}">Confirm Appointment</a></div>
           <div style="{chat_css}">Clinic Support Chat</div>
-        </main><script>{perf_js}</script></body></html>""")
+        </main><script>{perf_js}</script>{bundle}</body></html>""")
+
+    @app.get("/heldout/clinic-bundle.js")
+    async def clinic_bundle() -> PlainTextResponse:
+        return PlainTextResponse("window.clinic = {};\n//# sourceMappingURL=clinic-bundle.js.map\n", media_type="application/javascript")
+
+    @app.get("/heldout/clinic-bundle.js.map")
+    async def clinic_bundle_map() -> JSONResponse:
+        return JSONResponse({"version": 3, "sources": ["src/clinic.ts"], "mappings": "AAAA"})
 
     @app.get("/heldout/clinic/book", response_class=HTMLResponse)
     async def heldout_clinic_book(defects: str | None = Query(default="all")) -> HTMLResponse:
         active = parse_defects(defects)
         jargon = "Provide your CPT/ICD-10 EOB coordination-of-benefits payer ID." if "HO-UX-01" in active else "Enter your insurance member ID."
-        return HTMLResponse(f"""<!doctype html><html><body><main>
+        return HTMLResponse(f"""<!doctype html><html lang="en"><head><meta name="viewport" content="width=device-width,initial-scale=1">{BASE}<title>Book visit</title></head><body><main>
         <h1>Book Visit</h1><p>{jargon}</p></main></body></html>""")
 
     @app.get("/heldout/clinic/copay", response_class=HTMLResponse)
     async def heldout_clinic_copay(defects: str | None = Query(default="all")) -> HTMLResponse:
         active = parse_defects(defects)
         price = "$35" if "HO-PAY-01" in active else "$25"
-        return HTMLResponse(f"""<!doctype html><html><head><title>Copay Checkout</title>
+        return HTMLResponse(f"""<!doctype html><html lang="en"><head><meta name="viewport" content="width=device-width,initial-scale=1">{BASE}<title>Copay Checkout</title>
         <script>window.STRIPE_PUBLISHABLE_KEY="pk_test_51ClinicSandbox000";</script></head>
         <body><main><h1>Patient Copay</h1><p data-testid="checkout-price">Amount due: {price}</p>
         <form><label>Card <input name="cardNumber"></label><button>Pay {price}</button></form></main></body></html>""")

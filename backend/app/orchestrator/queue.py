@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import socket
 import time
@@ -12,29 +11,39 @@ import uuid
 from collections.abc import Callable, Coroutine
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
-from sqlalchemy import and_, case, func, or_, select, update
-from sqlalchemy.exc import DBAPIError
 from asyncpg import PostgresConnectionError
-from sqlalchemy.orm import aliased
+from sqlalchemy import CursorResult, and_, case, func, or_, select, text, update
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from backend.app.db.models import DurableJob, Organization, Run, ScheduledRun
-from backend.app.db.session import get_admin_session
+from backend.app.db.session import database_now, get_admin_session, get_tenant_session
 from backend.app.orchestrator.admission import lock_job_run, release_run
 from backend.app.orchestrator.lease_guard import LeaseGuard
 from backend.app.orchestrator.recovery import KEY as UNITS_KEY
 from backend.app.security.egress_proxy import WorkerNetworkLease
+from backend.app.stops import INTERNAL, RunStopped
 
 _CRON_ALIASES = {
     "@hourly": "0 * * * *", "@daily": "0 0 * * *", "@midnight": "0 0 * * *",
     "@weekly": "0 0 * * 0", "@monthly": "0 0 1 * *", "@yearly": "0 0 1 1 *", "@annually": "0 0 1 1 *",
 }
 _LOG = logging.getLogger(__name__)
+# What a customer waits for. When the last attempt is lost, the request must say so instead of waiting for ever.
+_ABANDONED = {
+    "persona_interview": "UPDATE public.persona_interviews SET status = 'failed' WHERE id = CAST(:key AS uuid) AND status = 'pending'",
+    "report_pdf": """UPDATE public.report_exports SET status = 'failed', completed_at = CURRENT_TIMESTAMP
+                     WHERE run_id = CAST(:key AS uuid) AND status = 'pending'""",
+    "load_test": """UPDATE public.load_tests SET status = 'failed', abort_reason = 'The worker stopped before the test finished.'
+                    WHERE id = CAST(:key AS uuid) AND status IN ('queued','running')""",
+}
+_ABANDONED_KEY = {"persona_interview": "interview_id", "report_pdf": "run_id", "load_test": "load_test_id"}
 _IDLE_RETRY_SECONDS = 8.0
-_MONTHS = dict(zip("jan feb mar apr may jun jul aug sep oct nov dec".split(), range(1, 13), strict=True))
-_WEEKDAYS = dict(zip("sun mon tue wed thu fri sat".split(), range(7), strict=True))
+_MONTHS: dict[str, int] = dict(zip("jan feb mar apr may jun jul aug sep oct nov dec".split(), range(1, 13), strict=True))
+_WEEKDAYS: dict[str, int] = dict(zip("sun mon tue wed thu fri sat".split(), range(7), strict=True))
 
 
 def _cron_field(value: str, low: int, high: int, labels: dict[str, int] | None = None) -> set[int]:
@@ -140,7 +149,7 @@ class DurableJobQueue:
             # still avoids racing finalization and cancellation of individual jobs.
             if not await db.scalar(select(func.pg_try_advisory_xact_lock(1129074261, 1))):
                 return None
-            now = await db.scalar(select(func.clock_timestamp()))
+            now = await database_now(db)
             expired = (await db.scalars(select(DurableJob).where(
                 DurableJob.status == "running", DurableJob.lease_expires_at < now,
                 DurableJob.attempts >= DurableJob.max_attempts,
@@ -194,7 +203,7 @@ class DurableJobQueue:
 
     async def heartbeat_job(self, job_id: uuid.UUID, attempt: int) -> None:
         async with get_admin_session() as db:
-            now = await db.scalar(select(func.clock_timestamp()))
+            now = await database_now(db)
             result = await db.execute(
                 update(DurableJob)
                 .where(DurableJob.id == job_id, DurableJob.locked_by == self.worker_id,
@@ -206,7 +215,7 @@ class DurableJobQueue:
                 )
             )
 
-            if result.rowcount != 1:
+            if cast(CursorResult[Any], result).rowcount != 1:
                 raise RuntimeError("Worker lease lost.")
 
     async def complete_job(self, job_id: uuid.UUID, attempt: int | None = None) -> None:
@@ -219,7 +228,7 @@ class DurableJobQueue:
                 stmt = stmt.where(DurableJob.attempts == attempt)
             await db.execute(stmt.values(status="completed", lease_expires_at=None))
 
-    async def fail_job(self, job_id: uuid.UUID, error_msg: str, attempt: int) -> None:
+    async def fail_job(self, job_id: uuid.UUID, error_msg: str, attempt: int, told: str | None = None) -> None:
         async with get_admin_session() as db:
             res = await db.execute(select(DurableJob).where(
                 DurableJob.id == job_id, DurableJob.status == "running",
@@ -233,19 +242,27 @@ class DurableJobQueue:
             run = await lock_job_run(db, job) if job.job_type == "execute_run" else None
             if run is not None and run.status in {"completed", "cancelled"}:
                 job.status = run.status
+            elif (run is not None and run.status == "running" and not run.cancel_requested and UNITS_KEY in job.payload_json
+                    and job.attempts < job.max_attempts):
+                # Finished seats and checks are saved. The next attempt continues after them and repeats none.
+                job.status = "pending"
+                job.available_at = datetime.now(UTC) + timedelta(seconds=5 * job.attempts)
             elif job.attempts >= job.max_attempts or (run is not None and run.status != "queued"):
-                await self._mark_terminal_failure(db, job, error_msg, run=run)
+                await self._mark_terminal_failure(db, job, error_msg, run=run, told=told)
             else:
                 job.status = "pending"
                 job.available_at = datetime.now(UTC) + timedelta(seconds=5 * job.attempts)
             job.lease_expires_at = None
 
     @staticmethod
-    async def _mark_terminal_failure(db: AsyncSession, job: DurableJob, error_msg: str, *, run: Run | None = None) -> None:
+    async def _mark_terminal_failure(db: AsyncSession, job: DurableJob, error_msg: str, *, run: Run | None = None,
+                                     told: str | None = None) -> None:
         job.status = "failed"
         job.payload_json = {k: v for k, v in job.payload_json.items() if k != UNITS_KEY}
         job.last_error = error_msg[:2000]
         job.lease_expires_at = None
+        if job.job_type in _ABANDONED:
+            await db.execute(text(_ABANDONED[job.job_type]), {"key": job.payload_json[_ABANDONED_KEY[job.job_type]]})
         if job.job_type == "execute_run":
             run = run if run is not None else await lock_job_run(db, job)
             if run is not None and run.status in {"queued", "running"}:
@@ -253,15 +270,14 @@ class DurableJobQueue:
                 job.status = status
                 run.cancel_requested = True
                 await release_run(db, run, status=status)
+                if status == "failed":
+                    run.summary_json = {**(run.summary_json or {}), "stopped_reason": told or INTERNAL}
 
-    async def request_run_cancellation(self, run_id: uuid.UUID, *, org_id: uuid.UUID | None = None) -> str:
-        async with get_admin_session() as db:
-            criteria = [Run.id == run_id]
-            if org_id is not None:
-                criteria.append(Run.org_id == org_id)
-            owner = await db.scalar(select(Run.org_id).where(*criteria))
-            if owner is None:
-                return "missing"
+    async def request_run_cancellation(self, run_id: uuid.UUID, *, org_id: uuid.UUID) -> str:
+        """Cancel inside the owning workspace. The caller has already resolved who owns the run."""
+        owner = org_id
+        async with get_tenant_session(org_id) as db:
+            criteria = [Run.id == run_id, Run.org_id == org_id]
             # Workers lock the execution job before taking the tenant and run
             # locks. Keep that order so cancellation can fence a claimed job.
             jobs = (await db.scalars(select(DurableJob).where(
@@ -350,6 +366,7 @@ class DurableJobQueue:
 
             async def _hb(
                 jid: uuid.UUID = job_id, attempt: int = job.attempts, stop: asyncio.Event = stop_ev,
+                claimed: DurableJob = job, guard: LeaseGuard | None = guard,
             ) -> None:
                 interval = self.lease_seconds / 4.0
                 renew = time.monotonic() + interval
@@ -360,7 +377,7 @@ class DurableJobQueue:
                     if guard:
                         guard.tick()
                     async with asyncio.timeout(min(5.0, interval)):
-                        await self._check_claim(job)
+                        await self._check_claim(claimed)
                         if time.monotonic() >= renew:
                             await self.heartbeat_job(jid, attempt)
                             renew = time.monotonic() + interval
@@ -391,7 +408,8 @@ class DurableJobQueue:
                 frames = traceback.extract_tb(cause.__traceback__)
                 frame = next((frame for frame in reversed(frames) if "/backend/app/" in frame.filename.replace("\\", "/")), None)
                 location = f" in {Path(frame.filename).name}:{frame.lineno}" if frame else ""
-                await self.fail_job(job_id, f"Job execution failed ({type(cause).__name__}){location}.", job.attempts)
+                await self.fail_job(job_id, f"Job execution failed ({type(cause).__name__}){location}.", job.attempts,
+                                    str(cause) if isinstance(cause, RunStopped) else None)
             finally:
                 stop_ev.set()
                 if guard:

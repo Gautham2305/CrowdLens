@@ -1,8 +1,9 @@
-FROM docker.io/library/node:22-alpine AS builder
+FROM docker.io/library/node:22.24.0-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS builder
 WORKDIR /app
 ARG BACKEND_INTERNAL_URL=http://api:8000
 ENV BACKEND_INTERNAL_URL=${BACKEND_INTERNAL_URL}
 ENV NEXT_TELEMETRY_DISABLED=1
+ENV NEXT_OUTPUT=standalone
 
 COPY apps/web/package.json apps/web/package-lock.json ./
 RUN npm ci
@@ -10,21 +11,22 @@ RUN npm ci
 COPY apps/web ./
 RUN mkdir -p public && npm run build
 
-FROM docker.io/library/node:22-alpine AS runner
+FROM docker.io/library/node:22.24.0-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS runner
 WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=3000
+ENV HOSTNAME=0.0.0.0
 ENV NEXT_TELEMETRY_DISABLED=1
 
-RUN addgroup --system --gid 1001 nodejs && adduser --system --uid 1001 nextjs
+# The server needs Node alone. A package manager in the image only adds things to patch. Alpine packages take the fixes of the build day.
+RUN apk upgrade --no-cache && addgroup --system --gid 1001 nodejs && adduser --system --uid 1001 nextjs \
+    && rm -rf /usr/local/lib/node_modules /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /opt/yarn* /usr/local/bin/yarn*
 
-COPY --from=builder /app/package.json ./package.json
-COPY --from=builder /app/node_modules ./node_modules
-COPY --from=builder /app/.next ./.next
+COPY --from=builder /app/.next/standalone ./
+COPY --from=builder /app/.next/static ./.next/static
 COPY --from=builder /app/public ./public
-COPY --from=builder /app/next.config.ts ./next.config.ts
 
 USER nextjs
 EXPOSE 3000
 
-CMD ["npm", "run", "start"]
+CMD ["node", "server.js"]

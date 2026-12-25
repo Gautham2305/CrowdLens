@@ -1,22 +1,46 @@
+{
+	servers {
+		# Name a content network here only when one stands in front. Everyone else's X-Forwarded-For is discarded.
+		# The default is a documentation address that no machine has.
+		trusted_proxies static {$TRUSTED_PROXIES:192.0.2.1/32}
+		trusted_proxies_strict
+		timeouts {
+			read_header 10s
+			read_body 30s
+			idle 2m
+		}
+		max_header_size 32KB
+	}
+}
+
 {$CROWDLENS_DOMAIN:localhost} {
-    encode zstd gzip
+	encode zstd gzip
 
-    header {
-        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
-        X-Content-Type-Options "nosniff"
-        X-Frame-Options "DENY"
-        Referrer-Policy "strict-origin-when-cross-origin"
-        Permissions-Policy "geolocation=(), microphone=(), camera=()"
-        -Server
-    }
+	# Start at one day. Raise it to 31536000 after a month without a certificate problem. A browser cannot be told to
+	# forget this value, so subdomains and the preload list stay out until every subdomain is known to serve HTTPS.
+	header {
+		Strict-Transport-Security "max-age={$HSTS_MAX_AGE:86400}"
+		?X-Content-Type-Options "nosniff"
+		?Referrer-Policy "strict-origin-when-cross-origin"
+		?Permissions-Policy "camera=(), geolocation=(), microphone=()"
+		-Server
+		-X-Powered-By
+	}
 
-    handle /api/* {
-        reverse_proxy api:8000 {
-            flush_interval -1
-        }
-    }
+	# Every page and API answer sets its own framing and content policy.
+	handle /api/* {
+		request_body {
+			max_size 1MB
+		}
+		reverse_proxy api:8000 {
+			flush_interval -1
+		}
+	}
 
-    handle {
-        reverse_proxy web:3000
-    }
+	handle {
+		request_body {
+			max_size 64KB
+		}
+		reverse_proxy web:3000
+	}
 }

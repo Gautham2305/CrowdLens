@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import threading
 import time
 import uuid
@@ -17,7 +18,7 @@ from backend.app.detectors.accessibility import run_accessibility_engine
 from backend.app.detectors.cross_browser import run_cross_browser_engine
 from backend.app.detectors.functional import run_functional_engine
 from backend.app.detectors.load import compile_har_to_k6, run_authorized_load_test
-from backend.app.detectors.payments import run_payments_engine
+from backend.app.detectors.payments import SandboxCheckout, run_payments_engine
 from backend.app.detectors.performance import run_performance_engine
 from backend.app.detectors.responsive import run_responsive_engine
 from backend.app.detectors.security_hygiene import run_security_hygiene_engine
@@ -95,7 +96,8 @@ async def test_all_nine_engines_against_proving_ground_and_exporters(proving_gro
             agent_outcomes=[],
         )
         assert a11y_meta["states_scanned"] >= 3
-        assert any("focus trap" in f.title.lower() or "axe-core" in f.title.lower() for f in a11y_f)
+        assert "keyboard_focus_trap" in {f.evidence_detail.get("root_cause") for f in a11y_f}
+        assert any(f.evidence_detail.get("rule_id") and f.standards for f in a11y_f)
 
         # 4. Responsive Engine (horizontal overflow on pricing + shop cart occlusion)
         resp_f = await run_responsive_engine(
@@ -104,7 +106,7 @@ async def test_all_nine_engines_against_proving_ground_and_exporters(proving_gro
             discovered_states=states + [{"url": f"{proving_ground_server}/shop/cart?defects=all"}],
         )
         assert any("overflow" in f.title.lower() for f in resp_f)
-        assert any("occluded" in f.title.lower() for f in resp_f)
+        assert any(f.evidence_detail.get("root_cause") == "control_occluded" for f in resp_f)
 
         # 5. Cross-Browser Engine (Chromium, Firefox, WebKit)
         xbr_f, xbr_meta = await run_cross_browser_engine(
@@ -121,7 +123,11 @@ async def test_all_nine_engines_against_proving_ground_and_exporters(proving_gro
                 RuntimeWarning,
                 stacklevel=1,
             )
-        assert any("Unsupported Safari/Firefox" in f.summary or "error" in f.title.lower() for f in xbr_f)
+        if len(xbr_meta["verified_engines"]) > 1:
+            assert any("Unsupported Safari/Firefox" in f.summary or "error" in f.title.lower() for f in xbr_f)
+        else:
+            assert not os.environ.get("CROWDLENS_REQUIRE_ALL_BROWSERS"), "every pinned browser must be installed"
+            assert xbr_f == [], "one engine cannot establish a cross-browser difference"
 
         # 6. Performance Engine (Web Vitals + Lighthouse)
         perf_f, perf_meta = await run_performance_engine(
@@ -139,11 +145,11 @@ async def test_all_nine_engines_against_proving_ground_and_exporters(proving_gro
             discovered_states=states,
             fingerprint=disc_saas.fingerprint,
             mode="sandbox",
+            checkout=SandboxCheckout(paid_text="Pro Plan Active"),
         )
         assert pay_meta["card_entry_executed"] is True
         assert pay_meta["cancellation_steps"] >= 5
-        assert any("price mismatch" in f.title.lower() for f in pay_f)
-        assert any("entitlement" in f.title.lower() for f in pay_f)
+        assert {f.evidence_detail["root_cause"] for f in pay_f} >= {"silent_decline", "entitlement_not_granted", "cancellation_friction"}
 
         # 7b. Live-payment hard refusal check (pk_live_ MUST block card input 100%)
         live_pay_f, live_pay_meta = await run_payments_engine(
@@ -163,6 +169,7 @@ async def test_all_nine_engines_against_proving_ground_and_exporters(proving_gro
             discovered_states=[
                 {"url": f"{proving_ground_server}/book?defects=all"},
                 {"url": f"{proving_ground_server}/shop?defects=all"},
+                {"url": f"{proving_ground_server}/saas?defects=all"},
             ],
             agent_outcomes=[],
         )
@@ -262,7 +269,8 @@ async def test_all_nine_engines_against_proving_ground_and_exporters(proving_gro
             }
             for i, v in enumerate(verified)
         ]
-        assert "test(" in generate_playwright_spec(f"{proving_ground_server}/saas", f_dicts)
+        # Nothing here was independently verified, so the export makes no claim.
+        assert "confirmed no defect" in generate_playwright_spec(f_dicts)
         assert generate_sarif_report(run_id, proving_ground_server, f_dicts)["version"] == "2.1.0"
         assert "<testsuite" in generate_junit_xml(run_id, f_dicts)
         assert "severity,provenance" in generate_csv_export(f_dicts)

@@ -6,14 +6,13 @@ from hashlib import sha256
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
-
 from backend.app.billing.ledger import grant_credits, process_whop_webhook_idempotently, reconcile_whop_payment_receipt
 from backend.app.billing.provider import VerifiedWebhookEvent
 from backend.app.config import get_settings
 from backend.app.db.models import BillingCheckoutIntent, BillingWebhookEvent, CreditLedgerEntry, Organization, Run
 from backend.app.db.session import get_admin_session
 from backend.tests.test_run_admission_integration import workspaces  # noqa: F401
+from sqlalchemy import select
 
 
 @pytest.mark.asyncio
@@ -25,6 +24,9 @@ async def test_concurrent_settlement_late_readback_and_debt(workspaces, monkeypa
     settings = get_settings()
     monkeypatch.setattr(settings, "whop_company_id", company)
     monkeypatch.setattr(settings, "whop_plan_map_json", json.dumps({"builder": {"whop_plan_id": plan}}))
+    configured = settings.whop_plan_map_json
+    if delayed:  # The plan was not yet mapped when these deliveries arrived.
+        monkeypatch.setattr(settings, "whop_plan_map_json", "{}")
     now = datetime.now(UTC)
     async with get_admin_session() as db:
         owner = (await db.get(Organization, org)).owner_user_id
@@ -52,12 +54,11 @@ async def test_concurrent_settlement_late_readback_and_debt(workspaces, monkeypa
     else:
         assert sum(r["status"] == "processed" for r in results) == 1
     if delayed:
-        with monkeypatch.context() as unavailable:
-            unavailable.setattr(settings, "whop_plan_map_json", "{}")
-            async with get_admin_session() as db:
-                pending = await reconcile_whop_payment_receipt(db, receipt=receipt)
-                assert pending["status"] == "pending_reconciliation"
         async with get_admin_session() as db:
+            pending = await reconcile_whop_payment_receipt(db, receipt=receipt)
+            assert pending["status"] == "pending_reconciliation"
+        async with get_admin_session() as db:
+            monkeypatch.setattr(settings, "whop_plan_map_json", configured)
             changed = await reconcile_whop_payment_receipt(db, receipt={**receipt, "subtotal": 48})
             assert changed["conflicting_payload"] and not changed["processed"]
     async with get_admin_session() as db:

@@ -6,17 +6,19 @@ Instant Audits—never relying on hardcoded industry/SaaS/e-commerce templates.
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import math
 import uuid
 from collections import Counter
+from collections.abc import Mapping
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from backend.app.agent.objectives import ObjectiveCondition, ObjectiveContract
+from backend.app.agent.objectives import Feasibility, ObjectiveCondition, ObjectiveContract
 from backend.app.appintel.explorer import AppBrief, DiscoveryResult, InferredWorkflow
-from backend.app.appintel.intelligence import PERSONA_POPULATION_SIZE, ApplicationIntelligence, ObservedObjective
+from backend.app.appintel.intelligence import ApplicationIntelligence, ObservedObjective
 from backend.app.llm.gateway import LLMGateway
 from backend.app.perception.serializer import wrap_untrusted_content
 from backend.app.security.policy_gate import EnvironmentMode, PolicyContext
@@ -74,6 +76,10 @@ class PersonaMission(BaseModel):
     target_workflow: str
     postconditions: list[dict[str, str]]  # e.g. [{"type": "url_contains", "value": "/billing"}]
     max_steps: int = 18
+    # Earlier outcomes of a multi-step workflow, each with its own observable evidence.
+    milestones: list[list[dict[str, str]]] = Field(default_factory=list, max_length=2)
+    stage_goals: list[str] = Field(default_factory=list, max_length=3)
+    workflow_objective_ids: list[str] = Field(default_factory=list, max_length=3)
     user_motivation: str | None = None
     user_role: str | None = None
     journey_complexity: Literal["simple", "moderate", "complex", "exploratory"] | None = None
@@ -125,6 +131,48 @@ def _vision_from_key(vkey: str) -> VisionProfile:
     return VisionProfile(mode="standard")
 
 
+TRAITS = ("input_modality", "device", "reading_mode", "vision")
+# Combinations a real visitor can have. Coverage is measured against these eight and no others.
+MODALITY_DEVICES = {
+    "pointer": ("desktop_1440", "laptop_1280"), "touch": ("mobile_390", "tablet_768"),
+    "keyboard_only": ("desktop_1440", "laptop_1280"), "ax_tree_probe": ("desktop_1440", "laptop_1280"),
+}
+
+
+def _trait_pairs(item: Mapping[Any, Any]) -> list[tuple]:
+    return [((a, item[a]), (b, item[b])) for a, b in itertools.combinations(TRAITS, 2)]
+
+
+def population_coverage(personas: list[GeneratedPersona]) -> dict[str, Any]:
+    """Describe what this cohort can and cannot speak for. The report shows it beside the results."""
+    valid = {(modality, device) for modality, devices in MODALITY_DEVICES.items() for device in devices}
+    seats = Counter((p.behavioral_profile.input_modality, p.behavioral_profile.device.name) for p in personas)
+    goals = Counter(tuple(p.mission.workflow_objective_ids) or (p.mission.objective_id or p.mission.title,) for p in personas
+                    if p.mission.assignment_status != "unrecoverable")
+    assigned = sum(goals.values())
+    return {
+        "modality_by_viewport": {f"{modality} × {device}": seats[modality, device] for modality, device in sorted(valid)},
+        "uncovered": sorted(f"{modality} × {device}" for modality, device in valid if not seats[modality, device]),
+        "distinct_goals": len(goals),
+        "duplicate_goal_share": round((assigned - len(goals)) / assigned, 3) if assigned else None,
+        "multi_step_workflows": sum(len(p.mission.milestones) > 0 for p in personas),
+        "vision": dict(Counter(p.behavioral_profile.vision.mode for p in personas)),
+        "reading": dict(Counter(p.behavioral_profile.reading_mode for p in personas)),
+    }
+
+
+def _background(profile: BehavioralProfile, application: str) -> str:
+    """The profile in words. It says only what the profile sets, so a reader can trust it as a description of the simulation."""
+    skill = profile.digital_proficiency
+    comfort = "new to software like this" if skill < 0.4 else "comfortable with everyday software" if skill < 0.75 else "very experienced with software"
+    reads = {"scan": "scans pages quickly", "skim": "skims for what matters", "thorough": "reads pages carefully"}[profile.reading_mode]
+    moves = {"touch": "uses touch", "keyboard_only": "uses only the keyboard", "ax_tree_probe": "sees only what a screen reader is told",
+             "pointer": "uses a mouse"}[profile.input_modality]
+    cares = [words for words, on in (("is careful with anything that costs money or cannot be undone", profile.risk_aversion >= 0.7),
+                                     ("gives up early", profile.patience.max_failed_actions <= 2)) if on]
+    return f"Uses {application} for the first time. Is {comfort}, {reads} and {moves}." + (f" {' and '.join(cares).capitalize()}." if cares else "")
+
+
 def _sample_parameter_vectors(
     brief: AppBrief, count: int, is_instant_audit: bool
 ) -> list[dict[str, Any]]:
@@ -136,7 +184,7 @@ def _sample_parameter_vectors(
     # Mandatory distinct behavioral archetypes to guarantee non-homogeneous coverage
     seed_profiles: list[dict[str, Any]] = [
         {
-            "role_label": "Impatient Mobile Scanner",
+            "role_label": "Hurried phone user",
             "device": "mobile_390",
             "input_modality": "touch",
             "reading_mode": "scan",
@@ -149,7 +197,7 @@ def _sample_parameter_vectors(
             "error_proneness": 0.12,
         },
         {
-            "role_label": "Keyboard-Only Desktop Navigator",
+            "role_label": "Keyboard-only user",
             "device": "desktop_1440",
             "input_modality": "keyboard_only",
             "reading_mode": "skim",
@@ -162,7 +210,7 @@ def _sample_parameter_vectors(
             "error_proneness": 0.0,
         },
         {
-            "role_label": "Accessibility-Tree-Only Perception Probe",
+            "role_label": "Screen reader view",
             "device": "desktop_1440",
             "input_modality": "ax_tree_probe",
             "reading_mode": "thorough",
@@ -175,7 +223,7 @@ def _sample_parameter_vectors(
             "error_proneness": 0.0,
         },
         {
-            "role_label": "Cautious Novice Thorough Reader",
+            "role_label": "Cautious newcomer",
             "device": "laptop_1280",
             "input_modality": "pointer",
             "reading_mode": "thorough",
@@ -188,7 +236,7 @@ def _sample_parameter_vectors(
             "error_proneness": 0.16,
         },
         {
-            "role_label": "Color-Deficient Tablet User",
+            "role_label": "Color-blind tablet user",
             "device": "tablet_768",
             "input_modality": "touch",
             "reading_mode": "skim",
@@ -201,7 +249,7 @@ def _sample_parameter_vectors(
             "error_proneness": 0.10,
         },
         {
-            "role_label": "Power User Edge-Case Prober",
+            "role_label": "Expert user",
             "device": "desktop_1440",
             "input_modality": "pointer",
             "reading_mode": "scan",
@@ -221,42 +269,37 @@ def _sample_parameter_vectors(
     else:
         chosen = list(seed_profiles[:count])
 
-    # Combinatorial expansion up to N=20 using app-specific domain dimensions
-    dim_combos = list(
-        itertools.product(
-            seg_ids,
-            ["desktop_1440", "laptop_1280", "tablet_768", "mobile_390"],
-            ["scan", "skim", "thorough"],
-            ["standard", "zoom_200", "reflow_320", "reduced_motion"],
-        )
-    )
-    stride = next(value for value in range(13, 13 + len(dim_combos)) if math.gcd(value, len(dim_combos)) == 1)
-    combo_idx = 0
+    # Then add whichever combination covers the most pairs that no earlier seat has covered.
+    options = [dict(zip(TRAITS, values, strict=True)) for values in itertools.product(
+        MODALITY_DEVICES, DEVICE_CATALOG, ["scan", "skim", "thorough"], ["standard", "zoom_200", "reflow_320", "reduced_motion", "deuteranopia"])]
+    options = [item for item in options if item["device"] in MODALITY_DEVICES[item["input_modality"]]
+               and (item["vision"] != "reflow_320" or (item["input_modality"], item["device"]) == ("pointer", "laptop_1280"))
+               and (item["input_modality"] != "ax_tree_probe" or item["vision"] == "standard")]
+    covered = Counter(pair for item in chosen for pair in _trait_pairs(item))
+    seats = Counter((item["input_modality"], item["device"]) for item in chosen)
     while len(chosen) < count:
-        seg, dev, rmode, vis = dim_combos[(combo_idx * stride) % len(dim_combos)]
-        combo_idx += 1
-        prof = round(0.2 + ((combo_idx * 17) % 75) / 100.0, 2)
-        exp = round(0.15 + ((combo_idx * 23) % 80) / 100.0, 2)
-        chosen.append(
-            {
-                "role_label": f"{seg.replace('_', ' ').title()} ({dev}, {rmode})",
-                "segment_id": seg,
-                "device": dev,
-                "input_modality": "touch" if dev in {"mobile_390", "tablet_768"} else ("keyboard_only" if combo_idx % 5 == 0 else "pointer"),
-                "reading_mode": rmode,
-                "digital_proficiency": prof,
-                "domain_expertise": exp,
-                "patience": PatienceBudget(
-                    max_modeled_seconds=120 + (combo_idx % 4) * 70,
-                    max_failed_actions=2 + (combo_idx % 4),
-                    max_backtracks=2 + (combo_idx % 3),
-                ),
-                "risk_aversion": round(0.2 + ((combo_idx * 19) % 75) / 100.0, 2),
-                "price_sensitivity": round(0.2 + ((combo_idx * 29) % 75) / 100.0, 2),
-                "vision": vis,
-                "error_proneness": round(((combo_idx % 3) * 0.08), 2),
-            }
-        )
+        position = len(chosen)
+
+        def gain(item):
+            fresh = sum(not covered[pair] for pair in _trait_pairs(item))
+            # Every way of operating the product at every viewport comes before finer detail.
+            return (not seats[item["input_modality"], item["device"]], fresh, -seats[item["input_modality"], item["device"]])
+
+        best = max(options, key=gain)
+        covered.update(_trait_pairs(best))
+        seats[best["input_modality"], best["device"]] += 1
+        segment = seg_ids[position % len(seg_ids)]
+        chosen.append({
+            **best, "segment_id": segment,
+            "role_label": f"{segment.replace('_', ' ').strip().capitalize()} on {best['device'].split('_')[0]}",
+            "digital_proficiency": round(0.2 + ((position * 17) % 75) / 100.0, 2),
+            "domain_expertise": round(0.15 + ((position * 23) % 80) / 100.0, 2),
+            "patience": PatienceBudget(max_modeled_seconds=120 + (position % 4) * 70, max_failed_actions=2 + (position % 4),
+                                       max_backtracks=2 + (position % 3)),
+            "risk_aversion": round(0.2 + ((position * 19) % 75) / 100.0, 2),
+            "price_sensitivity": round(0.2 + ((position * 29) % 75) / 100.0, 2),
+            "error_proneness": round((position % 3) * 0.08, 2),
+        })
 
     # Assign app-specific domain dimensions round-robin across all selected vectors
     dims = brief.domain_dimensions
@@ -267,6 +310,9 @@ def _sample_parameter_vectors(
             domain_attrs[dim.name] = dim.levels[(i + d_idx) % len(dim.levels)]
         item["domain_attributes"] = domain_attrs
     return chosen
+
+
+NOT_CHOSEN = "You did not choose this check."
 
 
 def build_coverage_map(
@@ -283,99 +329,129 @@ def build_coverage_map(
         return req is None or name in req
 
     items: list[CoverageMapItem] = [
-        CoverageMapItem(engine="functional", status="scheduled" if _want("functional") else "inapplicable", reason="Active on all crawled & agent-visited states" if _want("functional") else "Excluded by run configuration"),
-        CoverageMapItem(engine="usability", status="scheduled" if _want("usability") else "inapplicable", reason="Active across persona journeys & heuristic audit" if _want("usability") else "Excluded by run configuration"),
-        CoverageMapItem(engine="accessibility", status="scheduled" if _want("accessibility") else "inapplicable", reason="axe-core on every unique state + keyboard walker + AX-tree probe" if _want("accessibility") else "Excluded by run configuration"),
-        CoverageMapItem(engine="responsive", status="scheduled" if _want("responsive") else "inapplicable", reason="Mobile 390px, Tablet 768px & Desktop 1440px geometry checks" if _want("responsive") else "Excluded by run configuration"),
-        CoverageMapItem(engine="cross_browser", status="scheduled" if _want("cross_browser") else "inapplicable", reason="Chromium, Firefox & WebKit execution differential" if _want("cross_browser") else "Excluded by run configuration"),
-        CoverageMapItem(engine="performance", status="scheduled" if _want("performance") else "inapplicable", reason="Live Core Web Vitals + Lighthouse + optional CrUX field telemetry" if _want("performance") else "Excluded by run configuration"),
-        CoverageMapItem(engine="security_hygiene", status="scheduled" if _want("security_hygiene") else "inapplicable", reason="Passive HTTP headers, cookies, mixed content, source maps & prompt-injection checks" if _want("security_hygiene") else "Excluded by run configuration"),
+        CoverageMapItem(engine="functional", status="scheduled" if _want("functional") else "inapplicable", reason="Every page that was read or that a persona visited" if _want("functional") else NOT_CHOSEN),
+        CoverageMapItem(engine="usability", status="scheduled" if _want("usability") else "inapplicable", reason="The journeys of the personas" if _want("usability") else NOT_CHOSEN),
+        CoverageMapItem(engine="accessibility", status="scheduled" if _want("accessibility") else "inapplicable", reason="The axe-core rules on every page, keyboard use and names for screen readers" if _want("accessibility") else NOT_CHOSEN),
+        CoverageMapItem(engine="responsive", status="scheduled" if _want("responsive") else "inapplicable", reason="Layout at 390, 768 and 1440 pixels wide" if _want("responsive") else NOT_CHOSEN),
+        CoverageMapItem(engine="cross_browser", status="scheduled" if _want("cross_browser") else "inapplicable", reason="The same pages in Chromium, Firefox and WebKit" if _want("cross_browser") else NOT_CHOSEN),
+        CoverageMapItem(engine="performance", status="scheduled" if _want("performance") else "inapplicable", reason="Loading and response times in our lab" if _want("performance") else NOT_CHOSEN),
+        CoverageMapItem(engine="security_hygiene", status="scheduled" if _want("security_hygiene") else "inapplicable", reason="Headers, cookies, mixed content, public source maps and hidden instructions" if _want("security_hygiene") else NOT_CHOSEN),
     ]
 
     # Payments engine applicability & safety guard
     if not _want("payments"):
-        items.append(CoverageMapItem(engine="payments", status="inapplicable", reason="Excluded by run configuration"))
+        items.append(CoverageMapItem(engine="payments", status="inapplicable", reason=NOT_CHOSEN))
     elif not (fp.get("payment_providers") or fp.get("has_checkout_flow")):
-        items.append(CoverageMapItem(engine="payments", status="inapplicable", reason="No payment provider or checkout workflow detected"))
+        items.append(CoverageMapItem(engine="payments", status="inapplicable", reason="No checkout was found."))
     elif fp.get("live_payment_detected"):
-        items.append(CoverageMapItem(engine="payments", status="blocked", reason="Live payment gateway detected (pk_live / production checkout); card entry hard-blocked"))
+        items.append(CoverageMapItem(engine="payments", status="blocked", reason="The checkout takes real payments, so CrowdLens did not touch it."))
     elif mode != "sandbox":
-        items.append(CoverageMapItem(engine="payments", status="unauthorized", reason=f"Payment checkout detected, but run mode is '{mode}' (requires Sandbox Attestation)"))
+        items.append(CoverageMapItem(engine="payments", status="unauthorized", reason="A checkout was found. It is tested only in an environment that you have marked as a sandbox."))
     elif not fp.get("payment_sandbox_verified"):
-        items.append(CoverageMapItem(engine="payments", status="blocked", reason="Checkout detected without verified sandbox test key; running read-only pricing checks only"))
+        items.append(CoverageMapItem(engine="payments", status="blocked", reason="The checkout is not proved to be in test mode, so only the prices were compared."))
     else:
-        items.append(CoverageMapItem(engine="payments", status="scheduled", reason="Verified sandbox payment environment detected; executing test card & price-consistency checks"))
+        items.append(CoverageMapItem(engine="payments", status="scheduled", reason="Test cards and prices in the sandbox checkout"))
 
     # Load engine applicability & authorization guard
     if not _want("load"):
-        items.append(CoverageMapItem(engine="load", status="inapplicable", reason="Excluded by run configuration"))
+        items.append(CoverageMapItem(engine="load", status="inapplicable", reason=NOT_CHOSEN))
     elif mode != "load" and not has_load_auth:
-        items.append(CoverageMapItem(engine="load", status="unauthorized", reason="Requires Domain Verification, Sandbox Attestation & Signed Load Authorization"))
+        items.append(CoverageMapItem(engine="load", status="unauthorized", reason="Needs a proved domain, a sandbox and your permission for load."))
     elif not has_load_auth:
-        items.append(CoverageMapItem(engine="load", status="unauthorized", reason="Missing active signed LoadAuthorization window"))
+        items.append(CoverageMapItem(engine="load", status="unauthorized", reason="No permission for load is valid now."))
     else:
-        items.append(CoverageMapItem(engine="load", status="scheduled", reason="Authorized HAR-to-k6 load & concurrent browser UX degradation probe"))
+        items.append(CoverageMapItem(engine="load", status="scheduled", reason="Many visitors at once, within your permission"))
 
     return items
 
 
-def _apply_observed_objective(persona: GeneratedPersona, objective: ObservedObjective, states: dict) -> None:
-    source = states[objective.source_state]
-    destination = states.get(objective.destination_state)
-    profile = persona.behavioral_profile
+def _focus(profile: BehavioralProfile) -> str:
     if profile.input_modality in {"keyboard_only", "ax_tree_probe"}:
-        focus = "Use keyboard navigation and note whether focus and control names explain the available choices."
-    elif profile.digital_proficiency < 0.55:
-        focus = "Look for plain-language guidance before acting and note where a first-time visitor would hesitate."
-    elif profile.device.has_touch:
-        focus = "Check whether controls and feedback remain discoverable at your touch viewport."
-    else:
-        focus = "Look for the most direct advertised option, then consider an alternative if it stops making progress."
+        return "Use keyboard navigation and note whether focus and control names explain the available choices."
+    if profile.digital_proficiency < 0.55:
+        return "Look for plain-language guidance before acting and note where a first-time visitor would hesitate."
+    if profile.device.has_touch:
+        return "Check whether controls and feedback remain discoverable at your touch viewport."
+    return "Look for the most direct advertised option, then consider an alternative if it stops making progress."
 
-    if destination and objective.section_heading:
-        goal = f"Find and review the {objective.section_heading} section. {focus}"
-        rules = [{"type": "url_exact", "value": destination["url"]},
-                 {"type": "viewport_heading", "value": objective.section_heading}]
-        feasibility = "witnessed_section"
-    elif destination and objective.panel_witness:
-        goal = f"Find and review the additional information associated with {objective.label}. {focus}"
-        rules = [{"type": "url_exact", "value": destination["url"]}, objective.panel_witness.model_dump()]
-        feasibility = "witnessed_control"
-    elif destination and objective.range_control_witness:
-        goal = f"Find the {objective.label} control and inspect how it is presented without changing its value. {focus}"
-        rules = [{"type": "url_exact", "value": destination["url"]}, objective.range_control_witness.model_dump()]
-        feasibility = "witnessed_link"
-    elif destination:
-        goal = f"Find the {objective.label} section. {focus}"
-        rules = [{"type": "url_exact", "value": destination["url"]},
-                 {"type": "heading_exact", "value": objective.destination_heading or destination["headings"][0]}]
-        feasibility = "witnessed_link"
+
+def objective_stage(objective: ObservedObjective, states: dict) -> tuple[str, list[dict[str, Any]], Feasibility]:
+    """State one outcome in a visitor's words, with the evidence that proves it and how discovery witnessed it."""
+    destination = states[objective.destination_state]
+    here = {"type": "url_exact", "value": destination["url"]}
+    if objective.section_heading:
+        return (f"Find and review the {objective.section_heading} section.",
+                [here, {"type": "viewport_heading", "value": objective.section_heading}], "witnessed_section")
+    if objective.operator:
+        operator = objective.operator
+        kind, _, shown = operator.reveals[0].partition("|")
+        last = operator.steps[-1].name
+        if operator.kind == "navigation":
+            evidence = {"type": "heading_exact", "value": shown} if kind == "heading" else {"type": "visible_role_name", "value": operator.reveals[0]}
+            return f"Reach the place that {last} leads to.", [{"type": "url_exact", "value": operator.destination_url}, evidence], "witnessed_link"
+        thing = {"heading": f"the {shown} view", "text": "the information it reveals"}.get(kind, f"the {shown} {kind}")
+        return (f"Use the interface to bring up {thing} through {last}.",
+                [{"type": "url_exact", "value": operator.url}, {"type": "revealed", "value": operator.reveals[0]}], "witnessed_operator")
+    if objective.panel_witness:
+        return (f"Find and review the additional information associated with {objective.label}.",
+                [here, objective.panel_witness.model_dump()], "witnessed_control")
+    if objective.range_control_witness:
+        return (f"Find the {objective.label} control and inspect how it is presented without changing its value.",
+                [here, objective.range_control_witness.model_dump()], "witnessed_link")
+    if objective.field_witness:
+        name = objective.field_witness.value.partition("|")[2]
+        return (f"Find the {objective.label} and work out what it needs. Inspect it only. Do not enter or submit anything.",
+                [here, {"type": "viewport_role_name", "value": f"{objective.field_witness.value.partition('|')[0]}|{name}"}], "witnessed_link")
+    return (f"Find the {objective.label} section.",
+            [here, {"type": "heading_exact", "value": objective.destination_heading or destination["headings"][0]}], "witnessed_link")
+
+
+def _apply_objectives(persona: GeneratedPersona, objectives: list[ObservedObjective], states: dict) -> None:
+    objective = objectives[0]
+    source = states[objective.source_state]
+    profile, focus = persona.behavioral_profile, _focus(persona.behavioral_profile)
+    goals: list[str] = []
+    stages: list[list[dict[str, Any]]] = []
+    feasibility: Feasibility = "observed_surface"
+    if states.get(objective.destination_state):
+        for item in objectives:
+            goal, rules, feasibility = objective_stage(item, states)
+            goals.append(goal)
+            stages.append(rules)
+        steps = goals if len(goals) == 1 else [f"{index}. {goal}" for index, goal in enumerate(goals, 1)]
+        goal = f"{' '.join(steps)} {focus}"
+        motivation = f"Locate the observed {objective.label} destination."
     else:
-        goals = {
+        reading = {
             "canvas": "Identify the workspace and discover which tools the interface makes available.",
             "form": "Determine what the form is for and what the visitor needs before completing it.",
             "controls": "Identify the primary controls and determine what the interface says they do.",
-            "reading": "Find the primary information and determine what a visitor can do next.",
-        }
+        }.get(objective.interaction, "Find the primary information and determine what a visitor can do next.")
         goal = f"Explore {objective.label}. Inspect two distinct named sections and compare their information. {focus}"
-        rules = []
-        feasibility = "observed_surface"
+        stages, feasibility, motivation = [[]], "observed_surface", reading
     source_heading = objective.starts_with_heading
+
+    def conditions(rules):
+        return tuple(ObjectiveCondition.model_validate(rule) for rule in rules)
+
+    identity = objective.id if len(objectives) == 1 else "workflow-" + hashlib.sha256(
+        ":".join(item.id for item in objectives).encode()).hexdigest()[:12]
     contract = ObjectiveContract(
-        id=objective.id, goal=goal, start_url=source["url"], kind="journey" if destination else "exploration",
-        feasibility=feasibility,
+        id=identity, goal=goal, start_url=source["url"], kind="journey" if stages[-1] else "exploration", feasibility=feasibility,
         start_conditions=(ObjectiveCondition(type="heading_exact", value=source_heading),) if source_heading else (),
-        completion=tuple(ObjectiveCondition.model_validate(rule) for rule in rules),
+        completion=conditions(stages[-1]), milestones=tuple(conditions(rules) for rules in stages[:-1]),
     )
+    complexity = "exploratory" if not stages[-1] else ("complex" if len(stages) > 2 else "moderate") if len(stages) > 1 else (
+        "moderate" if profile.digital_proficiency < 0.55 or not profile.device.has_touch else "simple")
     persona.mission = persona.mission.model_copy(update={
-        "title": f"{objective.kind.title()} · {objective.label}", "goal_description": goal,
-        "entry_url": source["url"], "target_workflow": objective.label, "postconditions": rules,
-        "objective_id": objective.id, "objective_kind": objective.kind, "interaction": objective.interaction,
-        "exploration_sections_required": 0 if destination else 2,
+        "title": ", then ".join(item.label for item in objectives)[:300], "goal_description": goal,
+        "entry_url": source["url"], "target_workflow": objectives[-1].label, "postconditions": stages[-1],
+        "milestones": stages[:-1], "stage_goals": goals, "workflow_objective_ids": [item.id for item in objectives],
+        "objective_id": identity, "objective_kind": objective.kind, "interaction": objectives[-1].interaction,
+        "exploration_sections_required": 0 if stages[-1] else 2,
         "objective_contract": contract, "objective_context": contract.destination_context,
-        "user_motivation": (f"Locate the observed {objective.label} destination." if destination else goals.get(objective.interaction, goals["reading"])),
-        "journey_complexity": ("moderate" if profile.digital_proficiency < 0.55 or not profile.device.has_touch else "simple")
-        if destination else "exploratory",
+        "user_motivation": motivation, "journey_complexity": complexity,
+        "max_steps": min(30, persona.mission.max_steps + (persona.mission.max_steps // 3) * (len(stages) - 1)),
         "product_familiarity": ("first_visit" if profile.domain_expertise < 0.4 else "occasional"
                                 if profile.domain_expertise < 0.7 else "familiar"),
     })
@@ -409,47 +485,54 @@ def production_persona_slots(brief: AppBrief, is_instant_audit: bool, agent_coun
     ]
 
 
-def _assign_master_population(personas, intelligence, states, policy, sealed):
+MAX_DUPLICATE_GOALS = 0.2
+
+
+def _assign_master_population(personas, intelligence, states, policy):
     objectives = {objective.id: objective for objective in intelligence.objectives}
     assignments = {assignment.slot: assignment for assignment in intelligence.persona_assignments}
     issues = intelligence.assignment_issues or {}
     used = Counter()
     unresolved = []
 
-    def apply(persona, objective, *, require_journey=False):
-        if (objective is None or objective.source_state not in states
-                or (objective.destination_state and objective.destination_state not in states)):
+    def apply(persona, objective, *further, require_journey=False):
+        chain = [objective, *further]
+        if any(item is None or item.source_state not in states or (item.destination_state and item.destination_state not in states)
+               for item in chain) or (further and any(item.kind != "navigation" for item in chain)):
             return False
-        if objective.kind == "exploration" and not sealed:
+        if objective.kind == "exploration":
             state = states[objective.source_state]
             sections = {str(name).strip().casefold() for name in state.get("content_sections", []) if str(name).strip()}
             if len(sections) < 2 or objective.interaction in {"form", "canvas"}:
                 return False
         trial = persona.model_copy()
         try:
-            _apply_observed_objective(trial, objective, states)
+            _apply_objectives(trial, chain, states)
             contract = trial.mission.objective_contract
             if require_journey and contract.kind != "journey":
                 return False
             if policy is not None:
-                contract.admit(policy, persona.behavioral_profile.input_modality, sealed=sealed,
+                contract.admit(policy, persona.behavioral_profile.input_modality,
                                require_journey=require_journey)
         except ValueError:
             return False
         persona.mission = trial.mission
         persona.expectations = trial.expectations
-        used[objective.id] += 1
+        used.update(item.id for item in chain)
         return True
 
     for slot, persona in enumerate(personas, 1):
         assignment = assignments.get(slot)
-        if assignment is None or not apply(persona, objectives.get(assignment.objective_id)):
+        further = [objectives.get(value) for value in assignment.then] if assignment else []
+        if assignment is None or not (apply(persona, objectives.get(assignment.objective_id), *further)
+                                      or further and apply(persona, objectives.get(assignment.objective_id))):
             unresolved.append((persona, issues.get(slot, "objective_not_admitted" if assignment else "missing_slot")))
             continue
         persona.mission.assignment_status = "master"
         persona.mission.user_role = assignment.role
         persona.mission.user_motivation = assignment.motivation
-        persona.mission.journey_complexity = assignment.complexity
+        if len(persona.mission.workflow_objective_ids) < 3:
+            persona.mission.journey_complexity = assignment.complexity
 
     witnessed = [objective for objective in objectives.values() if objective.kind == "navigation"]
     for persona, reason in unresolved:
@@ -466,6 +549,37 @@ def _assign_master_population(personas, intelligence, states, policy, sealed):
                 "assignment_failure": reason,
             })
 
+    # Several seats on one goal say less than the same seats on different goals. Keep the first objective that the
+    # master chose and continue it with whatever the cohort has covered least.
+    allowed = max(0, math.ceil(len(personas) * MAX_DUPLICATE_GOALS) - 1)
+    seen: set[tuple[str, ...]] = set()
+    for persona in personas:
+        goal = tuple(persona.mission.workflow_objective_ids)
+        if not goal or goal not in seen:
+            seen.add(goal)
+            continue
+        if allowed:
+            allowed -= 1
+            continue
+        first = objectives[goal[0]]
+        kept = persona.mission.model_copy()
+        fresh = sorted((item for item in witnessed if item.id not in goal), key=lambda item: used[item.id])
+        chosen = [objectives[value] for value in goal]
+        room = 3 - len(chosen)
+        for addition in itertools.chain(*(itertools.combinations(fresh[:8], size) for size in range(1, room + 1))):
+            # A section of the entry page is read before leaving it.
+            chain = [item for item in addition if item.section_heading and not first.section_heading]
+            chain += chosen + [item for item in addition if item not in chain]
+            if tuple(item.id for item in chain) in seen or first.kind != "navigation":
+                continue
+            if apply(persona, *chain, require_journey=True):
+                persona.mission = persona.mission.model_copy(update={
+                    "assignment_status": kept.assignment_status, "assignment_failure": kept.assignment_failure,
+                    "user_role": kept.user_role, "user_motivation": kept.user_motivation or persona.mission.user_motivation})
+                used.subtract(goal)
+                seen.add(tuple(persona.mission.workflow_objective_ids))
+                break
+
 
 async def generate_persona_population(
     *,
@@ -479,7 +593,6 @@ async def generate_persona_population(
     specified_objectives: tuple[ObjectiveContract, ...] | None = None,
     assign_independent_modalities: bool = False,
     assignment_policy: PolicyContext | None = None,
-    sealed_assignments: bool = False,
 ) -> list[GeneratedPersona]:
     """Generate 1..20 application-specific, mechanically-enforceable personas."""
     brief = discovery.app_brief
@@ -561,13 +674,9 @@ async def generate_persona_population(
         )
         personas.append(
             GeneratedPersona(
-                name=f"P{idx + 1:02d} — {vec['role_label']}",
+                name=f"{vec['role_label']} {idx + 1}",
                 segment_id=vec["segment_id"],
-                background=(
-                    f"Evaluating {brief.application_name} ({brief.domain_category}). "
-                    f"Domain traits: {vec['domain_attributes']}. "
-                    f"Proficiency={bp.digital_proficiency}, Reading={bp.reading_mode}, Modality={bp.input_modality}."
-                ),
+                background=_background(bp, brief.application_name),
                 expectations=[
                     wf.expected_completion_signal if wf else "Clear navigation and labels",
                     "Immediate feedback after interactions",
@@ -607,11 +716,11 @@ async def generate_persona_population(
             persona.expectations = ["Clear controls and observable progress."]
     elif intelligence and use_master_assignments:
         _assign_master_population(personas, intelligence, {state["state_signature"]: state for state in states},
-                                  assignment_policy, sealed_assignments)
+                                  assignment_policy)
     elif intelligence and intelligence.objectives:
         states_by_id = {state["state_signature"]: state for state in states}
         for index, persona in enumerate(personas):
-            _apply_observed_objective(persona, intelligence.objectives[index % len(intelligence.objectives)], states_by_id)
+            _apply_objectives(persona, [intelligence.objectives[index % len(intelligence.objectives)]], states_by_id)
 
     # The optional legacy narrative enrichment has its own provider call.
     if specified_objectives is None and intelligence is None and llm_gateway and llm_gateway.is_live_configured and not is_instant_audit:

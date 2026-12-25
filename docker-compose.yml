@@ -1,44 +1,23 @@
+# The database for development. The API and the web application run on your computer, see README.md.
+# docker-compose.prod.yml runs everything in containers.
 services:
   postgres:
-    image: postgres:16-alpine
+    image: docker.io/library/postgres:16.16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     environment:
+      # The same values as in .env.example. Only programs on this computer can reach the port.
       POSTGRES_USER: crowdlens_admin
-      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:-local_dev_only_change_me}
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:-change_me_local_admin}
       POSTGRES_DB: crowdlens
     ports:
       - "127.0.0.1:5433:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
+      - ./deploy/database/development.sql:/docker-entrypoint-initdb.d/development.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U crowdlens_admin -d crowdlens"]
       interval: 5s
       timeout: 5s
       retries: 10
 
-  api:
-    build:
-      context: .
-      dockerfile: Dockerfile.backend
-    env_file: .env
-    ports:
-      - "127.0.0.1:8000:8000"
-    depends_on:
-      postgres:
-        condition: service_healthy
-    volumes:
-      - artifacts:/app/artifacts
-
-  web:
-    build:
-      context: .
-      dockerfile: Dockerfile.web
-    environment:
-      API_PROXY_TARGET: http://api:8000
-    ports:
-      - "127.0.0.1:3000:3000"
-    depends_on:
-      - api
-
 volumes:
   pgdata:
-  artifacts:

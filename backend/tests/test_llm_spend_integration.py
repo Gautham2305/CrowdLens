@@ -10,11 +10,11 @@ import pytest
 from backend.app.config import get_settings
 from backend.app.db.models import Environment, LLMSpendAttempt, LLMSpendLedger, Organization, Project, Run, User
 from backend.app.db.session import get_admin_engine, get_admin_session, reset_engines
+from backend.app.llm import settle
 from backend.app.llm.gateway import AnthropicAdapter, LLMCallResult, LLMGateway
 from backend.app.llm.pricing import MICROS_PER_DOLLAR, estimate_request
 from backend.app.llm.spending import (
     BudgetExceededError,
-    acknowledge_overrun,
     reconcile_no_charge,
     reserve_attempt,
     settle_attempt,
@@ -148,57 +148,6 @@ async def test_global_allowance_denies_twenty_competing_gateways_before_dispatch
 
 
 @pytest.mark.asyncio
-async def test_validation_serializes_and_reuses_only_receipted_headroom(scopes, monkeypatch, tmp_path):
-    settings, accounts = scopes
-    org_id, run_id = accounts[0][0]
-    async with get_admin_session() as db:
-        run = await db.get(Run, run_id)
-        run.status = "running"
-        run.agent_count = 10
-    monkeypatch.setattr(settings, "live_validation_admission", True)
-    master = "claude-opus-5-5"
-    request = estimate_request(master, "fixture", "fixture", Reply.model_json_schema(), None, 100)
-    decision = estimate()
-    monkeypatch.setattr(settings, "max_experiment_budget_usd",
-                        dollars(settings.validation_historical_exposure_micros + request.micros + decision.micros))
-    scope = {"org_id": str(org_id), "run_id": str(run_id), "run_budget_override": None}
-
-    async def propose(model=MODEL, bucket="inference", cost=decision):
-        return await reserve_attempt(**scope, model=model, bucket=bucket, estimate=cost)
-
-    marker = tmp_path / "stop"
-    monkeypatch.setattr(settings, "live_validation_stop_file", str(marker))
-    marker.touch()
-    with pytest.raises(BudgetExceededError, match="resource gate is closed"):
-        await propose(master, "discovery", request)
-    marker.unlink()
-    with pytest.raises(BudgetExceededError, match="one master"):
-        await propose()
-    op = await propose(master, "discovery", request)
-    with pytest.raises(BudgetExceededError, match="requires settlement"):
-        await propose()
-    reply = fixture_reply()
-    reply.model = master
-    used, _ = await settle_attempt(op, reply)
-    serial_cap = settings.validation_historical_exposure_micros + used + decision.micros
-    assert serial_cap < settings.validation_historical_exposure_micros + request.micros + decision.micros
-    monkeypatch.setattr(settings, "max_experiment_budget_usd", dollars(serial_cap - 1))
-    with pytest.raises(BudgetExceededError, match="global"):
-        await propose()
-    monkeypatch.setattr(settings, "max_experiment_budget_usd", dollars(serial_cap))
-    persona = await propose()
-    from backend.app.llm.spending import mark_ambiguous
-    await mark_ambiguous(persona, "req_synthetic_unresolved")
-    with pytest.raises(BudgetExceededError, match="reconciliation"):
-        await propose()
-    with pytest.raises(BudgetExceededError, match="purpose or token"):
-        await propose(MODEL, "orchestration", decision)
-    await settle_attempt(persona, fixture_reply(), reference="verified synthetic usage receipt")
-    with pytest.raises(BudgetExceededError, match="master request count"):
-        await propose(master, "discovery", request)
-
-
-@pytest.mark.asyncio
 async def test_workspace_run_and_instant_caps_apply_to_discovery_interview_and_judge(scopes, monkeypatch):
     settings, accounts = scopes
     cap = estimate().micros
@@ -233,7 +182,9 @@ async def test_restart_keeps_unresolved_reservation_and_verified_receipt_settles
     assert adapter.calls == 0
     with pytest.raises(ValueError):
         await reconcile_no_charge(crashed, reference="")
-    await reconcile_no_charge(crashed, reference="synthetic no-charge invoice confirmation")
+    assert str(crashed) in {row["attempt"] for row in await settle.waiting()}
+    await settle.main(["release", str(crashed), "--reference", "synthetic no-charge invoice confirmation"])
+    assert str(crashed) not in {row["attempt"] for row in await settle.waiting()}
     with pytest.raises(TimeoutError):
         await call(LLMGateway(adapter=adapter), accounts[0][0])
     with pytest.raises(BudgetExceededError):
@@ -280,7 +231,7 @@ async def test_usage_beyond_estimate_is_recorded_and_halts_further_admission(sco
         assert attempt.status == "overrun"
         cost = (await db.scalars(select(LLMSpendLedger))).one().cost_usd
         assert cost > 0
-    await acknowledge_overrun(attempt.id, reference="synthetic investigation")
+    await settle.main(["accept", str(attempt.id), "--reference", "synthetic investigation"])
     async with get_admin_session() as db:
         assert (await db.get(LLMSpendLedger, attempt.id)).cost_usd == cost
     await call(LLMGateway(adapter=ControlledAdapter()), accounts[1][0])
@@ -293,3 +244,30 @@ def test_anthropic_adapter_disables_sdk_retries(monkeypatch):
     monkeypatch.setattr(gateway.anthropic, "AsyncAnthropic", lambda **kwargs: captured.update(kwargs))
     AnthropicAdapter("synthetic-fixture-value")
     assert captured["max_retries"] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_request_is_settled_at_the_prices_it_started_with(scopes, monkeypatch):
+    from backend.app.llm import pricing, spending
+
+    _, accounts = scopes
+    org, run = accounts[0][0]
+    estimate = pricing.estimate_from_token_limits(MODEL, 5000, 100)
+
+    async def reserve():
+        return await spending.reserve_attempt(
+            org_id=str(org), run_id=str(run), model=MODEL, bucket="discovery", estimate=estimate,
+            run_budget_override=None)
+
+    before = await reserve()
+    doubled = {name: tuple(pricing.Rates(*(2 * value for value in vars(rates).values())) for rates in tiers)
+               for name, tiers in pricing.MODEL_PRICES.items()}
+    monkeypatch.setitem(pricing.TARIFFS, "next", doubled)
+    monkeypatch.setattr(pricing, "TARIFF_VERSION", "next")
+    monkeypatch.setattr(spending, "TARIFF_VERSION", "next")
+    after = await reserve()
+    costs = []
+    for attempt in (before, after):
+        costs.append((await spending.settle_attempt(attempt, fixture_reply()))[0])
+    # 138.5 and 277 millionths of a dollar, rounded up.
+    assert costs == [139, 277]

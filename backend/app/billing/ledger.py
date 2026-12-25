@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -14,9 +14,9 @@ from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.app.billing.entitlements import dispute_hold
 from backend.app.billing.membership import apply_transition, drain_pending, identity, period, stamp, transition
 from backend.app.billing.provider import VerifiedDisputeResolution, VerifiedWebhookEvent
-from backend.app.billing.entitlements import dispute_hold
 from backend.app.config import get_settings
 from backend.app.db.models import (
     BillingCheckoutIntent,
@@ -147,7 +147,7 @@ async def settle_run_credits(
                 delta=refund,
                 balance_after=org.credit_balance - org.credit_debt,
                 reference_id=str(run_id),
-                description=f"Refunded {refund} unused reserved credits for run {run_id}",
+                description=f"Returned {refund} unused credits of run {run_id}",
             )
         )
     db.add(
@@ -158,7 +158,7 @@ async def settle_run_credits(
             delta=0,
             balance_after=org.credit_balance - org.credit_debt,
             reference_id=str(run_id),
-            description=f"Settled {consumed} actual credits consumed for run {run_id}",
+            description=f"Used {consumed} of {credits_reserved} reserved credits in run {run_id}",
         )
     )
     return consumed
@@ -203,12 +203,25 @@ def _money(data: dict[str, Any], field: str) -> tuple[Decimal, str] | None:
     return None
 
 
-def _matches_payment_amount(data: dict[str, Any], cfg: dict[str, Any]) -> bool:
+def _review_amount(data: dict[str, Any], cfg: dict[str, Any], max_discount_percent: int) -> str:
+    """The provider plan decides the entitlement. The amount only decides whether a person must look first."""
+    paid = _money(data, "subtotal")
     try:
         expected = Decimal(str(cfg.get("price_usd")))
-        return expected.is_finite() and expected > 0 and _money(data, "subtotal") == (expected, "usd")
     except InvalidOperation:
-        return False
+        return "unpriced_plan"
+    if not expected.is_finite() or expected <= 0:
+        return "unpriced_plan"
+    if paid is None or paid[1] != "usd":
+        return "currency_review"
+    if paid[0] == expected:
+        return ""
+    return "amount_variance" if paid[0] * 100 >= expected * (100 - max_discount_percent) and paid[0] > 0 else "amount_review"
+
+
+def recurring_plan(plans: dict[str, dict[str, Any]], plan_id: str) -> str | None:
+    return next((slug for slug, cfg in plans.items() if plan_id and cfg.get("whop_plan_id") == plan_id
+                 and cfg.get("billing_period") not in {None, "free", "one_time"}), None)
 
 
 def whop_full_refund(data: dict[str, Any]) -> bool:
@@ -225,7 +238,7 @@ def refund_fraction(receipt: dict[str, Any]) -> tuple[int, int] | None:
     if (receipt.get("status") != "paid" or receipt.get("substatus") != "partially_refunded"
             or not amount or not total or amount[1] != total[1] or total[1] != "usd"
             or not 0 < amount[0] < total[0] <= 1_000_000
-            or min(amount[0].as_tuple().exponent, total[0].as_tuple().exponent) < -2):
+            or any(value != value.quantize(Decimal("0.01")) for value in (amount[0], total[0]))):
         return None
     return int(amount[0]*100), int(total[0]*100)
 
@@ -313,13 +326,14 @@ async def _apply_whop_billing_observation(
     kind = event.event_type.lower()
     settings = get_settings()
 
-    def finish(status: str) -> dict[str, Any]:
+    def finish(status: str, note: str | None = None) -> dict[str, Any]:
         row.status = status
+        row.error_detail = note
         return {"processed": status in {"processed", "duplicate_economic_event"}, "duplicate": False,
                 "status": status, "event_type": kind}
 
     merchant = _merchant_id(data)
-    if not settings.whop_company_id or merchant != settings.whop_company_id:
+    if merchant is None or merchant != settings.whop_company_id:
         return finish("ignored_company_mismatch")
 
     payment_id = _consistent_id(data.get("payment_id"), _nested(data, "payment").get("id"),
@@ -328,7 +342,7 @@ async def _apply_whop_billing_observation(
                                    data.get("id") if kind.startswith("membership.") else None)
     plan_id = _consistent_id(data.get("plan_id"), data.get("variant_id"), _nested(data, "plan").get("id"),
                              _nested(data, "variant").get("id"))
-    if None in (payment_id, membership_id, plan_id):
+    if payment_id is None or membership_id is None or plan_id is None:
         return finish("ignored_conflicting_identifiers")
     row.payment_id = payment_id or None
     sub = await db.scalar(select(Subscription).where(
@@ -403,10 +417,10 @@ async def _apply_whop_billing_observation(
         if kind == "payment.refunded" and data.get("refund_status") != "full" and not partial:
             return finish("pending_reconciliation")
         prefix = "partial:" + hashlib.sha256(payment_id.encode()).hexdigest() + ":"
-        reversed_credits = -int(await db.scalar(select(func.coalesce(func.sum(CreditLedgerEntry.delta), 0)).where(
+        reversed_credits = -int(await db.scalar(select(func.sum(CreditLedgerEntry.delta)).where(
             CreditLedgerEntry.org_id == grant.org_id, CreditLedgerEntry.entry_type == "partial_reversal",
             CreditLedgerEntry.reference_id.startswith(prefix),
-        )))
+        )) or 0)
         target = grant.delta
         if partial:
             gross = data["original_cents"]
@@ -440,11 +454,21 @@ async def _apply_whop_billing_observation(
 
     if kind == "payment.failed":
         if sub is None:
-            return finish("pending_reconciliation")
+            nonce = _identifier(meta.get("crowdlens_link_nonce"))
+            first = await db.get(BillingCheckoutIntent, hashlib.sha256(nonce.encode()).hexdigest()) if nonce else None
+            if first is not None and first.used_payment_id is None:
+                first.payment_failed_at = datetime.now(UTC)
+            return finish("ignored_unpaid_checkout")  # A first charge that failed never created an entitlement.
         row.org_id = sub.org_id
-        # No credit grant or immediate clawback. Preserve the paid interval for an existing member.
-        sub.metadata_json = {**(sub.metadata_json or {}), "payment_followup": "required"}
-        return finish("pending_reconciliation")
+        failed_at = stamp(data.get("updated_at") or data.get("created_at")) or datetime.fromtimestamp(event.timestamp, UTC)
+        settled = payment_id and await db.scalar(select(CreditLedgerEntry.id).where(
+            CreditLedgerEntry.reference_id == f"whop_pay:{payment_id}"))
+        if settled or sub.current_period_start and failed_at < sub.current_period_start or sub.status not in {"active", "past_due"}:
+            return finish("ignored_stale_payment_failure")
+        # No clawback. The paid interval and a short grace period stand while the provider retries.
+        sub.status = "past_due"
+        sub.metadata_json = {**(sub.metadata_json or {}), "payment_followup": "required", "past_due_since": failed_at.isoformat()}
+        return finish("processed")
 
     if kind != "payment.succeeded":
         facts = transition(kind, data, plan_id)
@@ -467,6 +491,8 @@ async def _apply_whop_billing_observation(
     # is insufficient to reconcile conflicting plan, amount or checkout details.
     amount = _money(data, "subtotal")
     if amount:
+        if abs(amount[0]) < 10_000_000:
+            row.amount_cents, row.currency = int(amount[0] * 100), amount[1][:8]
         binding = [merchant, payment_id, membership_id, plan_id, data.get("checkout_configuration_id"),
                    str(amount[0].normalize()), amount[1],
                    *[meta.get(k) for k in ("crowdlens_link_nonce", "crowdlens_org_id",
@@ -488,6 +514,8 @@ async def _apply_whop_billing_observation(
     nonce = _identifier(meta.get("crowdlens_link_nonce"))
     intent = await db.get(BillingCheckoutIntent, hashlib.sha256(nonce.encode()).hexdigest()) if nonce else None
     external_checkout_id = _identifier(data.get("checkout_configuration_id"))
+    if intent is not None and sub is not None and sub.org_id == intent.org_id and intent.used_payment_id:
+        intent = None  # A renewal repeats its first checkout's metadata. The membership now carries the binding.
     if intent is not None and (
         intent.plan_id != plan_id or (external_checkout_id and intent.checkout_id != external_checkout_id)
         or (sub is not None and sub.org_id != intent.org_id)
@@ -496,15 +524,23 @@ async def _apply_whop_billing_observation(
         or meta.get("crowdlens_plan_slug", intent.plan_slug) != intent.plan_slug
     ):
         return finish("ignored_checkout_mismatch")
+    if intent is not None:
+        # The customer who waits on the billing page can see that the money arrived, whatever happens next.
+        intent.payment_seen_at = intent.payment_seen_at or datetime.now(UTC)
     if sub is not None:
         if meta.get("crowdlens_org_id", str(sub.org_id)) != str(sub.org_id):
             return finish("ignored_plan_or_org_mismatch")
-        if sub.external_plan_id != plan_id or sub.status != "active":
-            row.org_id = sub.org_id
-            return finish("pending_reconciliation")
-        org_id, plan_slug = sub.org_id, sub.plan_slug
-    elif (intent is not None and not intent.used_payment_id
-          and (settled_at or datetime.now(UTC)) < intent.expires_at):
+        row.org_id = sub.org_id
+        slug = sub.plan_slug if sub.external_plan_id == plan_id else recurring_plan(settings.billing_plans, plan_id)
+        if slug is None or sub.status == "revoked":
+            return finish("pending_reconciliation", "unknown_plan" if slug is None else "revoked_membership")
+        org_id, plan_slug = sub.org_id, slug
+    elif intent is not None and not intent.used_payment_id and (
+        # The provider's own checkout identity binds the payment for as long as the charge took to settle.
+        external_checkout_id == intent.checkout_id
+        and (settled_at or stamp(data.get("paid_at")) or datetime.now(UTC)) >= intent.expires_at - timedelta(days=2)
+        or not external_checkout_id and (settled_at or datetime.now(UTC)) < intent.expires_at
+    ):
         org_id, plan_slug = intent.org_id, intent.plan_slug
     else:
         return finish("pending_reconciliation" if intent else "ignored_unlinked_checkout")
@@ -512,11 +548,17 @@ async def _apply_whop_billing_observation(
     cfg = settings.billing_plans.get(plan_slug, {})
     credits = int(cfg.get("credits", 0))
     one_time = cfg.get("billing_period") == "one_time"
-    if cfg.get("whop_plan_id") != plan_id or credits <= 0 or not _matches_payment_amount(data, cfg):
-        return finish("pending_reconciliation")
+    if cfg.get("whop_plan_id") != plan_id or credits <= 0:
+        return finish("pending_reconciliation", "unknown_plan")
+    note = _review_amount(data, cfg, settings.billing_max_discount_percent)
+    if note not in {"", "amount_variance"}:
+        return finish("pending_reconciliation", note)
     if not one_time and not membership_id:
         return finish("pending_reconciliation")
     row.org_id = org_id
+    if await db.scalar(select(Organization.status).where(Organization.id == org_id)) != "active":
+        # Money arrived for a workspace that is closing. An operator decides whether to refund it.
+        return finish("pending_reconciliation")
     await grant_credits(
         db, org_id=org_id, delta=credits, entry_type="grant_topup" if one_time else "grant_subscription",
         reference_id=f"whop_pay:{payment_id}", description=f"Verified Whop payment for {plan_slug}.",
@@ -536,9 +578,19 @@ async def _apply_whop_billing_observation(
                 current_period_end=window[1] if window else None, metadata_json={},
             )
             db.add(sub)
-        elif window and (not sub.current_period_start or sub.current_period_start <= window[0]):
-            sub.current_period_start, sub.current_period_end = window
-            sub.metadata_json = {**(sub.metadata_json or {}), "payment_followup": "settled"}
+        elif not window or not sub.current_period_start or sub.current_period_start <= window[0]:
+            history = {k: v for k, v in (sub.metadata_json or {}).items() if k != "past_due_since"}
+            if sub.external_plan_id != plan_id:
+                history["plan_history"] = [*history.get("plan_history", [])[-19:], {
+                    "from": sub.plan_slug, "to": plan_slug, "payment": payment_id, "at": datetime.now(UTC).isoformat()}]
+                sub.external_plan_id, sub.plan_slug = plan_id, plan_slug
+            if window:
+                sub.current_period_start, sub.current_period_end = window
+            sub.status = "active"
+            sub.metadata_json = {**history, "payment_followup": "settled"}
+            org = await db.get(Organization, org_id, with_for_update=True)
+            assert org is not None
+            org.plan_slug = plan_slug
         await drain_pending(db, merchant, sub)
     if source == "whop_api" and row.transition_json:
         from sqlalchemy import update
@@ -550,4 +602,4 @@ async def _apply_whop_billing_observation(
             BillingWebhookEvent.status == "pending_reconciliation",
             BillingWebhookEvent.org_id.is_(None) | (BillingWebhookEvent.org_id == org_id),
         ).values(status="reconciled_from_receipt", org_id=org_id))
-    return finish("processed")
+    return finish("processed", note or None)

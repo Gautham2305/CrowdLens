@@ -3,11 +3,18 @@
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-
 from backend.app.llm.gateway import LLMCallResult
 from backend.app.llm.pricing import RequestEstimate, usage_micros
 from backend.app.llm.structured import StructuredOutputError
-from backend.evals.intelligence_pilot import HAIKU, HOLD, OPUS, SONNET, IntelligenceLedger, PilotStop, validate_planner_reply
+from backend.evals.intelligence_pilot import (
+    HAIKU,
+    HOLD,
+    OPUS,
+    SONNET,
+    IntelligenceLedger,
+    PilotStop,
+    validate_planner_reply,
+)
 
 
 def response(model):

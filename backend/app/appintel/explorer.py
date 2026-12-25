@@ -6,6 +6,8 @@ import contextlib
 import hashlib
 import re
 from collections import Counter, deque
+from dataclasses import replace
+from itertools import count
 from typing import Any
 from urllib.parse import urldefrag, urljoin, urlparse, urlsplit
 
@@ -14,14 +16,21 @@ from pydantic import BaseModel, Field
 
 from backend.app.agent.completion import normalize_visible_text
 from backend.app.appintel.intelligence import IntelligenceMode, build_intelligence
+from backend.app.appintel.operators import SECONDS as OPERATOR_SECONDS
+from backend.app.appintel.operators import explore_operators
+from backend.app.browser.capabilities import reads
 from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
 from backend.app.detectors.semantic_states import DISCLOSURES_JS, open_native_disclosure
 from backend.app.llm.gateway import LLMGateway
-from backend.app.perception.serializer import PageObservation, capture_observation, render_inference_layout, wrap_untrusted_content
+from backend.app.perception.serializer import (
+    PageObservation,
+    capture_observation,
+    render_inference_layout,
+    wrap_untrusted_content,
+)
 from backend.app.security.policy_gate import EnvironmentMode, PolicyContext, ProposedAction, evaluate_action
 from backend.app.security.redactor import redact_evidence_url, redact_text
-from backend.app.config import get_settings
-from backend.app.security.validation_scope import validation_request_allowed
+from backend.app.stops import RunStopped
 
 
 async def _observe_panel_witness(page, spec: BrowserSessionSpec) -> str | None:
@@ -250,6 +259,17 @@ def _deterministic_fallback_brief(states: list[dict[str, Any]], entry_url: str) 
     )
 
 
+def entry_problem(reason: str) -> str:
+    """Say what a customer can check. The recorded reason may quote the browser, so only its kind is used."""
+    if status := re.search(r"HTTP (\d{3})$", reason):
+        return f"The entry page answered with HTTP {status[1]}, so no persona could start."
+    if reason.startswith("Bot protection detected"):
+        return "The site showed a robot check instead of the entry page. Allow CrowdLens in your bot protection, or test a staging copy."
+    if reason.startswith("read_scope:"):
+        return "The pages that CrowdLens may read do not include the entry page."
+    return "The entry page did not open. Check that the address is public and that the site is running."
+
+
 async def discover_application(
     *,
     entry_url: str,
@@ -323,6 +343,7 @@ async def discover_application(
     if bounded:
         max_states = min(max_states, 24)
 
+    scope = reads.get()
     async with pool.open_session(spec) as sess:
         page = sess.page
         while (queue or deferred) and len(states_by_sig) < max_states and len(visited_urls) < max_states * 2:
@@ -339,14 +360,14 @@ async def discover_application(
             norm_url = url if bounded else url.split("#", 1)[0]
             if norm_url in visited_urls:
                 continue
-            if get_settings().live_validation_admission and not validation_request_allowed(norm_url, "GET", "document"):
-                blocked_routes.append({"url": redact_evidence_url(norm_url, extra_secrets), "reason": "Outside validation route scope"})
-                continue
             discovered_label = f"{via_label} {urlsplit(norm_url).path}" if bounded and from_sig else ""
             decision = evaluate_action(ProposedAction(action_type="navigate", target_url=norm_url,
                                                       element_label=discovered_label), policy_ctx)
             if not decision.allowed:
                 blocked_routes.append({"url": norm_url, "reason": decision.reason})
+                continue
+            if scope is not None and (refused := scope.refusal(norm_url)):
+                blocked_routes.append({"url": redact_evidence_url(norm_url, extra_secrets), "reason": f"read_scope:{refused}"})
                 continue
             if len(visited_urls) and len(visited_urls) % 10 == 0:
                 await page.close()
@@ -496,6 +517,11 @@ async def discover_application(
                             (element.role, element.name) for element in obs.elements
                             if element.role in {"slider", "spinbutton"} and element.name and not element.is_sensitive
                         ][:4]
+                        state["named_fields"] = [
+                            (element.role, element.name) for element in obs.elements
+                            if element.role in {"textbox", "searchbox", "combobox"} and element.name
+                            and not element.is_sensitive and not element.is_payment
+                        ][:12]
                     if unified_intelligence and urlsplit(obs.url).fragment:
                         state["fragment_heading"] = await page.evaluate("""() => {
                             let fragment;
@@ -530,8 +556,8 @@ async def discover_application(
                     if bounded and (target.scheme, target.netloc) != (parsed_entry.scheme, parsed_entry.netloc):
                         continue
                     abs_url = target.geturl() if bounded else target._replace(fragment="").geturl()
+                    family = route_family(abs_url)
                     if unified_intelligence:
-                        family = route_family(abs_url)
                         if abs_url in resolved_urls:
                             target_sig = resolved_urls[abs_url]
                             if target_sig != sig:
@@ -587,9 +613,22 @@ async def discover_application(
                 finally:
                     await page.close()
 
+        read_limits = sess.resources.refusals()
+
+    operators, operator_meta = [], {"presses": 0, "revealed": 0}
+    if unified_intelligence and mode == "observe" and not extra_secrets and states_by_sig:
+        attempts = count(1)
+
+        def fresh_session():
+            return pool.open_session(replace(spec, session_id=f"op{next(attempts)}_{run_id[:8]}", action_documents=None))
+
+        operators, operator_meta = await explore_operators(
+            fresh_session, list(states_by_sig.values()), policy_ctx, contained=scope is not None,
+            seconds=30.0 if is_instant_audit else OPERATOR_SECONDS)
+
     states_list = list(states_by_sig.values())
     if not states_list:
-        raise RuntimeError(f"Failed to load entry URL {entry_url}: {blocked_routes}")
+        raise RunStopped(entry_problem(blocked_routes[0]["reason"] if blocked_routes else ""))
 
     if not bounded and llm_gateway and llm_gateway.is_live_configured:
         summary_payload = [
@@ -629,7 +668,8 @@ async def discover_application(
         "payment_providers": sorted(fingerprint["payment_providers"]),
         "frameworks": sorted(fingerprint["frameworks"]),
     }
-    graph = {"states": states_list, "edges": edges}
+    graph = {"states": states_list, "edges": edges, "read_limits": read_limits,
+             "operators": [operator.model_dump() for operator in operators], "operator_discovery": operator_meta}
     if intelligence_mode != "legacy":
         persona_slots = None
         if unified_intelligence:
@@ -640,7 +680,7 @@ async def discover_application(
         intelligence = await build_intelligence(
             intelligence_mode, states_list, edges, bool(fingerprint["has_auth_flow"]), llm_gateway,
             run_id=run_id, org_id=org_id, extra_secrets=extra_secrets, budget_cap=budget_cap,
-            quality_first=quality_first, layout_png=layout_png, persona_slots=persona_slots,
+            quality_first=quality_first, layout_png=layout_png, persona_slots=persona_slots, operators=operators,
         )
         graph["intelligence"] = intelligence.model_dump()
         if intelligence.advisory_status == "accepted" and intelligence.interpretation:

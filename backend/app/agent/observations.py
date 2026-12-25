@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
+from typing import Any, cast
 
 from playwright.async_api import Page
 
@@ -24,7 +25,7 @@ async def unnamed_controls(page: Page, controls: Iterable[ObservedControl]) -> s
             by_role.setdefault(control.role, []).append(control)
     unnamed = set()
     for role, group in by_role.items():
-        indexes = await page.get_by_role(role, name="", exact=True).evaluate_all(
+        indexes = await page.get_by_role(cast(Any, role), name="", exact=True).evaluate_all(
             """(nodes, selectors) => selectors.flatMap((selector, index) => {
                 const matches = document.querySelectorAll(selector);
                 return matches.length === 1 && nodes.includes(matches[0]) && matches[0].getClientRects().length

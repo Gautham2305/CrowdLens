@@ -4,18 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from urllib.parse import urlsplit
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
+from urllib.parse import urlparse, urlsplit
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.app.auth.service import AuthContext, get_current_auth, get_tenant_db_for_auth, require_workspace_manager
+from backend.app.auth.capabilities import record, require_capability
+from backend.app.auth.service import TENANT_DB, AuthContext, get_current_auth
 from backend.app.billing.entitlements import require_access
-from backend.app.config import get_settings
 from backend.app.db.models import (
     CredentialSet,
     DomainVerification,
@@ -28,15 +29,18 @@ from backend.app.db.models import (
 )
 from backend.app.orchestrator.admission import get_run_environment
 from backend.app.orchestrator.queue import parse_simple_cron_next
-from backend.app.security.apg_diagnostic import APG_DISCOVERY, configured_apg_stages
-from backend.app.security.ssrf import SSRFBlockedError, validate_and_pin_url
+from backend.app.orchestrator.webhooks import EVENTS, new_secret
+from backend.app.security.ssrf import SSRFBlockedError, destination_in_scope, validate_and_pin_url
 from backend.app.security.vault import compute_auth_context_hash, encrypt_extra_fields, encrypt_secret
 from backend.app.verification.service import (
+    PROOF_LIFETIME,
+    current_proof,
     generate_verification_token,
+    has_current_authority,
+    has_fresh_authority,
     normalize_target_host,
     sign_load_authorization,
     verify_domain_dns_txt,
-    has_current_authority,
     verify_domain_well_known,
 )
 
@@ -55,6 +59,21 @@ class EnvironmentCreate(BaseModel):
     base_url: str
     mode: Literal["observe", "standard", "sandbox", "load"] = "observe"
     allowed_third_party_origins: list[str] = Field(default_factory=list, max_length=0)
+
+
+class ObserveScope(BaseModel):
+    """What the owner attests can be read without changing anything."""
+    model_config = {"extra": "forbid"}
+
+    prefixes: list[str] = Field(default_factory=list, max_length=64)
+    exclusions: list[str] = Field(default_factory=list, max_length=128)
+    asset_hosts: list[str] = Field(default_factory=list, max_length=64)
+    graphql_paths: list[str] = Field(default_factory=list, max_length=8)
+
+
+class ObserveScopeUpdate(ObserveScope):
+    read_paths: list[str] = Field(default_factory=list, max_length=256)
+    attested: Literal[True]
 
 
 class VerifyInitRequest(BaseModel):
@@ -76,8 +95,9 @@ class LoadAuthCreateRequest(BaseModel):
 class CredentialCreateRequest(BaseModel):
     alias: str = Field(min_length=1, max_length=64)
     login_url: str | None = None
-    username: str = Field(min_length=1)
-    password: str = Field(min_length=1)
+    username: str = Field(min_length=1, max_length=320)
+    # A shorter one could not be told apart from ordinary text when evidence is cleaned.
+    password: str = Field(min_length=6, max_length=1024)
     extra_fields: dict[str, str] = Field(default_factory=dict)
 
 
@@ -88,13 +108,15 @@ class ScheduleCreateRequest(BaseModel):
 
 
 class WebhookCreateRequest(BaseModel):
-    url: str
-    secret_hmac: str = Field(min_length=8)
-    events: list[str] = Field(default_factory=lambda: ["run.completed", "regression.detected"])
+    url: str = Field(max_length=2048)
+    events: list[Literal["run.completed", "regression.detected"]] = Field(
+        default_factory=lambda: list(EVENTS), min_length=1, max_length=len(EVENTS))
 
 
 class OrgSettingsUpdate(BaseModel):
-    retention_days: int = Field(ge=7, le=365)
+    retention_days: int | None = Field(default=None, ge=7, le=365)
+    model_processing: bool | None = None
+    evidence_pictures: bool | None = None
 
 
 async def _effective_access(db: AsyncSession, env: Environment) -> dict[str, Any]:
@@ -116,7 +138,7 @@ async def _retire_grants(db: AsyncSession, env: Environment) -> None:
 @router.get("/projects")
 async def list_projects(
     auth: AuthContext = Depends(get_current_auth),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    db: AsyncSession = TENANT_DB,
 ) -> list[dict[str, Any]]:
     projs = (await db.execute(select(Project).order_by(Project.created_at.desc()))).scalars().all()
     envs = (await db.execute(select(Environment))).scalars().all()
@@ -147,17 +169,11 @@ async def list_projects(
 @router.post("/projects")
 async def create_project(
     body: ProjectCreate,
-    auth: AuthContext = Depends(require_workspace_manager),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    auth: AuthContext = Depends(require_capability("project.manage")),
+    db: AsyncSession = TENANT_DB,
 ) -> dict[str, Any]:
     try:
-        settings = get_settings()
-        if not (settings.live_validation_admission and settings.validation_apg_profile
-                and ((settings.validation_apg_switch_holdout or settings.validation_apg_layout_holdout
-                      or settings.validation_apg_wiki_workload or settings.validation_apg_playground_workload)
-                     and body.primary_url == APG_DISCOVERY
-                     or any(body.primary_url == entry for entry, _ in configured_apg_stages(settings)))):
-            await asyncio.to_thread(validate_and_pin_url, body.primary_url)
+        await asyncio.to_thread(validate_and_pin_url, body.primary_url)
         host = normalize_target_host(body.primary_url)
     except (SSRFBlockedError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -193,7 +209,7 @@ async def create_project(
 async def get_project(
     project_id: uuid.UUID,
     auth: AuthContext = Depends(get_current_auth),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    db: AsyncSession = TENANT_DB,
 ) -> dict[str, Any]:
     proj = (await db.execute(select(Project).where(Project.id == project_id))).scalar_one_or_none()
     if not proj:
@@ -213,6 +229,7 @@ async def get_project(
                 **await _effective_access(db, e),
                 "allowed_third_party_origins": e.allowed_third_party_origins,
                 "observe_read_paths": e.observe_read_paths,
+                "observe_scope": ObserveScope(**e.observe_scope).model_dump(),
             }
             for e in envs
         ],
@@ -223,17 +240,14 @@ async def get_project(
 async def create_environment(
     project_id: uuid.UUID,
     body: EnvironmentCreate,
-    auth: AuthContext = Depends(require_workspace_manager),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    auth: AuthContext = Depends(require_capability("project.manage")),
+    db: AsyncSession = TENANT_DB,
 ) -> dict[str, Any]:
     proj = (await db.execute(select(Project).where(Project.id == project_id))).scalar_one_or_none()
     if not proj:
         raise HTTPException(status_code=404, detail="Project not found")
     try:
-        settings = get_settings()
-        if not (settings.live_validation_admission and settings.validation_apg_profile
-                and body.mode == "observe" and any(body.base_url == entry for entry, _ in configured_apg_stages(settings))):
-            await asyncio.to_thread(validate_and_pin_url, body.base_url)
+        await asyncio.to_thread(validate_and_pin_url, body.base_url)
         host = normalize_target_host(body.base_url)
         from backend.app.browser.capabilities import approved_reads
         approved_reads(body.base_url.strip(), body.observe_read_paths)
@@ -255,12 +269,53 @@ async def create_environment(
     return {"id": str(env.id), "name": env.name, "origin_host": env.origin_host, "mode": env.mode}
 
 
+async def _verified_environment(db: AsyncSession, env_id: uuid.UUID) -> Environment:
+    env = await db.get(Environment, env_id, with_for_update=True)
+    if not env:
+        raise HTTPException(status_code=404, detail="Environment not found")
+    if not await has_current_authority(db, env):
+        raise HTTPException(status_code=403, detail="Verify domain ownership before choosing what CrowdLens may read.")
+    return env
+
+
+@router.put("/environments/{env_id}/scope")
+async def set_observe_scope(
+    env_id: uuid.UUID, body: ObserveScopeUpdate,
+    auth: AuthContext = Depends(require_capability("environment.scope")),
+    db: AsyncSession = TENANT_DB,
+) -> dict[str, Any]:
+    from backend.app.browser.capabilities import read_scope
+    env = await _verified_environment(db, env_id)
+    options = body.model_dump(include=set(ObserveScope.model_fields))
+    try:
+        read_scope(env.base_url, body.read_paths, options)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    env.observe_scope = options
+    env.observe_read_paths = body.read_paths
+    await record(db, auth, "environment.scope_changed", "environment", str(env.id), {**options, "read_paths": body.read_paths})
+    return {"observe_scope": options, "observe_read_paths": body.read_paths}
+
+
+@router.post("/environments/{env_id}/scope/preview")
+async def preview_observe_scope(
+    env_id: uuid.UUID, auth: AuthContext = Depends(require_capability("project.manage")),
+    db: AsyncSession = TENANT_DB,
+) -> dict[str, Any]:
+    from backend.app.verification.scope_preview import preview_scope
+    env = await _verified_environment(db, env_id)
+    try:
+        return await preview_scope(env.base_url)
+    except (SSRFBlockedError, ValueError, httpx.HTTPError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc) or "The entry page could not be read.") from exc
+
+
 @router.post("/environments/{env_id}/verify/init")
 async def init_domain_verification(
     env_id: uuid.UUID,
     body: VerifyInitRequest,
-    auth: AuthContext = Depends(require_workspace_manager),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    auth: AuthContext = Depends(require_capability("environment.verify")),
+    db: AsyncSession = TENANT_DB,
 ) -> dict[str, Any]:
     env = (await db.execute(select(Environment).where(Environment.id == env_id))).scalar_one_or_none()
     if not env:
@@ -278,21 +333,62 @@ async def init_domain_verification(
     db.add(ver)
     await db.flush()
 
-    hostname_only = env.origin_host.split(":", 1)[0]
+    return _challenge(env, ver)
+
+
+def _challenge(env: Environment, ver: DomainVerification) -> dict[str, str]:
     origin = urlsplit(env.base_url)
-    instructions = {
-        "dns_txt": f"Add TXT record at _crowdlens-verify.{hostname_only} with value: {token}",
-        "well_known": f"Serve plain text at {origin.scheme}://{origin.netloc}/.well-known/crowdlens-verification.txt containing: {token}",
-    }[body.method]
-    return {"verification_id": str(ver.id), "method": body.method, "token": token, "instructions": instructions}
+    place = (f"_crowdlens-verify.{env.origin_host.split(':', 1)[0]}" if ver.method == "dns_txt"
+             else f"{origin.scheme}://{origin.netloc}/.well-known/crowdlens-verification.txt")
+    return {"verification_id": str(ver.id), "method": ver.method, "token": ver.token, "place": place,
+            "instructions": f"Add TXT record at {place} with value: {ver.token}" if ver.method == "dns_txt"
+            else f"Serve plain text at {place} containing: {ver.token}"}
+
+
+@router.get("/environments/{env_id}/authority")
+async def get_authority(
+    env_id: uuid.UUID, auth: AuthContext = Depends(require_capability("environment.verify")), db: AsyncSession = TENANT_DB,
+) -> dict[str, Any]:
+    """What this environment's owner has proved and allowed, how long it lasts, and what is still open."""
+    env = await db.get(Environment, env_id)
+    if not env or env.org_id != auth.org.id:
+        raise HTTPException(status_code=404, detail="Environment not found")
+    now = datetime.now(UTC)
+    proof = await current_proof(db, env)
+    waiting = await db.scalar(select(DomainVerification).where(
+        DomainVerification.environment_id == env_id, DomainVerification.status == "pending",
+        DomainVerification.target_host == env.origin_host, DomainVerification.created_at > now - timedelta(hours=24),
+    ).order_by(DomainVerification.created_at.desc()).limit(1)) if proof is None else None
+    grants = (await db.scalars(select(LoadAuthorization).where(
+        LoadAuthorization.environment_id == env_id, LoadAuthorization.revoked_at.is_(None), LoadAuthorization.window_end > now,
+    ).order_by(LoadAuthorization.window_end.desc()).limit(20))).all() if proof is not None else []
+    return {
+        "verified_until": (proof.verified_at + PROOF_LIFETIME).isoformat() if proof is not None and proof.verified_at else None,
+        "pending": {**_challenge(env, waiting), "last_error": waiting.last_error} if waiting is not None else None,
+        "load_authorizations": [{"id": str(g.id), "owner_name": g.owner_name, "max_vus": g.max_vus,
+                                 "max_duration_seconds": g.max_duration_seconds, "window_end": g.window_end.isoformat()} for g in grants],
+    }
+
+
+@router.delete("/environments/{env_id}/load-authorizations/{grant_id}")
+async def revoke_load_authorization(
+    env_id: uuid.UUID, grant_id: uuid.UUID, auth: AuthContext = Depends(require_capability("load.dispatch")),
+    db: AsyncSession = TENANT_DB,
+) -> dict[str, bool]:
+    """Anyone who may start load may also stop it for good. A test under way ends within a second."""
+    grant = await db.get(LoadAuthorization, grant_id, with_for_update=True)
+    if not grant or grant.org_id != auth.org.id or grant.environment_id != env_id:
+        raise HTTPException(status_code=404, detail="Load authorization not found")
+    grant.revoked_at = grant.revoked_at or datetime.now(UTC)
+    return {"revoked": True}
 
 
 @router.post("/environments/{env_id}/verify/check")
 async def check_domain_verification(
     env_id: uuid.UUID,
     verification_id: uuid.UUID,
-    auth: AuthContext = Depends(require_workspace_manager),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    auth: AuthContext = Depends(require_capability("environment.verify")),
+    db: AsyncSession = TENANT_DB,
 ) -> dict[str, Any]:
     env = await db.get(Environment, env_id, with_for_update=True)
     ver = (
@@ -324,7 +420,7 @@ async def check_domain_verification(
         ver.last_error = None
         env.is_verified = True
     else:
-        ver.status = "failed"
+        # A DNS record can take hours to spread. The same challenge stays valid for its 24 hours.
         ver.last_error = detail
 
     return {"verified": ok, "status": ver.status, "detail": detail,
@@ -333,8 +429,8 @@ async def check_domain_verification(
 
 @router.delete("/environments/{env_id}/verification")
 async def revoke_verification(
-    env_id: uuid.UUID, auth: AuthContext = Depends(require_workspace_manager),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    env_id: uuid.UUID, auth: AuthContext = Depends(require_capability("environment.verify")),
+    db: AsyncSession = TENANT_DB,
 ) -> dict[str, bool]:
     env = await db.get(Environment, env_id, with_for_update=True)
     if not env or env.org_id != auth.org.id:
@@ -354,8 +450,8 @@ async def revoke_verification(
 async def attest_sandbox_environment(
     env_id: uuid.UUID,
     body: SandboxAttestRequest,
-    auth: AuthContext = Depends(require_workspace_manager),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    auth: AuthContext = Depends(require_capability("environment.attest")),
+    db: AsyncSession = TENANT_DB,
 ) -> dict[str, Any]:
     env = await db.get(Environment, env_id, with_for_update=True)
     if not env:
@@ -377,16 +473,17 @@ async def attest_sandbox_environment(
 async def create_load_authorization(
     env_id: uuid.UUID,
     body: LoadAuthCreateRequest,
-    auth: AuthContext = Depends(require_workspace_manager),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    auth: AuthContext = Depends(require_capability("load.authorize")),
+    db: AsyncSession = TENANT_DB,
 ) -> dict[str, Any]:
     env = (await db.execute(select(Environment).where(Environment.id == env_id))).scalar_one_or_none()
     if not env:
         raise HTTPException(status_code=404, detail="Environment not found")
-    if not await has_current_authority(db, env) or not env.is_sandbox_attested:
+    if not env.is_sandbox_attested or not await has_fresh_authority(db, env):
         raise HTTPException(
             status_code=403,
-            detail="Load testing requires both Domain Ownership Verification and Sandbox Attestation.",
+            detail="Load testing needs a confirmed test environment and proof that you still own the domain. "
+                   "Keep the DNS record or file in place, or verify the domain again.",
         )
 
     now = datetime.now(UTC)
@@ -428,10 +525,11 @@ async def create_load_authorization(
 async def list_credentials(
     env_id: uuid.UUID,
     auth: AuthContext = Depends(get_current_auth),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    db: AsyncSession = TENANT_DB,
 ) -> list[dict[str, Any]]:
     rows = (
-        await db.execute(select(CredentialSet).where(CredentialSet.environment_id == env_id))
+        await db.execute(select(CredentialSet).where(CredentialSet.environment_id == env_id)
+                         .order_by(CredentialSet.created_at.desc(), CredentialSet.id))
     ).scalars().all()
     # NEVER return decrypted secrets in API responses
     return [
@@ -450,20 +548,24 @@ async def list_credentials(
 async def create_credential(
     env_id: uuid.UUID,
     body: CredentialCreateRequest,
-    auth: AuthContext = Depends(require_workspace_manager),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    auth: AuthContext = Depends(require_capability("credential.manage")),
+    db: AsyncSession = TENANT_DB,
 ) -> dict[str, Any]:
     env = (await db.execute(select(Environment).where(Environment.id == env_id))).scalar_one_or_none()
     if not env:
         raise HTTPException(status_code=404, detail="Environment not found")
     if not await has_current_authority(db, env):
         raise HTTPException(status_code=403, detail="Verify domain ownership before storing authenticated credentials.")
+    login_url = (body.login_url or "").strip() or None
+    if login_url and (not destination_in_scope(login_url, {urlparse(env.base_url).netloc.lower()})
+                      or urlparse(login_url).scheme != urlparse(env.base_url).scheme):
+        raise HTTPException(status_code=422, detail=f"The sign-in page must be on {urlparse(env.base_url).netloc}, because ownership is proven only for that host.")
 
     cred = CredentialSet(
         org_id=auth.org.id,
         environment_id=env.id,
         alias=body.alias.strip(),
-        login_url=body.login_url,
+        login_url=login_url,
         username_ciphertext=encrypt_secret(auth.org.id, body.username),
         password_ciphertext=encrypt_secret(auth.org.id, body.password),
         extra_fields_ciphertext=encrypt_extra_fields(auth.org.id, body.extra_fields) if body.extra_fields else None,
@@ -478,8 +580,8 @@ async def create_credential(
 async def delete_credential(
     env_id: uuid.UUID,
     cred_id: uuid.UUID,
-    auth: AuthContext = Depends(require_workspace_manager),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    auth: AuthContext = Depends(require_capability("credential.manage")),
+    db: AsyncSession = TENANT_DB,
 ) -> dict[str, bool]:
     await db.execute(
         delete(CredentialSet).where(CredentialSet.id == cred_id, CredentialSet.environment_id == env_id)
@@ -491,7 +593,7 @@ async def delete_credential(
 async def list_schedules(
     project_id: uuid.UUID,
     auth: AuthContext = Depends(get_current_auth),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    db: AsyncSession = TENANT_DB,
 ) -> list[dict[str, Any]]:
     rows = (await db.execute(select(ScheduledRun).where(ScheduledRun.project_id == project_id))).scalars().all()
     return [
@@ -511,8 +613,8 @@ async def list_schedules(
 async def create_schedule(
     project_id: uuid.UUID,
     body: ScheduleCreateRequest,
-    auth: AuthContext = Depends(require_workspace_manager),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    auth: AuthContext = Depends(require_capability("schedule.manage")),
+    db: AsyncSession = TENANT_DB,
 ) -> dict[str, Any]:
     await get_run_environment(db, org_id=auth.org.id, environment_id=body.environment_id, project_id=project_id)
     await require_access(db, auth.org.id, body.agent_count, scheduled=True)
@@ -533,11 +635,23 @@ async def create_schedule(
     return {"id": str(sched.id), "next_run_at": sched.next_run_at.isoformat()}
 
 
+@router.delete("/projects/{project_id}/schedules/{schedule_id}")
+async def disable_schedule(
+    project_id: uuid.UUID, schedule_id: uuid.UUID, auth: AuthContext = Depends(require_capability("schedule.manage")),
+    db: AsyncSession = TENANT_DB,
+) -> dict[str, bool]:
+    schedule = await db.get(ScheduledRun, schedule_id, with_for_update=True)
+    if not schedule or schedule.org_id != auth.org.id or schedule.project_id != project_id:
+        raise HTTPException(status_code=404, detail="Schedule not found")
+    schedule.enabled = False
+    return {"disabled": True}
+
+
 @router.get("/projects/{project_id}/webhooks")
 async def list_webhooks(
     project_id: uuid.UUID,
     auth: AuthContext = Depends(get_current_auth),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    db: AsyncSession = TENANT_DB,
 ) -> list[dict[str, Any]]:
     rows = (await db.execute(select(OutboundWebhook).where(OutboundWebhook.project_id == project_id))).scalars().all()
     return [{"id": str(w.id), "url": w.url, "events": w.events, "enabled": w.enabled} for w in rows]
@@ -547,8 +661,8 @@ async def list_webhooks(
 async def create_webhook(
     project_id: uuid.UUID,
     body: WebhookCreateRequest,
-    auth: AuthContext = Depends(require_workspace_manager),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    auth: AuthContext = Depends(require_capability("webhook.manage")),
+    db: AsyncSession = TENANT_DB,
 ) -> dict[str, Any]:
     project = await db.get(Project, project_id)
     if project is None or project.org_id != auth.org.id:
@@ -559,36 +673,75 @@ async def create_webhook(
         await asyncio.to_thread(validate_and_pin_url, body.url)
     except SSRFBlockedError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    active = await db.scalar(select(func.count()).select_from(OutboundWebhook).where(
+        OutboundWebhook.project_id == project_id, OutboundWebhook.enabled.is_(True)))
+    if (active or 0) >= 5:
+        raise HTTPException(status_code=409, detail="A project can have five active webhooks.")
+    secret = new_secret()
     wh = OutboundWebhook(
         project_id=project_id,
         org_id=auth.org.id,
         url=body.url,
-        secret_hmac=encrypt_secret(auth.org.id, body.secret_hmac),
-        events=body.events,
+        secret_hmac=encrypt_secret(auth.org.id, secret),
+        events=sorted(set(body.events)),
     )
     db.add(wh)
     await db.flush()
-    return {"id": str(wh.id), "url": wh.url}
+    # The only time the signing secret leaves the vault.
+    return {"id": str(wh.id), "url": wh.url, "events": wh.events, "signing_secret": secret}
+
+
+@router.post("/projects/{project_id}/webhooks/{hook_id}/rotate")
+async def rotate_webhook_secret(
+    project_id: uuid.UUID, hook_id: uuid.UUID, auth: AuthContext = Depends(require_capability("webhook.manage")),
+    db: AsyncSession = TENANT_DB,
+) -> dict[str, str]:
+    hook = await _webhook(db, auth, project_id, hook_id)
+    if not hook.enabled:
+        raise HTTPException(status_code=409, detail="This webhook was revoked.")
+    secret = new_secret()
+    hook.secret_hmac = encrypt_secret(auth.org.id, secret)
+    return {"id": str(hook.id), "signing_secret": secret}
+
+
+@router.get("/projects/{project_id}/webhooks/{hook_id}/deliveries")
+async def list_webhook_deliveries(
+    project_id: uuid.UUID, hook_id: uuid.UUID, auth: AuthContext = Depends(require_capability("project.manage")),
+    db: AsyncSession = TENANT_DB,
+) -> list[dict[str, Any]]:
+    await _webhook(db, auth, project_id, hook_id)
+    rows = await db.execute(text("""
+        SELECT id, event, status, attempts, response_status, last_error, created_at, delivered_at,
+               CASE WHEN status = 'pending' THEN next_attempt_at END AS next_attempt_at
+        FROM public.webhook_deliveries WHERE webhook_id = :hook ORDER BY created_at DESC LIMIT 50"""), {"hook": hook_id})
+    return [{key: value.isoformat() if isinstance(value, datetime) else str(value) if isinstance(value, uuid.UUID) else value
+             for key, value in row.items()} for row in rows.mappings()]
+
+
+async def _webhook(db: AsyncSession, auth: AuthContext, project_id: uuid.UUID, hook_id: uuid.UUID) -> OutboundWebhook:
+    hook = await db.get(OutboundWebhook, hook_id, with_for_update=True)
+    if not hook or hook.org_id != auth.org.id or hook.project_id != project_id:
+        raise HTTPException(status_code=404, detail="Webhook not found")
+    return hook
 
 
 @router.delete("/projects/{project_id}/webhooks/{hook_id}")
 async def revoke_webhook(
-    project_id: uuid.UUID, hook_id: uuid.UUID, auth: AuthContext = Depends(require_workspace_manager),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    project_id: uuid.UUID, hook_id: uuid.UUID, auth: AuthContext = Depends(require_capability("webhook.manage")),
+    db: AsyncSession = TENANT_DB,
 ) -> dict[str, bool]:
-    hook = await db.get(OutboundWebhook, hook_id, with_for_update=True)
-    if not hook or hook.org_id != auth.org.id or hook.project_id != project_id:
-        raise HTTPException(status_code=404, detail="Webhook not found")
-    hook.enabled = False
+    (await _webhook(db, auth, project_id, hook_id)).enabled = False
     return {"revoked": True}
 
 
 @router.patch("/settings/organization")
 async def update_org_settings(
     body: OrgSettingsUpdate,
-    auth: AuthContext = Depends(require_workspace_manager),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
-) -> dict[str, int]:
-    org = (await db.execute(select(Organization).where(Organization.id == auth.org.id))).scalar_one()
-    org.retention_days = body.retention_days
-    return {"retention_days": body.retention_days}
+    auth: AuthContext = Depends(require_capability("workspace.settings")),
+    db: AsyncSession = TENANT_DB,
+) -> dict[str, Any]:
+    """Change only what the request names. Turning model processing off stops the next model request, even in a run that is under way."""
+    org = (await db.execute(select(Organization).where(Organization.id == auth.org.id).with_for_update())).scalar_one()
+    for name, value in body.model_dump(exclude_none=True).items():
+        setattr(org, name, value)
+    return {"retention_days": org.retention_days, "model_processing": org.model_processing, "evidence_pictures": org.evidence_pictures}

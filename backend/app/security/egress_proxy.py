@@ -13,15 +13,18 @@ import secrets
 import tempfile
 import time
 import uuid
-from collections import defaultdict
-from collections.abc import AsyncIterator
+from collections import Counter, defaultdict
+from collections.abc import AsyncIterator, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
-from backend.app.security.redactor import redact_evidence_url
+from backend.app.security.redactor import redact_evidence_url, redact_observed_secrets
 from backend.app.security.ssrf import PinnedTarget, SSRFBlockedError, destination_in_scope, validate_and_pin_url
+
+MIB = 2**20
+MAX_VISITS = 128
 
 
 @dataclass
@@ -32,6 +35,25 @@ class EgressScopePolicy:
     max_requests_per_second: int = 200
     aborted: bool = False
     blocked_events: list[dict[str, str]] = field(default_factory=list)
+    # A target decides how much it sends. These bounds decide how much one session accepts.
+    download_budget: int = 256 * MIB
+    upload_budget: int = 32 * MIB
+    connection_budget: int = 48 * MIB
+    connection_seconds: float = 900
+    idle_seconds: float = 30
+    limits: set[str] = field(default_factory=set)
+    on_limit: Callable[[str], None] | None = None
+
+    def blocked(self, url: str, reason: str) -> None:
+        # The page decides how often it asks, so the record has an end.
+        if len(self.blocked_events) < 4096:
+            self.blocked_events.append({"timestamp": str(time.time()), "url": redact_evidence_url(url), "reason": reason})
+
+    def reached(self, limit: str) -> None:
+        if limit not in self.limits:
+            self.limits.add(limit)
+            if self.on_limit is not None:
+                self.on_limit(limit)
 
 
 class WorkerNetworkLease:
@@ -44,7 +66,8 @@ class WorkerNetworkLease:
     async def run(self, handler, job):
         token = _network_lease.set(self)
         try:
-            return await handler(job)
+            with redact_observed_secrets():
+                return await handler(job)
         finally:
             self.revoke()
             _network_lease.reset(token)
@@ -77,6 +100,7 @@ class EgressProxyServer:
         self._secrets: dict[str, str] = {}
         self._policies: dict[str, EgressScopePolicy] = {}
         self._active_writers: dict[str, set[asyncio.StreamWriter]] = defaultdict(set)
+        self._visits: Counter[str] = Counter()
         self._rps_windows: dict[str, list[float]] = defaultdict(list)
 
     def register_run(self, policy: EgressScopePolicy) -> str:
@@ -166,20 +190,12 @@ class EgressProxyServer:
 
         allowed_hosts = policy.primary_hosts | policy.third_party_allowlist
         if not destination_in_scope(url, allowed_hosts):
-            policy.blocked_events.append(
-                {
-                    "timestamp": str(time.time()),
-                    "url": redact_evidence_url(url),
-                    "reason": "Off-scope egress blocked",
-                }
-            )
+            policy.blocked(url, "Off-scope egress blocked")
             raise SSRFBlockedError("Off-scope destination blocked.")
         try:
             pinned = await asyncio.wait_for(asyncio.to_thread(validate_and_pin_url, url), 6)
         except (TimeoutError, OSError, ValueError) as exc:
-            if len(policy.blocked_events) < 4096:
-                policy.blocked_events.append({"timestamp": str(time.time()), "url": redact_evidence_url(url),
-                                              "reason": "Destination validation failed"})
+            policy.blocked(url, "Destination validation failed")
             raise SSRFBlockedError("Destination validation failed") from exc
         if policy.aborted or self._policies.get(run_id) is not policy:
             raise SSRFBlockedError("Run revoked during resolution")
@@ -188,8 +204,6 @@ class EgressProxyServer:
     async def _handle_client(
         self, client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter
     ) -> None:
-        run_id: str | None = None
-        upstream_writer: asyncio.StreamWriter | None = None
         try:
             raw_head = await asyncio.wait_for(client_reader.readuntil(b"\r\n\r\n"), timeout=10.0)
         except Exception:
@@ -215,11 +229,23 @@ class EgressProxyServer:
             finally:
                 client_writer.close()
             return
-        if len(self._active_writers[run_id]) >= 128:
+        # Count visits, not sockets. A visit gets its second socket later, so a burst could pass a limit on sockets.
+        if self._visits[run_id] >= MAX_VISITS:
+            self._policies[run_id].reached("connection_count")
             client_writer.close()
             return
         self._active_writers[run_id].add(client_writer)
+        self._visits[run_id] += 1
+        try:
+            await self._serve_visit(run_id, method, target, version, lines, client_reader, client_writer)
+        finally:
+            self._visits[run_id] -= 1
+            if not self._visits[run_id]:
+                del self._visits[run_id]
 
+    async def _serve_visit(self, run_id: str, method: str, target: str, version: str, lines: list[str],
+                           client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter) -> None:
+        upstream_writer: asyncio.StreamWriter | None = None
         try:
             if method.upper() == "CONNECT":
                 parsed_authority = urlparse(f"//{target}")
@@ -256,10 +282,6 @@ class EgressProxyServer:
             if method.upper() == "CONNECT":
                 client_writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 await client_writer.drain()
-                await asyncio.gather(
-                    self._pipe(client_reader, upstream_writer),
-                    self._pipe(upstream_reader, client_writer),
-                )
             else:
                 parsed = urlparse(target)
                 path_query = parsed.path or "/"
@@ -278,15 +300,19 @@ class EgressProxyServer:
                 rebuilt.append("")
                 upstream_writer.write("\r\n".join(rebuilt).encode("latin-1"))
                 await upstream_writer.drain()
-                # Plain HTTP uses one connection per validated request. The browser may hold
-                # its socket open until the proxy signals the end of the upstream response.
-                upload = asyncio.create_task(self._pipe(client_reader, upstream_writer))
-                try:
-                    await self._pipe(upstream_reader, client_writer)
-                finally:
-                    upload.cancel()
-                    await asyncio.gather(upload, return_exceptions=True)
-        except Exception:
+            # A site may end its answer by closing the connection. The browser holds its own side open until the proxy
+            # passes that on, so the end of the download ends the visit.
+            upload = asyncio.create_task(self._pipe(run_id, policy, client_reader, upstream_writer, upload=True))
+            try:
+                async with asyncio.timeout(policy.connection_seconds):
+                    await self._pipe(run_id, policy, upstream_reader, client_writer)
+            finally:
+                upload.cancel()
+                await asyncio.gather(upload, return_exceptions=True)
+        except Exception as exc:
+            if isinstance(exc, TimeoutError) and upstream_writer is not None and policy is not None:
+                policy.reached("connection_time")
+                return
             with contextlib.suppress(Exception):
                 client_writer.write(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
                 await client_writer.drain()
@@ -301,14 +327,23 @@ class EgressProxyServer:
                 with contextlib.suppress(Exception):
                     upstream_writer.close()
 
-    @staticmethod
-    async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        remaining = 32 * 1024 * 1024
-        with contextlib.suppress(OSError, asyncio.CancelledError):
+    async def _pipe(self, run_id: str, policy: EgressScopePolicy, reader: asyncio.StreamReader,
+                    writer: asyncio.StreamWriter, *, upload: bool = False) -> None:
+        remaining = policy.connection_budget
+        with contextlib.suppress(OSError):
             while True:
-                data = await asyncio.wait_for(reader.read(65536), timeout=30)
+                data = await asyncio.wait_for(reader.read(65536), timeout=policy.idle_seconds)
                 remaining -= len(data)
+                if upload:
+                    policy.upload_budget -= len(data)
+                else:
+                    policy.download_budget -= len(data)
+                if min(policy.upload_budget, policy.download_budget) < 0:
+                    policy.reached("session_bytes")
+                    self.abort_run(run_id)
+                    return
                 if remaining < 0:
+                    policy.reached("response_bytes")
                     writer.close()
                     return
                 if not data:

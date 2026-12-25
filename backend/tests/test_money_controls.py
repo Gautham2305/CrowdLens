@@ -278,7 +278,7 @@ async def test_paid_credits_raise_the_workspace_cap(workspaces, monkeypatch):
     run = await funded_run(org, project, env)
     async with get_admin_session() as db:
         (await db.get(Organization, org)).credit_balance = 1000
-        assert await spending.workspace_cap(db, org, 1, 400_000) == 400_000_000
+        assert await spending.workspace_cap(db, org, 1, 400_000) == 1000 * (400_000 + MASTER + VERIFICATION)
     await attempt(org, run)
     async with get_admin_session() as db:
         (await db.get(Organization, org)).credit_balance = 0

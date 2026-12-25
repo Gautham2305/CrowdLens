@@ -174,12 +174,9 @@ class Settings(BaseSettings):
     s3_secret_access_key: str = Field(default="", repr=False)
 
     google_crux_api_key: str = Field(default="", repr=False)
-    inbound_smtp_host: str = "127.0.0.1"
-    inbound_smtp_port: int = 2525
-    inbound_email_domain: str = "inbox.crowdlens.local"
-    # An explicit path, or a command name resolved from PATH.
     # Traces, network recordings, video and whole-page pictures can hold anything that a page shows. For local debugging only.
     raw_evidence_media: bool = False
+    # An explicit path, or a command name resolved from PATH.
     k6_binary_path: str = "k6"
     node_engines_dir: str = "packages/node-engines"
 
@@ -306,6 +303,14 @@ class Settings(BaseSettings):
                 problems.append("S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY must be set together")
         if self.inference_micros_per_credit <= 0:
             problems.append("INFERENCE_MICROS_PER_CREDIT must be positive")
+        else:
+            from backend.app.llm.allocation import FIXED, SEAT_MINIMUM
+
+            largest = max((int(plan.get("max_agents", 0)) for plan in self.billing_plans.values()), default=0)
+            if self.inference_micros_per_credit < SEAT_MINIMUM:
+                problems.append(f"INFERENCE_MICROS_PER_CREDIT must be at least {SEAT_MINIMUM}, or no run can start")
+            elif self.max_run_cost_usd * 1_000_000 < FIXED + largest * SEAT_MINIMUM:
+                problems.append(f"MAX_RUN_COST_USD cannot fund the {largest} personas that the plans offer")
         for name in ("max_run_cost_usd", "max_workspace_cost_usd", "max_experiment_budget_usd"):
             if getattr(self, name) <= 0:
                 problems.append(f"{name.upper()} must be positive")

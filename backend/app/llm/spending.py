@@ -147,11 +147,9 @@ async def settle_attempt(attempt_id: uuid.UUID, result: LLMCallResult, *, refere
             raise ValueError("Provider response could not be matched to the admitted request.")
         if attempt.status == "ambiguous" and not reference:
             raise ValueError("External reconciliation requires a verified receipt reference.")
-        if attempt.tariff != TARIFF_VERSION:
-            raise ValueError("Reconcile using the original request's tariff version.")
         used = usage_micros(
             result.model, result.input_tokens, result.output_tokens, result.cache_write_tokens,
-            result.cache_read_tokens, result.cache_write_1h_tokens,
+            result.cache_read_tokens, result.cache_write_1h_tokens, tariff=attempt.tariff,
         )
         total_input = result.input_tokens + result.cache_read_tokens + result.cache_write_tokens
         overrun = (used > attempt.reserved_micros or total_input > attempt.max_input_tokens

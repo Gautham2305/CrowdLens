@@ -308,7 +308,7 @@ def production(role="api", **changed):
     base = dict(
         app_env="production", service_role=role, app_base_url="https://app.example", api_base_url="https://app.example",
         database_url="postgresql+asyncpg://tenant:x@db/crowdlens", vault_master_key="v" * 40, manifest_signing_key="m" * 40,
-        inference_micros_per_credit=20000, whop_api_key="k", whop_company_id="c", whop_env="production",
+        inference_micros_per_credit=200_000, whop_api_key="k", whop_company_id="c", whop_env="production",
     )
     if role == "api":
         plans = {name: {"whop_plan_id": f"plan_{name}"} for name in ("builder", "pro_team", "agency_scale", "credit_pack_100", "credit_pack_500")}
@@ -337,6 +337,8 @@ def production(role="api", **changed):
     ("api", {"whop_company_id": None}, "WHOP_COMPANY_ID is required"),
     ("api", {"whop_plan_map_json": None}, "no provider plan for builder"),
     ("api", {"inference_micros_per_credit": 0}, "INFERENCE_MICROS_PER_CREDIT must be positive"),
+    ("api", {"inference_micros_per_credit": 100_000}, "INFERENCE_MICROS_PER_CREDIT must be at least"),
+    ("worker", {"max_run_cost_usd": 1.0}, "MAX_RUN_COST_USD cannot fund the 20 personas"),
     ("api", {"max_run_cost_usd": 50.0}, "run <= workspace <= platform"),
     ("api", {"max_workspace_cost_usd": 0}, "MAX_WORKSPACE_COST_USD must be positive"),
     ("api", {"request_limits": False}, "REQUEST_LIMITS cannot be turned off"),

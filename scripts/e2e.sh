@@ -22,7 +22,7 @@ finish() {
 }
 trap finish EXIT
 scripts/test_stack.sh up >"$logs/database.log" 2>&1
-APP_BASE_URL=http://127.0.0.1:3100 API_BASE_URL=http://127.0.0.1:3100 ADMIN_EMAILS=operator@crowdlens.local \
+APP_BASE_URL=http://127.0.0.1:3100 API_BASE_URL=http://127.0.0.1:3100 ADMIN_EMAILS=operator@crowdlens.local INFERENCE_MICROS_PER_CREDIT=200000 \
   setsid scripts/test_stack.sh run -m backend.tests.e2e_stack >"$logs/stack.log" 2>&1 & stack=$!
 setsid node apps/web/node_modules/next/dist/bin/next start apps/web --port 3100 --hostname 127.0.0.1 >"$logs/web.log" 2>&1 & web=$!
 for _ in $(seq 60); do

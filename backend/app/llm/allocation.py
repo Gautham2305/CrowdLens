@@ -20,6 +20,9 @@ MASTER = estimate_from_token_limits("claude-opus-5-5", 60000, 4096, cache_ttl="5
 COMPLEX = estimate_from_token_limits("claude-sonnet-5-5", 16500, 700, cache_ttl="5m").micros
 MIN_DECISIONS = 4
 VERIFICATION = COMPLEX
+# Understanding the application and reviewing the findings cost the same for one persona as for twenty.
+FIXED = MASTER + VERIFICATION
+SEAT_MINIMUM = MIN_DECISIONS * COMPLEX
 # Each finished run includes this many follow-up questions, answered by the routine model from the recorded trace.
 INTERVIEW_QUESTIONS = 10
 INTERVIEW_INPUT_TOKENS = 40_000
@@ -43,10 +46,10 @@ class Allocation:
 
     @property
     def per_persona(self) -> int:
-        return (self.ceiling - MASTER - VERIFICATION) // self.seats
+        return (self.ceiling - FIXED) // self.seats
 
     def __post_init__(self) -> None:
-        if not 1 <= self.seats <= 20 or self.per_persona < MIN_DECISIONS * COMPLEX:
+        if not 1 <= self.seats <= 20 or self.per_persona < SEAT_MINIMUM:
             raise ValueError("The authorized credits cannot fund discovery, verification and four decisions per seat.")
 
     def limit(self, bucket: str, persona: uuid.UUID | None) -> int:
@@ -63,8 +66,8 @@ class Allocation:
 
 
 def run_ceiling(seats: int, cap_micros: int, per_credit: int) -> int:
-    """What one run may spend. Production sets a price per credit. Without one, only the cap per run applies."""
-    return min(seats * per_credit, cap_micros) if per_credit > 0 else cap_micros
+    """What one run may spend: a fixed part and a part for each credit. Without a price, only the cap per run applies."""
+    return min(FIXED + seats * per_credit, cap_micros) if per_credit > 0 else cap_micros
 
 
 def month_start(now: datetime) -> datetime:
@@ -96,13 +99,14 @@ async def check_wallet(db: AsyncSession, run: Run, bucket: str, reserved: int) -
 
 
 async def workspace_cap(db: AsyncSession, org_id: uuid.UUID, configured: int, per_credit: int) -> int:
-    """The configured cap contains an anomaly. It never withholds inference that a workspace has already paid for."""
+    """The configured cap contains an anomaly. It never withholds inference that a workspace has already paid for,
+    even if it spends each credit on a run of its own."""
     org = await db.get(Organization, org_id)
     if org is None or per_credit <= 0:
         return configured
     used = await db.scalar(select(func.sum(Run.credits_settled)).where(
         Run.org_id == org_id, Run.completed_at >= month_start(datetime.now(UTC))))
-    return max(configured, (max(org.credit_balance, 0) + org.reserved_credits + int(used or 0)) * per_credit)
+    return max(configured, (max(org.credit_balance, 0) + org.reserved_credits + int(used or 0)) * (FIXED + per_credit))
 
 
 async def commitments(db: AsyncSession, org_id: uuid.UUID, since: datetime) -> tuple[int, int]:

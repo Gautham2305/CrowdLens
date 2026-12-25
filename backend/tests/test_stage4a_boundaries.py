@@ -1,11 +1,12 @@
 """Stage 4A disposable integration checks. No provider, public jobs or production credentials."""
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
 from backend.app.db.models import LLMSpendAttempt, Run
 from backend.app.db.session import get_admin_session
 from backend.app.llm import spending
-from backend.app.llm.allocation import COMPLEX, MASTER, MIN_DECISIONS, VERIFICATION, Allocation
+from backend.app.llm.allocation import COMPLEX, MASTER, MIN_DECISIONS, VERIFICATION, Allocation, run_ceiling
 from backend.app.llm.pricing import TARIFF_VERSION, estimate_from_token_limits
 from backend.app.orchestrator.queue import DurableJobQueue
 from backend.tests.test_llm_spend_integration import scopes  # noqa
@@ -50,6 +51,14 @@ def test_partitions_never_exceed_funded_credits():
             remaining -= amount
         assert remaining == 0
         assert VERIFICATION <= wallet.limit("judge", None) < VERIFICATION + seats
+
+
+def test_the_documented_settings_can_fund_a_run_of_every_size():
+    example = dict(line.split("=", 1) for line in Path(__file__).parents[2].joinpath(".env.example").read_text().splitlines()
+                   if "=" in line and not line.startswith("#"))
+    cap, price = int(float(example["MAX_RUN_COST_USD"]) * 1_000_000), int(example["INFERENCE_MICROS_PER_CREDIT"])
+    for seats in range(1, 21):
+        assert Allocation(seats, run_ceiling(seats, cap, price)).per_persona >= COMPLEX * MIN_DECISIONS
 
 
 @pytest.mark.asyncio

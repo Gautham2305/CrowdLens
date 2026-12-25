@@ -122,7 +122,7 @@ jobs:
           persist-credentials: false
       - name: The compose file resolves with the secrets that the helper writes
         run: |
-          printf '%s\n' INFERENCE_MICROS_PER_CREDIT=20000 CROWDLENS_DOMAIN=app.example TARGET_SECCOMP_PROFILE=/x APP_BASE_URL=https://app.example \
+          printf '%s\n' INFERENCE_MICROS_PER_CREDIT=200000 CROWDLENS_DOMAIN=app.example TARGET_SECCOMP_PROFILE=/x APP_BASE_URL=https://app.example \
             API_BASE_URL=https://app.example GOOGLE_CLIENT_ID=g GOOGLE_REDIRECT_URI=https://app.example/cb WHOP_COMPANY_ID=c WHOP_ENV=production \
             WHOP_PLAN_MAP_JSON={} ANTHROPIC_API_KEY=fake GOOGLE_CLIENT_SECRET=fake WHOP_API_KEY=fake WHOP_WEBHOOK_SECRET=fake \
             ALERT_RECEIVER_URL=https://alerts.example > /tmp/ci.env

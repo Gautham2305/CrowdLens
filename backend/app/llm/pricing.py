@@ -29,31 +29,40 @@ def _rates(values: str) -> Rates:
     return Rates(*map(Decimal, values.split()))
 
 
+def _one_rate(values: str) -> tuple[Rates, Rates]:
+    return _rates(values), _rates(values)
+
+
 # USD per MTok is numerically equal to microdollars per token.
-MODEL_PRICES = {
-    "claude-haiku-5-5": (
-        _rates("0.10 0.50 0.125 0.20 0.01"), _rates("0.50 2.50 0.625 1.00 0.05"),
-    ),
-    "claude-sonnet-5-5": (_rates("2 10 2.50 4 0.10"),) * 2,
-    "claude-opus-5-5": (_rates("4 20 5 8 0.20"),) * 2,
+# When prices change, add a version and keep the old ones: a request is settled at the prices it started with.
+TARIFFS: dict[str, dict[str, tuple[Rates, Rates]]] = {
+    "anthropic-standard-2026-12-02": {
+        "claude-haiku-5-5": (
+            _rates("0.10 0.50 0.125 0.20 0.01"), _rates("0.50 2.50 0.625 1.00 0.05"),
+        ),
+        "claude-sonnet-5-5": _one_rate("2 10 2.50 4 0.10"),
+        "claude-opus-5-5": _one_rate("4 20 5 8 0.20"),
+    },
 }
+MODEL_PRICES = TARIFFS[TARIFF_VERSION]
 
 
-def rates_for(model: str, total_input: int) -> Rates:
-    if model not in MODEL_PRICES:
+def rates_for(model: str, total_input: int, tariff: str | None = None) -> Rates:
+    prices = TARIFFS.get(tariff or TARIFF_VERSION, {})
+    if model not in prices:
         raise ValueError("No verified Anthropic tariff for the configured model.")
-    return MODEL_PRICES[model][int(total_input > 100_000)]
+    return prices[model][int(total_input > 100_000)]
 
 
 def usage_micros(
     model: str, input_tokens: int, output_tokens: int, cache_write_tokens: int = 0,
-    cache_read_tokens: int = 0, cache_write_1h_tokens: int = 0,
+    cache_read_tokens: int = 0, cache_write_1h_tokens: int = 0, tariff: str | None = None,
 ) -> int:
     if min(input_tokens, output_tokens, cache_write_tokens, cache_read_tokens, cache_write_1h_tokens) < 0:
         raise ValueError("Provider usage cannot be negative.")
     if cache_write_1h_tokens > cache_write_tokens:
         raise ValueError("Provider cache usage does not reconcile.")
-    rate = rates_for(model, input_tokens + cache_write_tokens + cache_read_tokens)
+    rate = rates_for(model, input_tokens + cache_write_tokens + cache_read_tokens, tariff)
     total = (
         input_tokens * rate.input + output_tokens * rate.output + cache_read_tokens * rate.read
         + (cache_write_tokens - cache_write_1h_tokens) * rate.write_5m + cache_write_1h_tokens * rate.write_1h

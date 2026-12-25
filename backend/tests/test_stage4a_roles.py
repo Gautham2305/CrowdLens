@@ -118,7 +118,7 @@ async def test_admit_credit_partitions_and_reject_before_queue(workspaces, monke
     from fastapi import HTTPException
 
     _, accounts = workspaces
-    price = MASTER + VERIFICATION + MIN_DECISIONS * COMPLEX
+    price = MIN_DECISIONS * COMPLEX
     policy = admission.get_settings().model_copy(update=dict(app_env="production",
         max_experiment_budget_usd=1000, max_workspace_cost_usd=1000, max_run_cost_usd=1000))
     monkeypatch.setattr(admission, "get_settings", lambda: policy)
@@ -141,7 +141,7 @@ async def test_admit_credit_partitions_and_reject_before_queue(workspaces, monke
             assert (await db.get(Organization, org)).credit_balance == original
             policy.inference_micros_per_credit = price
             run = await admission.admit_funded_run(db, **args)
-            assert run.credits_reserved == count and run.inference_ceiling_micros == price * count
+            assert run.credits_reserved == count and run.inference_ceiling_micros == MASTER + VERIFICATION + price * count
             wallet = Allocation(count, run.inference_ceiling_micros)
             run.status = "running"
             for bucket in ("discovery", "judge"):

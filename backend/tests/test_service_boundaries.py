@@ -137,7 +137,7 @@ def production(role="api", **changes):
         "app_env": "production", "service_role": role, "app_base_url": "https://app.example.test",
         "api_base_url": "https://app.example.test", "database_url": dsn("crowdlens_app"),
         "session_secret": "synthetic-session-key" * 3, "vault_master_key": "synthetic-vault-key" * 3,
-        "manifest_signing_key": "synthetic-manifest-key" * 3, "inference_micros_per_credit": 120_000,
+        "manifest_signing_key": "synthetic-manifest-key" * 3, "inference_micros_per_credit": 200_000,
     }
     if role == "api":
         values |= {f"database_{name}_url": dsn(f"crowdlens_{name}") for name in ("auth", "billing", "platform")}

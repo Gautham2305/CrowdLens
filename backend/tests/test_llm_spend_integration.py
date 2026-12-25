@@ -244,3 +244,30 @@ def test_anthropic_adapter_disables_sdk_retries(monkeypatch):
     monkeypatch.setattr(gateway.anthropic, "AsyncAnthropic", lambda **kwargs: captured.update(kwargs))
     AnthropicAdapter("synthetic-fixture-value")
     assert captured["max_retries"] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_request_is_settled_at_the_prices_it_started_with(scopes, monkeypatch):
+    from backend.app.llm import pricing, spending
+
+    _, accounts = scopes
+    org, run = accounts[0][0]
+    estimate = pricing.estimate_from_token_limits(MODEL, 5000, 100)
+
+    async def reserve():
+        return await spending.reserve_attempt(
+            org_id=str(org), run_id=str(run), model=MODEL, bucket="discovery", estimate=estimate,
+            run_budget_override=None)
+
+    before = await reserve()
+    doubled = {name: tuple(pricing.Rates(*(2 * value for value in vars(rates).values())) for rates in tiers)
+               for name, tiers in pricing.MODEL_PRICES.items()}
+    monkeypatch.setitem(pricing.TARIFFS, "next", doubled)
+    monkeypatch.setattr(pricing, "TARIFF_VERSION", "next")
+    monkeypatch.setattr(spending, "TARIFF_VERSION", "next")
+    after = await reserve()
+    costs = []
+    for attempt in (before, after):
+        costs.append((await spending.settle_attempt(attempt, fixture_reply()))[0])
+    # 138.5 and 277 millionths of a dollar, rounded up.
+    assert costs == [139, 277]

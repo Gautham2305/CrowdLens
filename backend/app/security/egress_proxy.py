@@ -13,7 +13,7 @@ import secrets
 import tempfile
 import time
 import uuid
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import AsyncIterator, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -24,7 +24,7 @@ from backend.app.security.redactor import redact_evidence_url, redact_observed_s
 from backend.app.security.ssrf import PinnedTarget, SSRFBlockedError, destination_in_scope, validate_and_pin_url
 
 MIB = 2**20
-MAX_CONNECTIONS = 128
+MAX_VISITS = 128
 
 
 @dataclass
@@ -95,6 +95,7 @@ class EgressProxyServer:
         self._secrets: dict[str, str] = {}
         self._policies: dict[str, EgressScopePolicy] = {}
         self._active_writers: dict[str, set[asyncio.StreamWriter]] = defaultdict(set)
+        self._visits: Counter[str] = Counter()
         self._rps_windows: dict[str, list[float]] = defaultdict(list)
 
     def register_run(self, policy: EgressScopePolicy) -> str:
@@ -206,8 +207,6 @@ class EgressProxyServer:
     async def _handle_client(
         self, client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter
     ) -> None:
-        run_id: str | None = None
-        upstream_writer: asyncio.StreamWriter | None = None
         try:
             raw_head = await asyncio.wait_for(client_reader.readuntil(b"\r\n\r\n"), timeout=10.0)
         except Exception:
@@ -233,12 +232,23 @@ class EgressProxyServer:
             finally:
                 client_writer.close()
             return
-        if len(self._active_writers[run_id]) >= MAX_CONNECTIONS:
+        # Count visits, not sockets. A visit gets its second socket later, so a burst could pass a limit on sockets.
+        if self._visits[run_id] >= MAX_VISITS:
             self._policies[run_id].reached("connection_count")
             client_writer.close()
             return
         self._active_writers[run_id].add(client_writer)
+        self._visits[run_id] += 1
+        try:
+            await self._serve_visit(run_id, method, target, version, lines, client_reader, client_writer)
+        finally:
+            self._visits[run_id] -= 1
+            if not self._visits[run_id]:
+                del self._visits[run_id]
 
+    async def _serve_visit(self, run_id: str, method: str, target: str, version: str, lines: list[str],
+                           client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter) -> None:
+        upstream_writer: asyncio.StreamWriter | None = None
         try:
             if method.upper() == "CONNECT":
                 parsed_authority = urlparse(f"//{target}")

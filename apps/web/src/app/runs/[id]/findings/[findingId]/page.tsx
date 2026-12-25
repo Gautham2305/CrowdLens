@@ -35,6 +35,11 @@ interface FindingItem {
 }
 
 const DIGEST = /^[a-f0-9]{64}$/;
+const NO_PICTURE: Record<string, string> = {
+  withheld_by_policy: "Your workspace does not keep pictures. An owner can allow them in the settings, for new runs.",
+  expired_by_retention: "The picture was deleted when the time for keeping evidence ended.",
+  none: "This finding has no picture.",
+};
 const TRIAGE = { open: "Open", accepted: "Accepted, we will fix it", fixed: "Fixed", wont_fix: "We will not fix it", false_positive: "This is wrong" };
 
 function reason(finding: FindingItem) {
@@ -56,7 +61,7 @@ export default function FindingPage() {
 
 function FindingView({ runId, findingId }: { runId: string; findingId: string }) {
   const { can } = useSession();
-  const detail = useResource<{ contract_version?: number; manifest_verified?: boolean; finding: FindingItem }>(`/api/runs/${runId}/findings/${findingId}`);
+  const detail = useResource<{ contract_version?: number; manifest_verified?: boolean; picture?: string; finding: FindingItem }>(`/api/runs/${runId}/findings/${findingId}`);
   const [copied, setCopied] = useState(false);
   const action = useAction();
   const triage = (status: string) => action.run("triage", async () => {
@@ -96,7 +101,7 @@ function FindingView({ runId, findingId }: { runId: string; findingId: string })
                   {image ? (
                      
                     <img src={`/api/runs/${runId}/artifacts/${image}`} alt={`Visual evidence for ${finding.title}`} className="max-h-[32rem] w-full rounded-md bg-[var(--bg-canvas)] object-contain" />
-                  ) : <p className="text-sm text-[var(--text-secondary)]">This finding has no picture.</p>}
+                  ) : <p className="text-sm text-[var(--text-secondary)]">{NO_PICTURE[data.picture ?? "none"] ?? NO_PICTURE.none}</p>}
                 </Panel>
                 <Panel title="See it yourself">
                   {steps.length ? <ol className="list-decimal space-y-1.5 pl-5 text-sm">{steps.map((step, index) => <li key={index}>{step}</li>)}</ol>

@@ -27,6 +27,7 @@ from playwright.async_api import Error as BrowserError
 from backend.app.browser.network import resource_identity
 from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
 from backend.app.browser.resources import BrowserCapacityError
+from backend.app.security.redactor import redact_text
 from backend.app.security.ssrf import destination_in_scope
 
 KIND = "verdict_v3"
@@ -138,8 +139,51 @@ async def _pixels(page, clip: tuple[float, float, float, float]) -> Image.Image 
     return Image.open(io.BytesIO(data)).convert("RGB")
 
 
+# What a picture could show of a person: values in fields, embedded documents, and page text, which Python then judges.
+PRIVATE_AREAS = """([left, top, right, bottom]) => {
+  const inside = r => r.width > 0 && r.height > 0 && r.right > left && r.left < right && r.bottom > top && r.top < bottom;
+  const box = r => [r.left, r.top, r.right, r.bottom];
+  const hidden = [], words = [], roots = [document];
+  for (const root of roots) {
+    for (const el of root.querySelectorAll('*')) {
+      if (el.shadowRoot) roots.push(el.shadowRoot);
+      const field = el.matches('input:not([type=button],[type=submit],[type=reset],[type=checkbox],[type=radio],[type=image]),textarea,[contenteditable]:not([contenteditable=false])');
+      if ((field && (el.value || el.isContentEditable)) || el.matches('select,iframe,video,canvas,object,embed')) {
+        const r = el.getBoundingClientRect();
+        if (inside(r)) hidden.push(box(r));
+      }
+    }
+    const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    while (walk.nextNode()) {
+      const text = walk.currentNode.textContent;
+      if (!text.trim()) continue;
+      const range = document.createRange();
+      range.selectNodeContents(walk.currentNode);
+      const rects = [...range.getClientRects()].filter(inside).map(box);
+      if (rects.length) words.push([text.slice(0, 5000), rects, walk.currentNode.parentElement?.closest('p,li,td,dd,dt,label,a,span,div')?.textContent.slice(0, 5000) || text]);
+    }
+  }
+  return {hidden, words};
+}"""
+
+
+async def _cover_private(page, view: Image.Image, left: float, top: float) -> None:
+    """Paint over every place where the picture could show a person's data. Text inside an image is not recognised."""
+    found = await page.evaluate(PRIVATE_AREAS, [left, top, left + view.width, top + view.height])
+    areas = list(found["hidden"])
+    for text, rects, around in found["words"]:
+        # An address that is split over several elements only shows itself in the text around them.
+        if redact_text(text) != text or (len(around) < 200 and redact_text(around) != around):
+            areas += rects
+    draw = ImageDraw.Draw(view)
+    for x0, y0, x1, y1 in areas:
+        corners = [max(0, x0 - left - 1), max(0, y0 - top - 1), min(view.width, x1 - left + 1), min(view.height, y1 - top + 1)]
+        if corners[2] > corners[0] and corners[3] > corners[1]:
+            draw.rectangle(corners, fill="#5b6472")
+
+
 async def picture_of(session, selector: str) -> bytes | None:
-    """The element with a little of the page around it, outlined, taken in a signed-out browser."""
+    """The element with a little of the page around it, outlined, taken in a signed-out browser. Personal data is painted over."""
     await session.page.locator(selector).first.scroll_into_view_if_needed(timeout=1500)
     box = await session.page.locator(selector).first.bounding_box(timeout=1500)
     if not box:
@@ -148,6 +192,7 @@ async def picture_of(session, selector: str) -> bytes | None:
     view = await _pixels(session.page, (left, top, min(left + 760, box["x"] + box["width"] + 90), min(top + 460, box["y"] + box["height"] + 70)))
     if view is None:
         return None
+    await _cover_private(session.page, view, left, top)
     ImageDraw.Draw(view).rectangle([max(0, box["x"] - left - 3), max(0, box["y"] - top - 3), min(view.width - 1, box["x"] - left + box["width"] + 3),
                                     min(view.height - 1, box["y"] - top + box["height"] + 3)], outline="#d11a2a", width=2)
     out = io.BytesIO()
@@ -663,10 +708,12 @@ def read_verdict(ref: dict[str, Any], signed: set[tuple[str, str]], *, org: str,
 class Verifier:
     """Spend a fixed allowance on distinct defects, and give every defect that was not reached a reason."""
 
-    def __init__(self, run_id: str, hosts: set[str], open_state: Callable, *, sessions: int = MAX_SESSIONS, seconds: float = SECONDS) -> None:
+    def __init__(self, run_id: str, hosts: set[str], open_state: Callable, *, sessions: int = MAX_SESSIONS,
+                 seconds: float = SECONDS, pictures: bool = False) -> None:
         self.run_id, self.hosts, self.open_state = run_id, set(hosts), open_state
         self.remaining, self.seconds = sessions, seconds
         self.counts: Counter[str] = Counter()
+        self.take_pictures = pictures
         self.pictures: dict[str, bytes] = {}
         self.contexts = 0
 
@@ -743,7 +790,7 @@ class Verifier:
                     except (BrowserError, KeyError, ValueError) as exc:
                         status, seen = "unconfirmed", {"reason": type(exc).__name__}
                     result[claim.identity] = status, seen, identity
-                    if status == "independently_verified" and claim.detail.get("selector"):
+                    if self.take_pictures and status == "independently_verified" and claim.detail.get("selector"):
                         with contextlib.suppress(BrowserError, KeyError, ValueError, OSError):
                             if picture := await picture_of(session, claim.detail["selector"]):
                                 self.pictures[claim.identity] = picture

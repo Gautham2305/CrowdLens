@@ -277,6 +277,7 @@ async def get_me(auth: AuthContext = Depends(get_current_auth)) -> dict[str, obj
             "reserved_credits": auth.org.reserved_credits,
             "retention_days": auth.org.retention_days,
             "model_processing": auth.org.model_processing,
+            "evidence_pictures": auth.org.evidence_pictures,
         },
         "membership_role": auth.role,
         "capabilities": sorted(name for name in CAPABILITIES if allowed(auth.role, name)),

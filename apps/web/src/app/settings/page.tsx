@@ -21,7 +21,7 @@ function Evidence({ me, editable }: { me: AuthMe; editable: boolean }) {
   };
   return (
     <Panel title="How long evidence is kept"
-      description="After this time, screenshots, page copies, steps, findings and PDF files of a run are deleted for good. The run's date, status and credit use stay.">
+      description="After this time, pictures, recorded steps, findings and PDF files of a run are deleted for good. The run's date, status and credit use stay.">
       <form onSubmit={save} className="flex flex-wrap items-end gap-3">
         <Field label="Days, from 7 to 365" className="w-44">
           <input type="number" required min={7} max={365} disabled={!editable} value={Number.isNaN(days) ? "" : days} onChange={(event) => setDays(event.target.valueAsNumber)} />
@@ -44,9 +44,27 @@ function ModelProcessing({ me, editable }: { me: AuthMe; editable: boolean }) {
   });
   return (
     <Panel title="Model processing"
-      description="Personas need a language model from Anthropic. It receives page text, addresses and, for difficult steps, screenshots. Email addresses, card numbers and values from forms are removed first.">
+      description="Personas need a language model from Anthropic. It receives page text, addresses and, for difficult steps, a drawing of the layout with small pieces of the page. Email addresses, card numbers and values from forms are removed first.">
       <Check checked={on} disabled={!editable || !!action.busy} onChange={(event) => change(event.target.checked)} label="Send page content to the language model"
         hint="Without it no new run with personas can start. Earlier reports stay readable." />
+      <Outcome of={action} />
+    </Panel>
+  );
+}
+
+function EvidencePictures({ me, editable }: { me: AuthMe; editable: boolean }) {
+  const on = me.organization.evidence_pictures === true;
+  const action = useAction();
+  const change = (next: boolean) => action.run("change", async () => {
+    await apiFetch("/api/settings/organization", { method: "PATCH", body: JSON.stringify({ evidence_pictures: next }) });
+    await refreshSession();
+    return next ? "New runs keep pictures." : "New runs keep no pictures. Earlier pictures stay until their time ends.";
+  });
+  return (
+    <Panel title="Pictures of defects"
+      description="A small picture of the element makes a confirmed defect easier to understand. It is taken in a browser that is not signed in. Form values, email addresses, card numbers and embedded pages are painted over. Names in ordinary text and text inside images stay visible.">
+      <Check checked={on} disabled={!editable || !!action.busy} onChange={(event) => change(event.target.checked)} label="Keep pictures of confirmed defects"
+        hint="Pictures are deleted together with the other evidence of a run." />
       <Outcome of={action} />
     </Panel>
   );
@@ -116,6 +134,7 @@ export default function SettingsPage() {
           {!owner && <Notice>Only the owner of {me.organization.name} can change these settings.</Notice>}
           <Evidence me={me} editable={owner} />
           <ModelProcessing me={me} editable={owner} />
+          <EvidencePictures me={me} editable={owner} />
           <Sessions />
           {can("workspace.delete") && <CloseWorkspace me={me} />}
         </div>

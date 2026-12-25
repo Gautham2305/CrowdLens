@@ -48,9 +48,9 @@ jobs:
         run: python scripts/supply_chain.py --drill
 
   backend:
-    name: Backend lint, types and the whole suite
+    name: Backend lint, types, the whole suite and the browser journey
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 75
     env:
       PLAYWRIGHT_BROWSERS_PATH: /opt/ms-playwright
       # All three browser engines are installed here, so a skipped engine is a failure.
@@ -82,12 +82,17 @@ jobs:
       - run: .venv/bin/pyright backend/app
       - name: Whole suite on isolated PostgreSQL clusters with the production roles
         run: sudo -E env "PATH=$PATH" scripts/test_stack.sh shards 4
+      - name: The whole product in a browser, on phone, tablet and desktop, in both themes
+        run: |
+          npm ci --prefix apps/web
+          npm run build --prefix apps/web
+          sudo -E env "PATH=$PATH" scripts/e2e.sh
       - name: Show the logs of a failed run
         if: failure()
-        run: tail -n 200 /tmp/crowdlens-test-logs/*.log
+        run: tail -n 200 /tmp/crowdlens-test-logs/*.log /tmp/crowdlens-e2e-logs/*.log
 
   web:
-    name: Web types, lint, build and contracts
+    name: Web types, lint and build
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:

@@ -68,6 +68,8 @@ def recommendation(category: str, detail: dict[str, Any], standards: list[str]) 
     entries = {
         "button-name": (f"Give {at} a name that says what it does: visible text, or an aria-label when it shows only an icon.",
                         f"{at} has a non-empty name in the browser's accessibility tree."),
+        "unnamed_control": (f"Give {at} a name that says what it does: visible text, or an aria-label when it shows only an icon.",
+                            f"{at} has a non-empty name in the browser's accessibility tree."),
         "link-name": (f"Give the link {at} text that says where it goes. For an image link, set the image's alt text.",
                       f"{at} has a non-empty name in the browser's accessibility tree."),
         "label": (f"Connect a visible label to {at} with `for` and `id`, or wrap the field in its label. A placeholder is not a label.",
@@ -91,6 +93,10 @@ def recommendation(category: str, detail: dict[str, Any], standards: list[str]) 
         "failed_request": (f"Find out why {_path(detail.get('url') or detail.get('image_src'))} returns {detail.get('status')}. Fix the handler or the address, "
                            "and show the visitor a useful message if it can still fail.",
                            f"{_path(detail.get('url') or detail.get('image_src'))} no longer returns {detail.get('status')} when the page loads."),
+        "broken_image_http_response": (f"Upload the image {_path(detail.get('image_src'))} again, or correct its address at {at}. The server answers with HTTP {detail.get('status')}.",
+                                       f"{_path(detail.get('image_src'))} returns an image, and {at} shows it."),
+        "focus_style_observation": (f"Tab to {at} and look for a clear focus mark. If you see none, add an outline of at least 2px for `:focus-visible`.",
+                                    f"{at} shows a visible mark when the keyboard reaches it."),
         "uncaught_exception": (f"Handle the case that throws \"{error}\". Check the values that this code expects before it uses them.",
                                "The same steps finish without an uncaught error in the console."),
         "missing_fragment_target": (f"Add an element with id=\"{detail.get('target')}\", or point the link to a section that exists.",

@@ -180,6 +180,8 @@ class Settings(BaseSettings):
     inbound_smtp_port: int = 2525
     inbound_email_domain: str = "inbox.crowdlens.local"
     # An explicit path, or a command name resolved from PATH.
+    # Traces, network recordings, video and whole-page pictures can hold anything that a page shows. For local debugging only.
+    raw_evidence_media: bool = False
     k6_binary_path: str = "k6"
     node_engines_dir: str = "packages/node-engines"
 
@@ -335,6 +337,8 @@ class Settings(BaseSettings):
         if self.app_env == "production":
             if self.service_role == "all":
                 raise RuntimeError("Production requires an explicit API or worker service role.")
+            if self.raw_evidence_media:
+                raise RuntimeError("RAW_EVIDENCE_MEDIA stores whole pages without masking. It is for local debugging only.")
             required_non_default = [
                 ("VAULT_MASTER_KEY", self.vault_master_key),
                 ("MANIFEST_SIGNING_KEY", self.manifest_signing_key),

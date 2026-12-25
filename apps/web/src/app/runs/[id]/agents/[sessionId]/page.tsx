@@ -116,14 +116,14 @@ function Persona({ runId, sessionId }: { runId: string; sessionId: string }) {
                       {image ? (
                          
                         <img src={`/api/runs/${runId}/artifacts/${image}`} alt={`The page at step ${step.step_index}`} className="max-h-[36rem] w-full rounded-md bg-[var(--bg-canvas)] object-contain" />
-                      ) : <p className="text-sm text-[var(--text-secondary)]">No picture was taken at this step.</p>}
+                      ) : null}
                       {step.som_screenshot_sha256 && <Check label="Show the controls as the persona saw them" checked={marks} onChange={(event) => setMarks(event.target.checked)} />}
                     </div>
                   )}
                 </Panel>
               </div>
               <div className="min-w-0 space-y-6">
-                <Panel title="All steps">
+                <Panel title="All steps" description={image ? undefined : "Steps are kept in words. A picture of a whole page could show personal data, so none is stored."}>
                   <ol className="max-h-[32rem] space-y-1 overflow-y-auto">
                     {steps.map((item, index) => (
                       <li key={item.step_index}>

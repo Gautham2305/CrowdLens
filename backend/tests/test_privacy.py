@@ -134,14 +134,14 @@ async def test_a_workspace_can_refuse_model_processing(workspaces):  # noqa: F81
     run_id, untouched = await funded_run(org, project, env), await funded_run(other, other_project, other_env)
     await attempt(org, run_id)
     changed = await client.patch("/api/settings/organization", headers=headers, json={"model_processing": False})
-    assert changed.status_code == 200 and changed.json() == {"retention_days": 90, "model_processing": False}
+    assert changed.status_code == 200 and changed.json() == {"retention_days": 90, "model_processing": False, "evidence_pictures": False}
     with pytest.raises(BudgetExceededError, match="does not allow model processing"):
         await attempt(org, run_id)
     await attempt(other, untouched)
     refused = await client.post("/api/runs", headers=headers, json={"environment_id": str(env), "agent_count": 1})
     assert refused.status_code == 409 and "Model processing is off" in refused.json()["detail"]
     assert (await client.patch("/api/settings/organization", headers=headers, json={"model_processing": True, "retention_days": 30})).json() == {
-        "retention_days": 30, "model_processing": True}
+        "retention_days": 30, "model_processing": True, "evidence_pictures": False}
     async with get_admin_session() as db:
         assert await db.scalar(select(Organization.model_processing).where(Organization.id == org))
     assert uuid.UUID(str(await attempt(org, run_id)))

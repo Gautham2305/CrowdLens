@@ -50,7 +50,7 @@ const FILES: Record<string, { label: string; about: string }> = {
 const CHECK_STATUS: Record<string, { label: string; tone: "good" | "warn" | "neutral" }> = {
   completed: { label: "Done", tone: "good" }, executed: { label: "Done", tone: "good" }, partial: { label: "Partly done", tone: "warn" },
   inconclusive: { label: "No result", tone: "warn" }, gated: { label: "Needs your permission", tone: "warn" }, blocked: { label: "Blocked", tone: "warn" },
-  unauthorized: { label: "Not allowed", tone: "warn" }, not_applicable: { label: "Does not apply", tone: "neutral" }, skipped: { label: "Not chosen", tone: "neutral" },
+  unauthorized: { label: "Not allowed", tone: "warn" }, inapplicable: { label: "Not run", tone: "neutral" }, skipped: { label: "Not run", tone: "neutral" },
 };
 
 function Exports({ runId }: { runId: string }) {
@@ -217,7 +217,7 @@ function Findings({ run }: { run: RunDetail }) {
                   <span className="flex flex-wrap items-center gap-2">
                     <DispositionBadge value={row.disposition} />
                     {row.disposition !== "testing_limitation" && <SeverityBadge severity={row.severity} />}
-                    {row.regression_state === "new" && run.summary?.regression_diff && <Badge tone="warn">New since the last run</Badge>}
+                    {row.regression_state === "new" && Object.keys(run.summary?.regression_diff ?? {}).length > 0 && <Badge tone="warn">New since the last run</Badge>}
                     {row.status !== "open" && <Badge>{words(row.status)}</Badge>}
                   </span>
                   <span className="mt-1.5 block text-sm font-medium">{row.title}</span>

@@ -40,6 +40,7 @@ from backend.app.db.models import (
 from backend.app.db.session import PUBLIC_DB, get_tenant_session
 from backend.app.evidence.confirmation import summary_v2
 from backend.app.evidence.store import (
+    PICTURE_KINDS,
     UNVERIFIED_MEDIA_KINDS,
     evidence_store,
     manifest_public_key,
@@ -403,7 +404,19 @@ async def get_finding(
     contract, rows, labels = await _findings_of(run_id, auth, db, finding_id)
     if not rows:
         raise HTTPException(status_code=404, detail="Finding not found")
-    return {**contract, "finding": finding_row(rows[0], labels[finding_id])}
+    run = await db.get(Run, run_id)
+    assert run is not None
+    return {**contract, "finding": finding_row(rows[0], labels[finding_id]), "picture": _picture_state(run, rows[0])}
+
+
+def _picture_state(run: Run, finding: Finding) -> str:
+    """Why a finding does or does not have a picture. A reader must not take a rule of ours for a gap in the evidence."""
+    if run.evidence_expired_at:
+        return "expired_by_retention"
+    refs = finding.evidence_refs_json if isinstance(finding.evidence_refs_json, list) else []
+    if any(ref.get("kind") in PICTURE_KINDS for ref in refs):
+        return "stored"
+    return "none" if (run.summary_json or {}).get("evidence_pictures") else "withheld_by_policy"
 
 
 @router.patch("/api/runs/{run_id}/findings/{finding_id}")

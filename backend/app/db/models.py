@@ -81,6 +81,7 @@ class Organization(Base, TimestampMixin):
     reserved_credits: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     retention_days: Mapped[int] = mapped_column(Integer, default=90, nullable=False)
     model_processing: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true", nullable=False)
+    evidence_pictures: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
     status: Mapped[str] = mapped_column(String(16), default="active", server_default="active", nullable=False)
     owner_user_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False

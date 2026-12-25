@@ -131,7 +131,7 @@ export function Ready<T>({ of, children, rows }: {
 
 /** A wide table scrolls inside its own region, which the keyboard can reach too. */
 export function TableScroll({ label, children }: { label: string; children: React.ReactNode }) {
-  return <div role="region" aria-label={label} tabIndex={0} className="overflow-x-auto">{children}</div>;
+  return <div role="region" aria-label={label} tabIndex={0} className="relative overflow-x-auto">{children}</div>;
 }
 
 /** Ask once more, in a native dialog that keeps the focus, before something that cannot be undone. */

@@ -17,6 +17,7 @@ export interface AuthMe {
     reserved_credits: number;
     retention_days: number;
     model_processing?: boolean;
+    evidence_pictures?: boolean;
   };
   membership_role: string;
   capabilities?: string[];

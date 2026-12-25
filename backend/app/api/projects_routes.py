@@ -114,6 +114,7 @@ class WebhookCreateRequest(BaseModel):
 class OrgSettingsUpdate(BaseModel):
     retention_days: int | None = Field(default=None, ge=7, le=365)
     model_processing: bool | None = None
+    evidence_pictures: bool | None = None
 
 
 async def _effective_access(db: AsyncSession, env: Environment) -> dict[str, Any]:
@@ -735,4 +736,4 @@ async def update_org_settings(
     org = (await db.execute(select(Organization).where(Organization.id == auth.org.id).with_for_update())).scalar_one()
     for name, value in body.model_dump(exclude_none=True).items():
         setattr(org, name, value)
-    return {"retention_days": org.retention_days, "model_processing": org.model_processing}
+    return {"retention_days": org.retention_days, "model_processing": org.model_processing, "evidence_pictures": org.evidence_pictures}

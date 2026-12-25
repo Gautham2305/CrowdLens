@@ -94,12 +94,15 @@ async def test_a_thousand_held_connections_leave_the_worker_responsive():
         policy = EgressScopePolicy("drip", {target.host}, max_requests_per_second=5000, connection_seconds=1.5)
         proxy.register_run(policy)
         calls = [asyncio.create_task(through(proxy, "drip", f"http://{target.host}/")) for _ in range(1000)]
-        delays, peak = [], 0
+        delays, peak, began = [], 0, time.perf_counter()
         while not all(call.done() for call in calls):
             started = time.perf_counter()
             await asyncio.sleep(.02)
             delays.append(time.perf_counter() - started)
-            peak = max(peak, target.open)
+            assert proxy._visits["drip"] <= 128
+            # Later the site still holds visits that the proxy has already ended, because it notices only when it writes again.
+            if time.perf_counter() - began < 1.2:
+                peak = max(peak, target.open)
             assert len(delays) < 1000
         assert 0 < peak <= 128 and policy.limits == {"connection_count", "connection_time"}
         assert sorted(delays)[int(len(delays) * .95)] < .5

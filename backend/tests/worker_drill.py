@@ -15,10 +15,11 @@ from backend.app.appintel.intelligence import PRODUCTION_MASTER_PROMPT
 from backend.app.browser.pool import get_browser_pool
 from backend.app.config import get_settings
 from backend.app.llm.gateway import CassetteAdapter, LLMGateway
-from backend.app.orchestrator import runner
+from backend.app.orchestrator import customer_jobs, interviews, runner
 from backend.app.orchestrator.queue import DurableJobQueue
 from backend.evals.intelligence_pilot import _unwrap
 
+INTERVIEWER = "You are explaining a recorded synthetic user session."
 PAGES = {
     "/saas": "<h1>Parcel desk</h1><a href='/guide'>Collection guide</a>",
     "/guide": "<h1>Collection guide</h1><p>Parcel collection opens at 08:35.</p>",
@@ -34,6 +35,8 @@ def answers(log: Path, die_in: int):
                     "source_states": [goal["source_state"]], "ranked_objective_ids": [goal["id"]], "claims": [],
                     "persona_assignments": [{"slot": slot, "objective_id": goal["id"], "complexity": "simple", "role": f"Parcel visitor {slot}",
                                              "motivation": "Read the guide before visiting."} for slot in range(1, len(intake["persona_slots"]) + 1)]}
+        if system_prompt.startswith(INTERVIEWER):
+            return {"answer": "I opened the collection guide first.", "cited_step_indices": [1, 99]}
         data = json.loads(_unwrap(user_text.split(" | ", 2)[2]))
         seat = int(data["persona"]["role"].rsplit(" ", 1)[1])
         with log.open("a") as out:
@@ -47,7 +50,7 @@ def answers(log: Path, die_in: int):
     return cassette
 
 
-async def drill(log: Path, die_in: int) -> None:
+async def drill(log: Path, die_in: int, *, customers: bool = False) -> None:
     settings = get_settings()
     if settings.app_env != "test" or settings.anthropic_api_key:
         raise SystemExit("The drill runs only against a test database and without a provider key.")
@@ -62,6 +65,10 @@ async def drill(log: Path, die_in: int) -> None:
     main.execute_full_run = offline
     worker = DurableJobQueue(worker_id=f"drill-{os.getpid()}", lease_seconds=20)
     worker.register_handler("execute_run", main._handle_execute_run)
+    if customers:
+        interviews.LLMGateway = lambda: gateway
+        for name, handler in customer_jobs.HANDLERS.items():
+            worker.register_handler(name, handler)
     worker.start_background()
     stop = asyncio.Event()
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)

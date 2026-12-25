@@ -144,8 +144,8 @@ async def exact_axe_findings(page, url, violations, *, disclosure=None, limited=
             if rule == "target-size" or viewport != "desktop_1440":
                 detail["viewport"] = viewport
             findings.append(CandidateFinding(
-                category="accessibility", engine="accessibility", title=("axe-core accessibility rule" if standards else "axe-core best practice") + f" · {violation.get('help', rule)}",
-                summary=f"[{rule}] {violation.get('description', '')}", provenance="measured",
+                category="accessibility", engine="accessibility", title=str(violation.get("help") or rule),
+                summary=f"{str(violation.get('description') or rule).rstrip('.')}. axe-core rule: {rule}.", provenance="measured",
                 severity_hint=severity, confidence=0.92, url=url, step_index=None, persona_id="detector:axe-core",
                 persona_name="Accessibility Engine (axe-core 4.14)", device_name=viewport,
                 modality="touch" if viewport.startswith("mobile") else "keyboard_only",

@@ -1,6 +1,7 @@
 """The independent checks for keyboards, prices, cookies, source maps and secrets, and the tests that a customer exports."""
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -20,6 +21,7 @@ from backend.app.reporting.regression_spec import regression_spec
 from backend.app.security.policy_gate import PolicyContext
 from backend.tests.test_read_guard import ORIGIN, site, whole_site  # noqa: F401
 from backend.tests.test_specialists import assembled
+from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[2]
 NAV = "".join(f"<a href=/x{n}>Link {n}</a> " for n in range(5))
@@ -111,7 +113,7 @@ def test_exported_tests_fail_on_the_defect_and_pass_once_it_is_fixed(site, tmp_p
 async def test_the_report_shows_the_element_the_fix_and_the_steps_for_a_confirmed_defect(site, tmp_path):  # noqa: F811
     site.pages["/"] = page("<button id=close style='width:40px;height:40px'><i></i></button><p>Words</p>")
     try:
-        labels, _, _ = await assembled(["/"], tmp_path, media=True)
+        labels, _, _ = await assembled(["/"], tmp_path, pictures=True)
     finally:
         await get_browser_pool().shutdown()
     rows = [{"id": str(index), "title": finding.title, "summary": finding.summary, "category": finding.category, "engine": finding.engine,
@@ -128,6 +130,40 @@ async def test_the_report_shows_the_element_the_fix_and_the_steps_for_a_confirme
     assert "<b>Yarn" not in text and "Only a guess" not in confirmed and "Confirmed defects (1)" in confirmed
     assert [part for part in ("data:image/png;base64,", "How to fix it", "Fixed when", "See it yourself", "Rated medium because") if part not in confirmed] == []
     assert "3 of 20 simulated visitors did not run" in text
+
+
+@pytest.mark.asyncio
+async def test_a_picture_hides_what_people_typed_or_published_and_exists_only_on_request(site, tmp_path):  # noqa: F811
+    paint = "margin:0;font:20px sans-serif;width:320px;height:24px;background:#fff;color:#0000ff"
+    site.pages["/"] = page(f"""<div style="position:absolute;left:20px;top:300px;width:330px">
+        <button id=close style="width:40px;height:40px;background:#eee;border:0"><i></i></button>
+        <p style="{paint}">Opening hours</p><p style="{paint}">mara.lindqvist@fjordpost.no</p>
+        <p style="{paint}"><b>mara.lindqvist</b><b>@fjordpost.no</b></p><input value="Mara Lindqvist" style="{paint}">
+        <iframe srcdoc="<body bgcolor=blue>" style="width:320px;height:24px;border:0"></iframe></div>""")
+    try:
+        plain, _, _ = await assembled(["/"], tmp_path / "off")
+        labels, _, _ = await assembled(["/"], tmp_path / "on", pictures=True)
+    finally:
+        await get_browser_pool().shutdown()
+    assert not [ref for finding, _, _ in plain for ref in finding.evidence_refs if ref["kind"] == "element_crop"]
+    crop = next(ref for finding, _, _ in labels if finding.metrics.get("rule_id") == "button-name" for ref in finding.evidence_refs if ref["kind"] == "element_crop")
+    with Image.open(next(path for path in (tmp_path / "on").rglob("*") if crop["sha256"] in path.name)) as picture:
+        pixels = picture.convert("RGB")
+        blue = [y for y in range(pixels.height) if any(pixels.getpixel((x, y))[2] > 150 and pixels.getpixel((x, y))[0] < 90 and pixels.getpixel((x, y))[1] < 90 for x in range(pixels.width))]
+    # Only the harmless line keeps its blue letters.
+    assert blue and max(blue) - min(blue) < 30, blue
+
+
+def test_every_cause_that_a_detector_can_report_has_its_own_advice():
+    from backend.app.evidence.guidance import recommendation
+
+    causes = set()
+    for path in (ROOT / "backend/app").rglob("*.py"):
+        causes |= set(re.findall(r"""root_cause["']?\s*[:=]\s*["']([a-z_]+[a-z])["']""", path.read_text()))
+    assert len(causes) >= 15
+    general = {category: recommendation(category, {"root_cause": "nothing_known"}, [])["summary"]
+               for category in ("functional", "accessibility", "responsive", "performance", "payments", "load", "cross_browser")}
+    assert sorted(cause for cause in causes for category, text in general.items() if recommendation(category, {"root_cause": cause}, [])["summary"] == text) == []
 
 
 def test_simulated_friction_survives_only_with_a_place_a_count_and_people():

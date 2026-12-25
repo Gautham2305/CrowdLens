@@ -1,11 +1,11 @@
-"""Bounded Playwright Browser Pool, CDP screencasting, artifact capture, and memory safety."""
+"""Bounded Playwright Browser Pool, artifact capture, and memory safety."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import tempfile
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -44,8 +44,6 @@ class BrowserSessionSpec:
     allowed_third_party_hosts: set[str] = field(default_factory=set)
     record_har: bool = True
     record_video: bool = True
-    enable_screencast: bool = False
-    screencast_callback: Callable[[bytes], Coroutine[Any, Any, None]] | None = None
     storage_state: dict[str, Any] | None = None
     extra_secrets: tuple[str, ...] = ()
     # Armed by the trusted executor before an observed interactive event.
@@ -266,7 +264,7 @@ class BoundedBrowserPool:
         cleanup = contextlib.AsyncExitStack()
         temp_dir = Path(tempfile.mkdtemp(prefix=f"cl_sess_{spec.session_id[:8]}_"))
         isolated = target_process_isolation_required()
-        allow_raw_capture = not isolated and not spec.extra_secrets
+        allow_raw_capture = get_settings().raw_evidence_media and not isolated and not spec.extra_secrets
         tracing = allow_raw_capture
         try:
             await self.check_memory_headroom()
@@ -403,18 +401,6 @@ class BoundedBrowserPool:
                 if spec.vision_deficiency and spec.vision_deficiency != "none":
                     with contextlib.suppress(Exception):
                         await cdp_sess.send("Emulation.setEmulatedVisionDeficiency", {"type": spec.vision_deficiency})
-                if spec.enable_screencast and spec.screencast_callback and allow_raw_capture:
-                    cb = spec.screencast_callback
-
-                    async def _on_frame(params: dict[str, Any]) -> None:
-                        import base64
-
-                        with contextlib.suppress(Exception):
-                            await cdp_sess.send("Page.screencastFrameAck", {"sessionId": params["sessionId"]})
-                            await cb(base64.b64decode(params["data"]))
-
-                    cdp_sess.on("Page.screencastFrame", lambda p: asyncio.create_task(_on_frame(p)))
-                    await cdp_sess.send("Page.startScreencast", {"format": "jpeg", "quality": 55, "everyNthFrame": 2})
 
             if spec.zoom_percent != 100:
                 await page.add_init_script(f"""(() => {{

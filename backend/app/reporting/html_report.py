@@ -93,8 +93,8 @@ def report_limits(run: dict[str, Any]) -> list[str]:
         rows.append(f"These browsers were not available: {', '.join(map(str, missing))}.")
     if untested := cohort.get("untested_seats"):
         rows.append(f"{untested} of {cohort['seats']} simulated visitors did not run to a result. You are not charged for them.")
-    if (summary.get("payments_meta") or {}).get("active_checks") not in {None, "ready"}:
-        rows.append("No purchase was attempted. Checkout was only read.")
+    if (summary.get("engine_execution") or {}).get("payments", {}).get("status") == "partial":
+        rows.append("No purchase was attempted. Only the prices were compared.")
     return rows
 
 

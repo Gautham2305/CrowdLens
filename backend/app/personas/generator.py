@@ -161,6 +161,18 @@ def population_coverage(personas: list[GeneratedPersona]) -> dict[str, Any]:
     }
 
 
+def _background(profile: BehavioralProfile, application: str) -> str:
+    """The profile in words. It says only what the profile sets, so a reader can trust it as a description of the simulation."""
+    skill = profile.digital_proficiency
+    comfort = "new to software like this" if skill < 0.4 else "comfortable with everyday software" if skill < 0.75 else "very experienced with software"
+    reads = {"scan": "scans pages quickly", "skim": "skims for what matters", "thorough": "reads pages carefully"}[profile.reading_mode]
+    moves = {"touch": "uses touch", "keyboard_only": "uses only the keyboard", "ax_tree_probe": "sees only what a screen reader is told",
+             "pointer": "uses a mouse"}[profile.input_modality]
+    cares = [words for words, on in (("is careful with anything that costs money or cannot be undone", profile.risk_aversion >= 0.7),
+                                     ("gives up early", profile.patience.max_failed_actions <= 2)) if on]
+    return f"Uses {application} for the first time. Is {comfort}, {reads} and {moves}." + (f" {' and '.join(cares).capitalize()}." if cares else "")
+
+
 def _sample_parameter_vectors(
     brief: AppBrief, count: int, is_instant_audit: bool
 ) -> list[dict[str, Any]]:
@@ -300,6 +312,9 @@ def _sample_parameter_vectors(
     return chosen
 
 
+NOT_CHOSEN = "You did not choose this check."
+
+
 def build_coverage_map(
     discovery: DiscoveryResult,
     mode: EnvironmentMode,
@@ -314,38 +329,38 @@ def build_coverage_map(
         return req is None or name in req
 
     items: list[CoverageMapItem] = [
-        CoverageMapItem(engine="functional", status="scheduled" if _want("functional") else "inapplicable", reason="Active on all crawled & agent-visited states" if _want("functional") else "Excluded by run configuration"),
-        CoverageMapItem(engine="usability", status="scheduled" if _want("usability") else "inapplicable", reason="Active across persona journeys & heuristic audit" if _want("usability") else "Excluded by run configuration"),
-        CoverageMapItem(engine="accessibility", status="scheduled" if _want("accessibility") else "inapplicable", reason="axe-core on every unique state + keyboard walker + AX-tree probe" if _want("accessibility") else "Excluded by run configuration"),
-        CoverageMapItem(engine="responsive", status="scheduled" if _want("responsive") else "inapplicable", reason="Mobile 390px, Tablet 768px & Desktop 1440px geometry checks" if _want("responsive") else "Excluded by run configuration"),
-        CoverageMapItem(engine="cross_browser", status="scheduled" if _want("cross_browser") else "inapplicable", reason="Chromium, Firefox & WebKit execution differential" if _want("cross_browser") else "Excluded by run configuration"),
-        CoverageMapItem(engine="performance", status="scheduled" if _want("performance") else "inapplicable", reason="Live Core Web Vitals + Lighthouse + optional CrUX field telemetry" if _want("performance") else "Excluded by run configuration"),
-        CoverageMapItem(engine="security_hygiene", status="scheduled" if _want("security_hygiene") else "inapplicable", reason="Passive HTTP headers, cookies, mixed content, source maps & prompt-injection checks" if _want("security_hygiene") else "Excluded by run configuration"),
+        CoverageMapItem(engine="functional", status="scheduled" if _want("functional") else "inapplicable", reason="Every page that was read or that a persona visited" if _want("functional") else NOT_CHOSEN),
+        CoverageMapItem(engine="usability", status="scheduled" if _want("usability") else "inapplicable", reason="The journeys of the personas" if _want("usability") else NOT_CHOSEN),
+        CoverageMapItem(engine="accessibility", status="scheduled" if _want("accessibility") else "inapplicable", reason="The axe-core rules on every page, keyboard use and names for screen readers" if _want("accessibility") else NOT_CHOSEN),
+        CoverageMapItem(engine="responsive", status="scheduled" if _want("responsive") else "inapplicable", reason="Layout at 390, 768 and 1440 pixels wide" if _want("responsive") else NOT_CHOSEN),
+        CoverageMapItem(engine="cross_browser", status="scheduled" if _want("cross_browser") else "inapplicable", reason="The same pages in Chromium, Firefox and WebKit" if _want("cross_browser") else NOT_CHOSEN),
+        CoverageMapItem(engine="performance", status="scheduled" if _want("performance") else "inapplicable", reason="Loading and response times in our lab" if _want("performance") else NOT_CHOSEN),
+        CoverageMapItem(engine="security_hygiene", status="scheduled" if _want("security_hygiene") else "inapplicable", reason="Headers, cookies, mixed content, public source maps and hidden instructions" if _want("security_hygiene") else NOT_CHOSEN),
     ]
 
     # Payments engine applicability & safety guard
     if not _want("payments"):
-        items.append(CoverageMapItem(engine="payments", status="inapplicable", reason="Excluded by run configuration"))
+        items.append(CoverageMapItem(engine="payments", status="inapplicable", reason=NOT_CHOSEN))
     elif not (fp.get("payment_providers") or fp.get("has_checkout_flow")):
-        items.append(CoverageMapItem(engine="payments", status="inapplicable", reason="No payment provider or checkout workflow detected"))
+        items.append(CoverageMapItem(engine="payments", status="inapplicable", reason="No checkout was found."))
     elif fp.get("live_payment_detected"):
-        items.append(CoverageMapItem(engine="payments", status="blocked", reason="Live payment gateway detected (pk_live / production checkout); card entry hard-blocked"))
+        items.append(CoverageMapItem(engine="payments", status="blocked", reason="The checkout takes real payments, so CrowdLens did not touch it."))
     elif mode != "sandbox":
-        items.append(CoverageMapItem(engine="payments", status="unauthorized", reason=f"Payment checkout detected, but run mode is '{mode}' (requires Sandbox Attestation)"))
+        items.append(CoverageMapItem(engine="payments", status="unauthorized", reason="A checkout was found. It is tested only in an environment that you have marked as a sandbox."))
     elif not fp.get("payment_sandbox_verified"):
-        items.append(CoverageMapItem(engine="payments", status="blocked", reason="Checkout detected without verified sandbox test key; running read-only pricing checks only"))
+        items.append(CoverageMapItem(engine="payments", status="blocked", reason="The checkout is not proved to be in test mode, so only the prices were compared."))
     else:
-        items.append(CoverageMapItem(engine="payments", status="scheduled", reason="Verified sandbox payment environment detected; executing test card & price-consistency checks"))
+        items.append(CoverageMapItem(engine="payments", status="scheduled", reason="Test cards and prices in the sandbox checkout"))
 
     # Load engine applicability & authorization guard
     if not _want("load"):
-        items.append(CoverageMapItem(engine="load", status="inapplicable", reason="Excluded by run configuration"))
+        items.append(CoverageMapItem(engine="load", status="inapplicable", reason=NOT_CHOSEN))
     elif mode != "load" and not has_load_auth:
-        items.append(CoverageMapItem(engine="load", status="unauthorized", reason="Requires Domain Verification, Sandbox Attestation & Signed Load Authorization"))
+        items.append(CoverageMapItem(engine="load", status="unauthorized", reason="Needs a proved domain, a sandbox and your permission for load."))
     elif not has_load_auth:
-        items.append(CoverageMapItem(engine="load", status="unauthorized", reason="Missing active signed LoadAuthorization window"))
+        items.append(CoverageMapItem(engine="load", status="unauthorized", reason="No permission for load is valid now."))
     else:
-        items.append(CoverageMapItem(engine="load", status="scheduled", reason="Authorized HAR-to-k6 load & concurrent browser UX degradation probe"))
+        items.append(CoverageMapItem(engine="load", status="scheduled", reason="Many visitors at once, within your permission"))
 
     return items
 
@@ -661,11 +676,7 @@ async def generate_persona_population(
             GeneratedPersona(
                 name=f"P{idx + 1:02d} — {vec['role_label']}",
                 segment_id=vec["segment_id"],
-                background=(
-                    f"Evaluating {brief.application_name} ({brief.domain_category}). "
-                    f"Domain traits: {vec['domain_attributes']}. "
-                    f"Proficiency={bp.digital_proficiency}, Reading={bp.reading_mode}, Modality={bp.input_modality}."
-                ),
+                background=_background(bp, brief.application_name),
                 expectations=[
                     wf.expected_completion_signal if wf else "Clear navigation and labels",
                     "Immediate feedback after interactions",

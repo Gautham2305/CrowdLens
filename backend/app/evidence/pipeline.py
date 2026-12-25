@@ -332,7 +332,8 @@ async def verify_and_assemble_findings(
     allowed_primary_hosts: set[str],
     store: EvidenceStore,
     do_live_replay: bool = True,
-    allow_media: bool = True,
+    allow_media: bool = False,
+    pictures: bool = False,
     extra_secrets: tuple[str, ...] = (),
     stats: dict[str, int] | None = None,
     verify_browser_controls: bool = False,
@@ -370,7 +371,7 @@ async def verify_and_assemble_findings(
 
     verdicts: dict[str, tuple[str, dict[str, Any], str | None]] = {}
     claims: dict[str, Claim] = {}
-    verifier = Verifier(run_id, allowed_primary_hosts, open_state)
+    verifier = Verifier(run_id, allowed_primary_hosts, open_state, pictures=pictures and not extra_secrets)
     if checking and report_version == 2:
         for signature, primary in chosen.items():
             kind = claim_kind(primary.category, primary.evidence_detail)
@@ -489,7 +490,7 @@ async def verify_and_assemble_findings(
             proof = await asyncio.to_thread(store.put_bytes, org_id=org_id, run_id=run_id, kind=VERDICT_KIND, content_type="application/json", data=body)
             all_artifacts.append(proof)
             evidence_refs.append({"kind": VERDICT_KIND, "sha256": proof.sha256, "url": evidence_url, "verdict": body.decode()})
-            if allow_media and not extra_secrets and (picture := verifier.pictures.get(signature)):
+            if picture := verifier.pictures.get(signature):
                 crop = await asyncio.to_thread(store.put_bytes, org_id=org_id, run_id=run_id, kind="element_crop", content_type="image/png", data=picture)
                 all_artifacts.append(crop)
                 evidence_refs.append({"kind": "element_crop", "sha256": crop.sha256, "url": evidence_url})

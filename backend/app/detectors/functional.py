@@ -13,6 +13,7 @@ from backend.app.agent.runtime import AgentSessionOutcome, CandidateFinding
 from backend.app.browser.network import resource_identity, usable_document
 from backend.app.browser.pool import BrowserSessionSpec, get_browser_pool
 from backend.app.detectors.interactions import probe_interactions
+from backend.app.detectors.semantic_states import SELECTOR_FUNCTION
 from backend.app.perception.serializer import capture_observation
 from backend.app.security.policy_gate import EnvironmentMode, PolicyContext
 
@@ -81,9 +82,12 @@ async def run_functional_engine(
                 coverage_limits["document_unavailable"] += 1
 
             # Check broken <img> elements (naturalWidth === 0)
-            broken_imgs = await page.evaluate("""() => Array.from(document.images)
+            broken_places: dict[str, str] = {}
+            for src, css in await page.evaluate(f"""() => Array.from(document.images)
                 .filter(i => i.complete && i.naturalWidth === 0 && (i.currentSrc || i.src))
-                .map(i => i.currentSrc || i.src)""") if document_loaded else []
+                .map(i => [i.currentSrc || i.src, ({SELECTOR_FUNCTION})(i)])""") if document_loaded else []:
+                broken_places.setdefault(src, css)
+            broken_imgs = list(broken_places)
             asset_ids = {resource_identity(src) for src in broken_imgs}
             for b_src in broken_imgs:
                 fp = fingerprint("broken_image", page_context(url), resource_identity(b_src))
@@ -115,6 +119,7 @@ async def run_functional_engine(
                             screenshot_png=shot,
                             canonical_defect=fp,
                             evidence_detail={"image_src": event.url, "root_cause": "broken_image_http_response",
+                                             "selector": broken_places[b_src],
                                              "status": event.status, "attribution": event.outcome},
                         )
                     )

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import contextlib
 import json
 import logging
@@ -75,7 +74,12 @@ from backend.app.orchestrator.queue import get_job_queue
 from backend.app.orchestrator.recovery import KEY as UNITS_KEY
 from backend.app.orchestrator.recovery import EngineResult, ObserveUnits, current_claim
 from backend.app.orchestrator.webhooks import queue_event
-from backend.app.personas.generator import build_coverage_map, generate_persona_population, population_coverage
+from backend.app.personas.generator import (
+    NOT_CHOSEN,
+    build_coverage_map,
+    generate_persona_population,
+    population_coverage,
+)
 from backend.app.reporting.exporters import diff_findings_against_baseline
 from backend.app.security.http_client import http_origin
 from backend.app.security.policy_gate import EnvironmentMode
@@ -107,7 +111,7 @@ def specialist_states(entry_url: str, discovered: list[dict[str, Any]], outcomes
 
 
 class LiveRunEventBus:
-    """In-memory pub/sub broadcasting live step updates, CDP screencast frames & findings to SSE viewers."""
+    """In-memory pub/sub broadcasting live step updates and findings to SSE viewers."""
 
     def __init__(self) -> None:
         self._subscribers: dict[str, set[asyncio.Queue[dict[str, Any]]]] = {}
@@ -251,7 +255,7 @@ async def execute_full_run(
     if coordination_mode != "legacy" and mode != "observe":
         raise RuntimeError("Coverage follow-ups require Observe mode.")
     extra_secrets = tuple(value for pair in decrypted_creds.values() for value in pair.values())
-    allow_media = settings.app_env != "production" and not extra_secrets
+    allow_media = settings.raw_evidence_media and not extra_secrets
     gw = llm_gateway_override or LLMGateway(use_configured_provider=not preview)
     budget_cap = settings.max_instant_audit_cost_usd if is_instant else settings.max_run_cost_usd
 
@@ -426,7 +430,6 @@ async def execute_full_run(
     live_payment_detected = bool(discovery.fingerprint.get("live_payment_detected"))
 
     async def _run_one_agent(p_idx: int, p: Any, sess_id_str: str) -> AgentSessionOutcome:
-        frame_counter = 0
 
         async def _on_step(step_rec: Any) -> None:
             observed = step_rec.action_payload
@@ -454,20 +457,6 @@ async def execute_full_run(
                 },
             )
 
-        async def _on_frame(jpeg_bytes: bytes) -> None:
-            nonlocal frame_counter
-            frame_counter += 1
-            if frame_counter % 2 == 1:
-                await bus.publish(
-                    run_id_str,
-                    {
-                        "type": "screencast_frame",
-                        "session_id": sess_id_str,
-                        "persona_name": p.name,
-                        "jpeg_b64": base64.b64encode(jpeg_bytes).decode("ascii"),
-                    },
-                )
-
         async def _check_cancel() -> bool:
             return await queue.is_run_cancelled(run_id)
 
@@ -486,7 +475,6 @@ async def execute_full_run(
             llm_gateway=isolated_agent_gateway or gw,
             cancel_check=_check_cancel,
             step_callback=_on_step,
-            screencast_callback=_on_frame if allow_media and p_idx < 4 else None,
             max_run_budget_override=budget_cap,
             bind_observe_actions=bind_observe_actions,
             grounded_intelligence=grounded_intelligence,
@@ -780,7 +768,7 @@ async def execute_full_run(
         all_candidates.extend(perf_findings)
 
     pay_meta: dict[str, Any] = {}
-    if cov_by_engine["payments"].reason != "Excluded by run configuration":
+    if cov_by_engine["payments"].reason != NOT_CHOSEN:
         # Comparing advertised prices only reads pages. The engine itself refuses card entry without an attested sandbox.
         pay_findings, pay_meta = await measured_unit("payments", lambda: run_payments_engine(
             run_id=run_id_str, entry_url=entry_url, discovered_states=states_list, fingerprint=discovery.fingerprint, mode=mode,
@@ -870,30 +858,30 @@ async def execute_full_run(
     }
     if (pay_meta.get("prices") or {}).get("plans_read") and pay_meta["active_checks"] == "not_authorized":
         engine_execution["payments"] = {"status": "partial", "reason":
-            f"Compared {pay_meta['prices']['plans_read']} priced plans on {pay_meta['prices']['pages_read']} pages. Active checkout checks were not authorized."}
+            f"Compared {pay_meta['prices']['plans_read']} priced plans on {pay_meta['prices']['pages_read']} pages. The checkout itself was not tested."}
     if pay_meta.get("passive_offers"):
         engine_execution["payments"]["passive_read_only"] = "measured"
     incomplete_resources = sum(functional_meta.get("resource_observations", {}).values())
     if incomplete_resources:
         engine_execution["functional"] = {"status": "partial", "reason":
-            f"{incomplete_resources} coverage observations could not be attributed to the application. See functional evidence details."}
+            f"{incomplete_resources} failed requests or missing files were caused by our limits, not by the site."}
     if cov_by_engine["accessibility"].status == "scheduled" and not a11y_meta.get("observed_urls"):
         engine_execution["accessibility"] = {"status": "inconclusive", "reason": "No page completed the accessibility check."}
     elif (a11y_meta.get("failed_states") or a11y_meta.get("coverage_limits")
           or any(row["status"] != "observed" for row in a11y_meta.get("interaction_states", []))):
-        engine_execution["accessibility"] = {"status": "partial", "reason": "Some pages or interaction checks were incomplete. See accessibility coverage details."}
+        engine_execution["accessibility"] = {"status": "partial", "reason": "Some pages or interaction checks were incomplete. The rest was checked."}
     if cov_by_engine["responsive"].status == "scheduled" and not responsive_urls:
-        engine_execution["responsive"] = {"status": "inconclusive", "reason": "No page completed the viewport checks."}
+        engine_execution["responsive"] = {"status": "inconclusive", "reason": "No page could be measured at every width."}
     if cov_by_engine["performance"].status == "scheduled" and not perf_meta.get("lab_vitals"):
-        engine_execution["performance"] = {"status": "inconclusive", "reason": "No lab measurements were available."}
+        engine_execution["performance"] = {"status": "inconclusive", "reason": "No measurement could be made."}
     if cov_by_engine["cross_browser"].status == "scheduled":
         if not do_cross_browser or is_instant:
-            engine_execution["cross_browser"] = {"status": "skipped", "reason": "Cross-browser execution was disabled for this run."}
+            engine_execution["cross_browser"] = {"status": "skipped", "reason": "This run used Chromium only."}
         elif xbr_meta.get("unavailable_engines") or any(result.get("failed_routes") or result.get("limited_routes") for result in xbr_meta.get("results", {}).values()):
-            engine_execution["cross_browser"] = {"status": "partial", "reason": "At least one browser or requested document was unavailable."}
+            engine_execution["cross_browser"] = {"status": "partial", "reason": "At least one browser or page could not be opened."}
     if cov_by_engine["load"].status == "scheduled":
         engine_execution["load"] = {"status": load_meta.get("status", "inconclusive"),
-                                    "reason": "See the recorded load execution outcome."}
+                                    "reason": "The result is on the Load page."}
 
     for engine, reason in broken_checks.items():
         engine_execution[engine] = {"status": "inconclusive", "reason": "This check ran out of time." if reason == "time_limit" else
@@ -964,8 +952,14 @@ async def execute_full_run(
     await progress.publish(org_id, run_id, {"type": "phase", "phase": "verification"})
     await bus.publish(run_id_str, {"type": "phase", "phase": "verification", "message": "Verifying and deduplicating findings"})
 
+    pictures = False
+
     async def verify_candidates(*, fresh_browser: bool):
+        nonlocal pictures
         stats: dict[str, int] = {}
+        # Read when it is used: an owner who switches this off while a run works must not find a picture afterwards.
+        async with get_tenant_session(org_id) as db:
+            pictures = bool(await db.scalar(select(Organization.evidence_pictures).where(Organization.id == org_id)))
         findings, artifacts = await verify_and_assemble_findings(
             run_id=run_id_str,
             org_id=str(org_id),
@@ -977,6 +971,7 @@ async def execute_full_run(
             store=store,
             do_live_replay=do_live_replay,
             allow_media=allow_media,
+            pictures=pictures,
             verify_browser_controls=fresh_browser,
             extra_secrets=extra_secrets,
             stats=stats,
@@ -1083,7 +1078,7 @@ async def execute_full_run(
                 )
                 db.add(fc)
                 await db.flush()
-            reg_state = "persisted" if vf.cluster_signature in base_sig_set else "new"
+            reg_state = ("persisted" if vf.cluster_signature in base_sig_set else "new") if baseline_run_id else "not_compared"
             db.add(
                 Finding(
                     org_id=org_id,
@@ -1157,6 +1152,7 @@ async def execute_full_run(
             "regression_diff": diff_summary,
             "coordination": coordination_report,
             "finding_verification": verification_stats,
+            "evidence_pictures": pictures,
             "objective_coverage": objective_coverage,
             "model_routing": [
                 {"session_id": session.session_id, "persona_id": session.persona_id,

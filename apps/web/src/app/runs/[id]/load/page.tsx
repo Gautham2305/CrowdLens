@@ -44,7 +44,8 @@ function Load({ run, reload }: { run: RunDetail; reload: () => Promise<void> }) 
   const { can } = useSession();
   const allowed = can("load.dispatch");
   const authority = useResource<Authority>(allowed ? `/api/environments/${run.environment_id}/authority` : null);
-  const [form, setForm] = useState({ target_vus: 10, duration_seconds: 20 });
+  const [chosen, setForm] = useState<{ target_vus: number | null; duration_seconds: number }>({ target_vus: null, duration_seconds: 20 });
+  const form = { ...chosen, target_vus: chosen.target_vus ?? Math.min(10, authority.data?.load_authorizations[0]?.max_vus ?? 10) };
   const action = useAction();
   const tests = run.load_tests ?? [];
   const active = tests.some((test) => ACTIVE.includes(test.status));

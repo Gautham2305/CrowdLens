@@ -31,6 +31,7 @@ from backend.app.security.keyring import envelope, select_key, unpack
 
 _SAFE_PART = re.compile(r"[a-zA-Z0-9_-]{1,100}\Z")
 UNVERIFIED_MEDIA_KINDS = frozenset(("trace", "video", "har", "screenshot", "step_screenshot", "step_som"))
+PICTURE_KINDS = frozenset(("element_crop", "control_location", "screenshot"))
 
 
 @lru_cache(maxsize=20_000)

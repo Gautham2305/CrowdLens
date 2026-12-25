@@ -13,7 +13,7 @@ import { useAction, useResource } from "@/lib/hooks";
 import { type RunDetail, runStatus } from "@/lib/runs";
 import { useSession } from "@/lib/session";
 
-interface StepEvent { type: "agent_step"; persona_id: string; step_index: number; state_signature: string; action_type: string; frustration: number }
+interface StepEvent { type: "agent_step"; persona_id: string; step_index: number; state_signature: string; action_type: string }
 
 const PHASES = { discovery: "Reading the site", agents: "Personas at work", engines: "Specialist checks", verification: "Checking the findings again" };
 type Phase = keyof typeof PHASES;
@@ -64,7 +64,7 @@ function Live({ runId }: { runId: string }) {
     return seen;
   }, [steps]);
   const places = useMemo(() => [...latest.values()].map((step) => ({
-    persona_id: step.persona_id, persona_name: names.get(step.persona_id) ?? "Persona", state_signature: step.state_signature, frustration: step.frustration })), [latest, names]);
+    persona_id: step.persona_id, persona_name: names.get(step.persona_id) ?? "Persona", state_signature: step.state_signature })), [latest, names]);
 
   const abort = () => cancel.run("cancel", async () => {
     await post(`/api/runs/${runId}/cancel`);

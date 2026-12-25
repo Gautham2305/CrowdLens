@@ -121,7 +121,7 @@ services:
       WHOP_PLAN_MAP_JSON: ${WHOP_PLAN_MAP_JSON:?Set Whop plan mappings}
       WHOP_ENV: ${WHOP_ENV:?Explicitly select sandbox for private fixtures or production for commercial use}
       ADMIN_EMAILS: ${ADMIN_EMAILS:-}
-    secrets: [database_url, database_auth_url, database_billing_url, database_platform_url, session_secret, vault_master_key,
+    secrets: [database_url, database_auth_url, database_billing_url, database_platform_url, session_secret, vault_master_key, rotation_keys_json,
               manifest_signing_key, google_client_secret, whop_api_key, whop_webhook_secret, whop_client_secret, metrics_token,
               s3_access_key_id, s3_secret_access_key]
     healthcheck:
@@ -158,7 +158,7 @@ services:
       MAX_CONCURRENT_BROWSERS: ${MAX_CONCURRENT_BROWSERS:-1}
       INFERENCE_LAYOUT_MAPS: ${INFERENCE_LAYOUT_MAPS:-false}
       K6_BINARY_PATH: /usr/local/bin/k6
-    secrets: [database_url, database_admin_url, vault_master_key, manifest_signing_key, anthropic_api_key, s3_access_key_id, s3_secret_access_key]
+    secrets: [database_url, database_admin_url, vault_master_key, rotation_keys_json, manifest_signing_key, anthropic_api_key, s3_access_key_id, s3_secret_access_key]
     networks: [data, egress]
     depends_on: *after-migration
     read_only: true
@@ -192,7 +192,7 @@ services:
       WHOP_ENV: ${WHOP_ENV:?Explicitly select sandbox for private fixtures or production for commercial use}
       ALLOW_SANDBOX_BILLING: ${ALLOW_SANDBOX_BILLING:-false}
       FINANCIAL_RETENTION_DAYS: ${FINANCIAL_RETENTION_DAYS:-2555}
-    secrets: [database_url, database_admin_url, vault_master_key, manifest_signing_key, whop_api_key, alert_webhook_url,
+    secrets: [database_url, database_admin_url, vault_master_key, rotation_keys_json, manifest_signing_key, whop_api_key, alert_webhook_url,
               s3_access_key_id, s3_secret_access_key]
     networks: [data, egress]
     depends_on: *after-migration
@@ -272,6 +272,7 @@ secrets:
   database_platform_url: {file: "${CROWDLENS_SECRETS_DIR:?Set the folder that prepare_secrets.py wrote}/database_platform_url"}
   session_secret: {file: "${CROWDLENS_SECRETS_DIR:?Set the folder that prepare_secrets.py wrote}/session_secret"}
   vault_master_key: {file: "${CROWDLENS_SECRETS_DIR:?Set the folder that prepare_secrets.py wrote}/vault_master_key"}
+  rotation_keys_json: {file: "${CROWDLENS_SECRETS_DIR:?Set the folder that prepare_secrets.py wrote}/rotation_keys_json"}
   manifest_signing_key: {file: "${CROWDLENS_SECRETS_DIR:?Set the folder that prepare_secrets.py wrote}/manifest_signing_key"}
   google_client_secret: {file: "${CROWDLENS_SECRETS_DIR:?Set the folder that prepare_secrets.py wrote}/google_client_secret"}
   whop_api_key: {file: "${CROWDLENS_SECRETS_DIR:?Set the folder that prepare_secrets.py wrote}/whop_api_key"}

@@ -10,11 +10,11 @@ import pytest
 from backend.app.config import get_settings
 from backend.app.db.models import Environment, LLMSpendAttempt, LLMSpendLedger, Organization, Project, Run, User
 from backend.app.db.session import get_admin_engine, get_admin_session, reset_engines
+from backend.app.llm import settle
 from backend.app.llm.gateway import AnthropicAdapter, LLMCallResult, LLMGateway
 from backend.app.llm.pricing import MICROS_PER_DOLLAR, estimate_request
 from backend.app.llm.spending import (
     BudgetExceededError,
-    acknowledge_overrun,
     reconcile_no_charge,
     reserve_attempt,
     settle_attempt,
@@ -182,7 +182,9 @@ async def test_restart_keeps_unresolved_reservation_and_verified_receipt_settles
     assert adapter.calls == 0
     with pytest.raises(ValueError):
         await reconcile_no_charge(crashed, reference="")
-    await reconcile_no_charge(crashed, reference="synthetic no-charge invoice confirmation")
+    assert str(crashed) in {row["attempt"] for row in await settle.waiting()}
+    await settle.main(["release", str(crashed), "--reference", "synthetic no-charge invoice confirmation"])
+    assert str(crashed) not in {row["attempt"] for row in await settle.waiting()}
     with pytest.raises(TimeoutError):
         await call(LLMGateway(adapter=adapter), accounts[0][0])
     with pytest.raises(BudgetExceededError):
@@ -229,7 +231,7 @@ async def test_usage_beyond_estimate_is_recorded_and_halts_further_admission(sco
         assert attempt.status == "overrun"
         cost = (await db.scalars(select(LLMSpendLedger))).one().cost_usd
         assert cost > 0
-    await acknowledge_overrun(attempt.id, reference="synthetic investigation")
+    await settle.main(["accept", str(attempt.id), "--reference", "synthetic investigation"])
     async with get_admin_session() as db:
         assert (await db.get(LLMSpendLedger, attempt.id)).cost_usd == cost
     await call(LLMGateway(adapter=ControlledAdapter()), accounts[1][0])

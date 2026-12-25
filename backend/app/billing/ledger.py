@@ -147,7 +147,7 @@ async def settle_run_credits(
                 delta=refund,
                 balance_after=org.credit_balance - org.credit_debt,
                 reference_id=str(run_id),
-                description=f"Refunded {refund} unused reserved credits for run {run_id}",
+                description=f"Returned {refund} unused credits of run {run_id}",
             )
         )
     db.add(
@@ -158,7 +158,7 @@ async def settle_run_credits(
             delta=0,
             balance_after=org.credit_balance - org.credit_debt,
             reference_id=str(run_id),
-            description=f"Settled {consumed} actual credits consumed for run {run_id}",
+            description=f"Used {consumed} of {credits_reserved} reserved credits in run {run_id}",
         )
     )
     return consumed

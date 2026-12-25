@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import unquote, urldefrag, urljoin, urlsplit
+from urllib.parse import parse_qsl, unquote, urldefrag, urljoin, urlsplit
 
 from backend.app.security import graphql
 from backend.app.security.effects import STATIC_TYPES, state_change_signal
@@ -66,6 +66,8 @@ class ReadScope:
             return None
         if not any(_under(path, prefix) for prefix in self.prefixes):
             return "not_granted"
+        if path in self.graphql_paths and graphql.address_hides_change(parse_qsl(parts.query, keep_blank_values=True), endpoint=True):
+            return "state_change"
         return "state_change" if state_change_signal(url, resource_type) else None
 
     def __contains__(self, url: object) -> bool:

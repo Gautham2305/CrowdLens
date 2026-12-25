@@ -10,7 +10,7 @@ import unicodedata
 from functools import lru_cache
 from urllib.parse import parse_qsl, unquote, urlsplit
 
-from backend.app.security.graphql import address_hides_change
+from backend.app.security.graphql import ENDPOINTS, address_hides_change
 
 # Folded to lower case without accents. A first word or a one or two word segment decides, so
 # /articles/how-to-delete-old-files stays readable while /files/7/delete does not.
@@ -75,6 +75,10 @@ def state_change_signal(url: str, resource_type: str = "document") -> str | None
             break
         path = decoded
     static = resource_type in STATIC_TYPES and STATIC_FILE.search(path)
+    levels = [segment for segment in path.casefold().split("/") if segment]
+    endpoint = next((index for index, segment in enumerate(levels) if segment in ENDPOINTS), None)
+    if endpoint is not None and any(map(_is_identifier, levels[endpoint + 1:])):
+        return "path"  # A stored operation, named by its number.
     if not static:
         segments = [re.sub(r"\.\w{1,5}$", "", segment) for segment in re.split(r"[/;]", path) if segment]
         # /blog/2024/01/start-here carries a date, not a record.
@@ -83,7 +87,7 @@ def state_change_signal(url: str, resource_type: str = "document") -> str | None
         if any(_is_verb(segment, verbs) for segment in segments):
             return "path"
     single_use, parameters = False, parse_qsl(parts.query, keep_blank_values=True)
-    if address_hides_change(parameters):
+    if address_hides_change(parameters, endpoint=endpoint is not None and endpoint == len(levels) - 1):
         return "query"
     for key, value in parameters:
         name = "".join(_words(key))

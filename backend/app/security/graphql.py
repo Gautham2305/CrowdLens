@@ -7,6 +7,8 @@ import re
 from typing import Any
 
 MAX_BODY = 64 * 1024
+FIELDS = frozenset({"query", "operationName", "variables", "extensions"})
+ENDPOINTS = frozenset({"graphql", "gql"})
 # The tokens of the GraphQL specification: block strings, strings, comments, blanks, braces, names, and numbers with punctuation.
 TOKEN = re.compile(r'''"""(?:\\"""|[^"]|"(?!""))*+"""|"(?!"")(?:\\[^\r\n]|[^"\\\r\n])*+"|#[^\r\n]*+|[ \t\r\n,\ufeff]++'''
                    r'''|(?P<brace>[{}])|(?P<name>[_A-Za-z][_0-9A-Za-z]*+)|[-+.0-9!$&():=@\[\]|]''')
@@ -64,14 +66,19 @@ def body_reads(body: bytes | str | None) -> bool:
         return False
     operations = payload if isinstance(payload, list) else [payload]
     return bool(operations) and all(
-        isinstance(item, dict) and not set(item) - {"query", "operationName", "variables", "extensions"}
+        isinstance(item, dict) and not set(item) - FIELDS
         and isinstance(item.get("query"), str) and only_queries(item["query"]) and _names_only(item.get("extensions"), item["query"])
         for item in operations)
 
 
-def address_hides_change(parameters: list[tuple[str, str]]) -> bool:
+def address_hides_change(parameters: list[tuple[str, str]], *, endpoint: bool = False) -> bool:
     """Tell whether the query of an address carries an operation that changes something, or one that nobody can see."""
     documents = [value for key, value in parameters if key == "query"]
+    if endpoint and parameters:
+        # Servers name a stored operation in many ways, such as id or documentId. So the document must be there, and nothing unknown.
+        names = {key for key, _ in parameters}
+        if len(names) < len(parameters) or names - FIELDS or not documents or not only_queries(documents[0]):
+            return True
     if any("{" in value and "mutation" in value and not only_queries(value) for value in documents):
         return True
     for key, value in parameters:

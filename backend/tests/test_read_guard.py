@@ -149,6 +149,15 @@ def test_scope_boundaries():
     assert state_change_signal(ORIGIN + "/graphql?" + urlencode({"query": "{ a }", "extensions": json.dumps(stored("{ a }"))})) is None
     assert state_change_signal(ORIGIN + "/graphql?query=mutation%20B%7Bb%7D") == "query"
     assert state_change_signal(ORIGIN + "/graphql?" + urlencode({"query": '{ note(text: "mutation {") }'})) is None
+    # An address can name a stored operation as well, and nobody can see what that one does.
+    named_only = whole_site(graphql_paths=["/api/data"])
+    for query in ("id=9f3c", "documentId=9f3c", "doc_id=41", "query=%7Ba%7D&id=9f3c", "query=%7Ba%7D&query=%7Bb%7D", "query=", "operationName=Pay"):
+        for path in ("/graphql", "/api/graphql/", "/v1/gql", "/%67raphql", "/api/data"):
+            for kind in ("fetch", "document", "image"):
+                assert named_only.refusal(f"{ORIGIN}{path}?{query}", "GET", kind) == "state_change", (path, query, kind)
+    assert named_only.refusal(ORIGIN + "/i/api/graphql/9f3c0a1b2c3d4e5f/Profile?variables=%7B%7D", "GET", "fetch") == "state_change"
+    for path in ("/graphql", "/api/data", "/docs/graphql/queries", "/api/data?query=%7Ba%7D&operationName=A&variables=%7B%7D", "/articles?id=41"):
+        assert named_only.refusal(ORIGIN + path, "GET", "fetch") is None, path
     assert state_change_signal(ORIGIN + "/search?query=mutation") is None
     assert state_change_signal(ORIGIN + "/profile?code=1&action=delete") == "query", "a harmless part hides nothing"
     assert not body_reads(json.dumps([{"query": "{ a }"}, {"query": "mutation { b }"}]))

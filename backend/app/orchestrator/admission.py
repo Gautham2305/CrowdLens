@@ -26,7 +26,7 @@ from backend.app.db.models import (
     Run,
 )
 from backend.app.evidence.store import evidence_store, sign_run_manifest
-from backend.app.llm.allocation import Allocation, workspace_cap
+from backend.app.llm.allocation import Allocation, run_ceiling, workspace_cap
 from backend.app.llm.spending import SPEND_LOCK_ID, _cap_micros
 from backend.app.orchestrator.coordination import CoordinationMode
 from backend.app.verification.service import has_current_authority
@@ -141,8 +141,8 @@ async def admit_funded_run(
             raise HTTPException(status_code=404, detail="Baseline run not found")
 
     ceiling = 0
-    if settings.app_env == "production" and settings.unified_intelligence:
-        ceiling = min(agent_count * settings.inference_micros_per_credit, _cap_micros(settings.max_run_cost_usd))
+    if settings.unified_intelligence:
+        ceiling = run_ceiling(agent_count, _cap_micros(settings.max_run_cost_usd), settings.inference_micros_per_credit)
         try:
             Allocation(agent_count, ceiling)
         except ValueError as exc:

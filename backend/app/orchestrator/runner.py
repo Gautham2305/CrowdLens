@@ -47,7 +47,7 @@ from backend.app.detectors.accessibility import run_accessibility_engine
 from backend.app.detectors.cross_browser import run_cross_browser_engine
 from backend.app.detectors.functional import run_functional_engine
 from backend.app.detectors.links import inspect_section_links
-from backend.app.detectors.load import compile_har_to_k6, run_authorized_load_test
+from backend.app.detectors.load import compile_har_to_k6
 from backend.app.detectors.payments import passive_offer_checks, run_payments_engine
 from backend.app.detectors.performance import run_performance_engine
 from backend.app.detectors.responsive import run_responsive_engine
@@ -70,6 +70,7 @@ from backend.app.orchestrator.coordination import (
     State,
     coordinate,
 )
+from backend.app.orchestrator.load_runs import run_supervised
 from backend.app.orchestrator.queue import get_job_queue
 from backend.app.orchestrator.recovery import KEY as UNITS_KEY
 from backend.app.orchestrator.recovery import EngineResult, ObserveUnits, current_claim
@@ -817,7 +818,7 @@ async def execute_full_run(
             if la is None:
                 raise ValueError("No current authorization covers the automatic load profile.")
             load_hosts = {normalize_target_host(entry_url)}
-            documents = dict.fromkeys(url for agent in agent_outcomes for url in agent.memory.get("load_documents", []))
+            documents = dict.fromkeys([entry_url, *(url for agent in agent_outcomes for url in agent.memory.get("load_documents", []))])
             profile_source = har_dicts or [{"log": {"entries": [{"request": {"method": "GET", "url": url}} for url in documents]}}]
             k6_script = compile_har_to_k6(
                 har_dicts=profile_source,
@@ -825,7 +826,16 @@ async def execute_full_run(
                 target_vus=15,
                 duration_seconds=12,
             )
-            load_findings, load_meta = await run_authorized_load_test(
+            grant_id = la.id
+
+            async def withdrawn() -> bool:
+                async with get_tenant_session(org_id) as db:
+                    row = (await db.execute(select(Run.cancel_requested, LoadAuthorization.revoked_at).where(
+                        Run.id == run_id, LoadAuthorization.id == grant_id))).one_or_none()
+                return row is None or row.cancel_requested or row.revoked_at is not None
+
+            load_findings, load_meta = await run_supervised(
+                withdrawn,
                 run_id=run_id_str,
                 entry_url=entry_url,
                 k6_script=k6_script,

@@ -59,3 +59,45 @@ async def test_lapsed_grant_is_not_revived_by_new_ownership(workspaces, monkeypa
         row = await db.get(Environment, env)
         assert row.mode == "observe" and not row.is_sandbox_attested and row.sandbox_attestation_at is None
         assert (await db.get(LoadAuthorization, UUID(load["id"]))).revoked_at is not None
+
+
+@pytest.mark.asyncio
+async def test_a_challenge_survives_a_slow_record_and_a_load_permission_can_be_withdrawn(workspaces, monkeypatch):
+    client, [(_, _, env, headers), (_, _, other_env, peer)] = workspaces
+    base = f"/api/environments/{env}"
+    found = False
+
+    async def lookup(host, token):
+        return found, "Record found" if found else "No TXT record yet"
+
+    async def authority():
+        return (await client.get(f"{base}/authority", headers=headers)).raise_for_status().json()
+
+    monkeypatch.setattr(projects_routes, "verify_domain_dns_txt", lookup)
+    # Both environments of the fixture start with a proof. This owner begins without one.
+    (await client.delete(f"{base}/verification", headers=headers)).raise_for_status()
+    assert await authority() == {"verified_until": None, "pending": None, "load_authorizations": []}
+    issued = (await client.post(f"{base}/verify/init", headers=headers, json={"method": "dns_txt"})).raise_for_status().json()
+    assert issued["place"].startswith("_crowdlens-verify.") and issued["token"] in issued["instructions"]
+    check = f"{base}/verify/check?verification_id={issued['verification_id']}"
+    for _ in range(2):
+        assert (await client.post(check, headers=headers)).raise_for_status().json()["verified"] is False
+    waiting = (await authority())["pending"]
+    assert (waiting["token"], waiting["last_error"]) == (issued["token"], "No TXT record yet")
+    found = True
+    assert (await client.post(check, headers=headers)).raise_for_status().json()["verified"] is True
+
+    (await client.post(f"{base}/sandbox-attest", headers=headers, json={
+        "confirmed_non_production": True, "attestation_statement": "Synthetic test only"})).raise_for_status()
+    grant = (await client.post(f"{base}/load-authorizations", headers=headers, json={"owner_name": "Test only"})).raise_for_status().json()
+    current = await authority()
+    assert current["pending"] is None and current["verified_until"] > datetime.now(UTC).isoformat()
+    assert [item["id"] for item in current["load_authorizations"]] == [grant["id"]]
+
+    assert (await client.get(f"{base}/authority", headers=peer)).status_code == 404
+    assert (await client.delete(f"{base}/load-authorizations/{grant['id']}", headers=peer)).status_code == 404
+    assert (await client.delete(f"/api/environments/{other_env}/load-authorizations/{grant['id']}", headers=headers)).status_code == 404
+    (await client.delete(f"{base}/load-authorizations/{grant['id']}", headers=headers)).raise_for_status()
+    assert (await authority())["load_authorizations"] == []
+    async with get_admin_session() as db:
+        assert (await db.get(LoadAuthorization, UUID(grant["id"]))).revoked_at is not None

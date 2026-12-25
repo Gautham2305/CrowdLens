@@ -19,18 +19,24 @@ from backend.app.db.models import DomainVerification, Environment, LoadAuthoriza
 from backend.app.security.http_client import pinned_http_client
 from backend.app.security.ssrf import SSRFBlockedError
 
+PROOF_LIFETIME = timedelta(days=30)
+
 
 async def has_current_authority(db: AsyncSession, env: Environment) -> bool:
+    return await current_proof(db, env) is not None
+
+
+async def current_proof(db: AsyncSession, env: Environment) -> DomainVerification | None:
+    """The newest ownership proof that still counts for this exact host."""
     if not env.is_verified or env.origin_host != normalize_target_host(env.base_url):
-        return False
+        return None
     now = datetime.now(UTC)
-    proof = await db.scalar(select(DomainVerification.id).where(
+    return await db.scalar(select(DomainVerification).where(
         DomainVerification.org_id == env.org_id, DomainVerification.environment_id == env.id,
         DomainVerification.target_host == env.origin_host, DomainVerification.status == "verified",
         DomainVerification.method.in_(("dns_txt", "well_known")),
-        DomainVerification.verified_at > now - timedelta(days=30), DomainVerification.verified_at <= now,
-    ).limit(1))
-    return proof is not None
+        DomainVerification.verified_at > now - PROOF_LIFETIME, DomainVerification.verified_at <= now,
+    ).order_by(DomainVerification.verified_at.desc()).limit(1))
 
 
 def generate_verification_token() -> str:

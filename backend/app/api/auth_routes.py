@@ -12,7 +12,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.auth import run_grant
-from backend.app.auth.capabilities import require_capability
+from backend.app.auth.capabilities import CAPABILITIES, allowed, require_capability
 from backend.app.auth.challenges import CHALLENGE_AGE_SECONDS, consume_oauth_challenge, issue_oauth_challenge
 from backend.app.auth.service import (
     OAUTH_STATE_COOKIE,
@@ -251,6 +251,7 @@ async def get_me(auth: AuthContext = Depends(get_current_auth)) -> dict[str, obj
             "model_processing": auth.org.model_processing,
         },
         "membership_role": auth.role,
+        "capabilities": sorted(name for name in CAPABILITIES if allowed(auth.role, name)),
     }
 
 

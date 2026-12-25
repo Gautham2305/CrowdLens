@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from asyncpg import PostgresConnectionError
-from sqlalchemy import CursorResult, and_, case, func, or_, select, update
+from sqlalchemy import CursorResult, and_, case, func, or_, select, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -31,6 +31,15 @@ _CRON_ALIASES = {
     "@weekly": "0 0 * * 0", "@monthly": "0 0 1 * *", "@yearly": "0 0 1 1 *", "@annually": "0 0 1 1 *",
 }
 _LOG = logging.getLogger(__name__)
+# What a customer waits for. When the last attempt is lost, the request must say so instead of waiting for ever.
+_ABANDONED = {
+    "persona_interview": "UPDATE public.persona_interviews SET status = 'failed' WHERE id = CAST(:key AS uuid) AND status = 'pending'",
+    "report_pdf": """UPDATE public.report_exports SET status = 'failed', completed_at = CURRENT_TIMESTAMP
+                     WHERE run_id = CAST(:key AS uuid) AND status = 'pending'""",
+    "load_test": """UPDATE public.load_tests SET status = 'failed', abort_reason = 'The worker stopped before the test finished.'
+                    WHERE id = CAST(:key AS uuid) AND status IN ('queued','running')""",
+}
+_ABANDONED_KEY = {"persona_interview": "interview_id", "report_pdf": "run_id", "load_test": "load_test_id"}
 _IDLE_RETRY_SECONDS = 8.0
 _MONTHS: dict[str, int] = dict(zip("jan feb mar apr may jun jul aug sep oct nov dec".split(), range(1, 13), strict=True))
 _WEEKDAYS: dict[str, int] = dict(zip("sun mon tue wed thu fri sat".split(), range(7), strict=True))
@@ -250,6 +259,8 @@ class DurableJobQueue:
         job.payload_json = {k: v for k, v in job.payload_json.items() if k != UNITS_KEY}
         job.last_error = error_msg[:2000]
         job.lease_expires_at = None
+        if job.job_type in _ABANDONED:
+            await db.execute(text(_ABANDONED[job.job_type]), {"key": job.payload_json[_ABANDONED_KEY[job.job_type]]})
         if job.job_type == "execute_run":
             run = run if run is not None else await lock_job_run(db, job)
             if run is not None and run.status in {"queued", "running"}:

@@ -33,6 +33,8 @@ from backend.app.orchestrator.webhooks import EVENTS, new_secret
 from backend.app.security.ssrf import SSRFBlockedError, validate_and_pin_url
 from backend.app.security.vault import compute_auth_context_hash, encrypt_extra_fields, encrypt_secret
 from backend.app.verification.service import (
+    PROOF_LIFETIME,
+    current_proof,
     generate_verification_token,
     has_current_authority,
     normalize_target_host,
@@ -328,13 +330,54 @@ async def init_domain_verification(
     db.add(ver)
     await db.flush()
 
-    hostname_only = env.origin_host.split(":", 1)[0]
+    return _challenge(env, ver)
+
+
+def _challenge(env: Environment, ver: DomainVerification) -> dict[str, str]:
     origin = urlsplit(env.base_url)
-    instructions = {
-        "dns_txt": f"Add TXT record at _crowdlens-verify.{hostname_only} with value: {token}",
-        "well_known": f"Serve plain text at {origin.scheme}://{origin.netloc}/.well-known/crowdlens-verification.txt containing: {token}",
-    }[body.method]
-    return {"verification_id": str(ver.id), "method": body.method, "token": token, "instructions": instructions}
+    place = (f"_crowdlens-verify.{env.origin_host.split(':', 1)[0]}" if ver.method == "dns_txt"
+             else f"{origin.scheme}://{origin.netloc}/.well-known/crowdlens-verification.txt")
+    return {"verification_id": str(ver.id), "method": ver.method, "token": ver.token, "place": place,
+            "instructions": f"Add TXT record at {place} with value: {ver.token}" if ver.method == "dns_txt"
+            else f"Serve plain text at {place} containing: {ver.token}"}
+
+
+@router.get("/environments/{env_id}/authority")
+async def get_authority(
+    env_id: uuid.UUID, auth: AuthContext = Depends(require_capability("environment.verify")), db: AsyncSession = TENANT_DB,
+) -> dict[str, Any]:
+    """What this environment's owner has proved and allowed, how long it lasts, and what is still open."""
+    env = await db.get(Environment, env_id)
+    if not env or env.org_id != auth.org.id:
+        raise HTTPException(status_code=404, detail="Environment not found")
+    now = datetime.now(UTC)
+    proof = await current_proof(db, env)
+    waiting = await db.scalar(select(DomainVerification).where(
+        DomainVerification.environment_id == env_id, DomainVerification.status == "pending",
+        DomainVerification.target_host == env.origin_host, DomainVerification.created_at > now - timedelta(hours=24),
+    ).order_by(DomainVerification.created_at.desc()).limit(1)) if proof is None else None
+    grants = (await db.scalars(select(LoadAuthorization).where(
+        LoadAuthorization.environment_id == env_id, LoadAuthorization.revoked_at.is_(None), LoadAuthorization.window_end > now,
+    ).order_by(LoadAuthorization.window_end.desc()).limit(20))).all() if proof is not None else []
+    return {
+        "verified_until": (proof.verified_at + PROOF_LIFETIME).isoformat() if proof is not None and proof.verified_at else None,
+        "pending": {**_challenge(env, waiting), "last_error": waiting.last_error} if waiting is not None else None,
+        "load_authorizations": [{"id": str(g.id), "owner_name": g.owner_name, "max_vus": g.max_vus,
+                                 "max_duration_seconds": g.max_duration_seconds, "window_end": g.window_end.isoformat()} for g in grants],
+    }
+
+
+@router.delete("/environments/{env_id}/load-authorizations/{grant_id}")
+async def revoke_load_authorization(
+    env_id: uuid.UUID, grant_id: uuid.UUID, auth: AuthContext = Depends(require_capability("load.dispatch")),
+    db: AsyncSession = TENANT_DB,
+) -> dict[str, bool]:
+    """Anyone who may start load may also stop it for good. A test under way ends within a second."""
+    grant = await db.get(LoadAuthorization, grant_id, with_for_update=True)
+    if not grant or grant.org_id != auth.org.id or grant.environment_id != env_id:
+        raise HTTPException(status_code=404, detail="Load authorization not found")
+    grant.revoked_at = grant.revoked_at or datetime.now(UTC)
+    return {"revoked": True}
 
 
 @router.post("/environments/{env_id}/verify/check")
@@ -374,7 +417,7 @@ async def check_domain_verification(
         ver.last_error = None
         env.is_verified = True
     else:
-        ver.status = "failed"
+        # A DNS record can take hours to spread. The same challenge stays valid for its 24 hours.
         ver.last_error = detail
 
     return {"verified": ok, "status": ver.status, "detail": detail,

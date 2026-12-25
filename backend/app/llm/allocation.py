@@ -62,6 +62,11 @@ class Allocation:
         raise ValueError("This operation has no funded allowance.")
 
 
+def run_ceiling(seats: int, cap_micros: int, per_credit: int) -> int:
+    """What one run may spend. Production sets a price per credit. Without one, only the cap per run applies."""
+    return min(seats * per_credit, cap_micros) if per_credit > 0 else cap_micros
+
+
 def month_start(now: datetime) -> datetime:
     return now.astimezone(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
 

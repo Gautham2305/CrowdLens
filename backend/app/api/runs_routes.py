@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hashlib
 import hmac
 import json
+import math
 import secrets
 import uuid
 from collections import Counter
@@ -17,7 +17,7 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select, text, tuple_
+from sqlalchemy import select, text, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.auth.capabilities import require_capability
@@ -27,9 +27,7 @@ from backend.app.config import get_settings
 from backend.app.db.models import (
     AgentSession,
     AgentStep,
-    AppModel,
     Artifact,
-    CoverageItem,
     DurableJob,
     Environment,
     Finding,
@@ -40,19 +38,16 @@ from backend.app.db.models import (
     Run,
 )
 from backend.app.db.session import PUBLIC_DB, get_tenant_session
-from backend.app.detectors.load import compile_har_to_k6, run_authorized_load_test
-from backend.app.evidence.confirmation import certify, publication_v2, summary_v2
-from backend.app.evidence.native_review import apply_review
+from backend.app.evidence.confirmation import summary_v2
 from backend.app.evidence.store import (
     UNVERIFIED_MEDIA_KINDS,
     evidence_store,
     manifest_public_key,
-    manifest_state,
     verify_run_manifest,
 )
-from backend.app.llm.allocation import INTERVIEW_QUESTIONS, Allocation
+from backend.app.llm.allocation import INTERVIEW_QUESTIONS, Allocation, run_ceiling
 from backend.app.llm.spending import _cap_micros
-from backend.app.orchestrator import interviews, progress
+from backend.app.orchestrator import customer_jobs, interviews, progress
 from backend.app.orchestrator.admission import admit_funded_run
 from backend.app.orchestrator.coordination import CoordinationMode
 from backend.app.orchestrator.queue import get_job_queue
@@ -61,9 +56,11 @@ from backend.app.reporting.exporters import (
     generate_junit_xml,
     generate_playwright_spec,
     generate_sarif_report,
-    generate_standalone_html_report,
-    render_pdf_report,
 )
+from backend.app.reporting.run_view import by_weight, finding_row, manifest, report_document
+from backend.app.reporting.run_view import finding_labels as _finding_labels
+from backend.app.reporting.run_view import run_detail as _run_detail
+from backend.app.reporting.run_view import signed_evidence_digests as _signed_evidence_digests
 from backend.app.security.egress_proxy import get_global_egress_proxy
 from backend.app.telemetry import ARTIFACT_ERRORS
 from backend.app.verification.service import has_current_authority, validate_load_dispatch
@@ -71,58 +68,21 @@ from backend.app.verification.service import has_current_authority, validate_loa
 router = APIRouter(tags=["runs"])
 
 
-def _finding_labels(finding: Finding, signed_digests: set[tuple[str, str]]) -> dict[str, Any]:
-    metrics = finding.metrics_json or {}
-    refs = [ref for ref in finding.evidence_refs_json or []
-            if (ref.get("kind"), ref.get("sha256")) in signed_digests]
-    labels = publication_v2(finding.provenance, finding.category, metrics, refs)
-    apply_review(labels, finding, signed_digests)
-    certify(labels, finding, signed_digests)
-    return labels
-
-
-def _signed_evidence_digests(run: Run, verified: bool) -> set[tuple[str, str]]:
-    return {(item.get("kind"), item["sha256"]) for item in (run.manifest_json or {}).get("artifacts", [])} if verified else set()
-
-
-async def _manifest(run: Run, auth: AuthContext) -> tuple[bool, str]:
-    return await asyncio.to_thread(manifest_state, run.manifest_json, run.manifest_signature, org_id=str(auth.org.id), run_id=str(run.id))
-
-
-_DISPOSITIONS = ("confirmed_defect", "reproduced_candidate", "unconfirmed_candidate", "advisory", "qualitative_observation",
-                 "measurement", "testing_limitation")
-_SEVERITIES = ("critical", "high", "medium", "low", "info", "unrated")
-
-
-def _by_weight(findings: Sequence[Finding], labels: dict[uuid.UUID, dict[str, Any]]) -> list[Finding]:
-    """Confirmed and severe first, in an order that stays the same between pages."""
-    return sorted(findings, key=lambda f: (_DISPOSITIONS.index(labels[f.id]["disposition"]), _SEVERITIES.index(labels[f.id]["severity"]),
-                                           f.title, str(f.id)))
-
-
-def _finding_row(f: Finding, labels: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "id": str(f.id), "cluster_id": str(f.cluster_id), "category": f.category, "engine": f.engine, "title": f.title,
-        "summary": f.summary, "confidence": f.confidence, "reproduction": f.reproduction_json, "metrics": f.metrics_json,
-        "affected": f.affected_json, "standards": f.standards_json, "recommendation": f.recommendation_json,
-        "status": f.status, "regression_state": f.regression_state, **labels,
-    }
-
-
-_active_load_aborts: dict[str, asyncio.Event] = {}
-
-
 class EstimateRequest(BaseModel):
     agent_count: int = Field(ge=1, le=20, default=20)
-    include_cross_browser: bool = True
-    include_lighthouse: bool = True
+    environment_id: uuid.UUID | None = None
+
+
+Engine = Literal["functional", "usability", "accessibility", "responsive", "cross_browser", "performance", "payments", "load",
+                 "security_hygiene"]
 
 
 class CreateRunRequest(BaseModel):
     environment_id: uuid.UUID
     agent_count: int = Field(ge=1, le=20, default=20)
     concurrency: int = Field(ge=1, le=8, default=2)
-    focus_areas: list[str] = Field(default_factory=list)
+    # Empty means every check that applies.
+    focus_areas: list[Engine] = Field(default_factory=list, max_length=9)
     baseline_run_id: uuid.UUID | None = None
     coordination: CoordinationMode = "legacy"
 
@@ -156,30 +116,51 @@ class CompanionSubmitRequest(BaseModel):
     notes: str = Field(default="", max_length=1000)
 
 
+async def _expected_wait(db: AsyncSession) -> int | None:
+    """Minutes before a worker would start this run. None when nobody can tell."""
+    row = (await db.execute(text("SELECT * FROM public.cl_queue_outlook()"))).one()
+    ahead = row.waiting + row.running
+    if not row.workers:
+        return None
+    if ahead < row.workers:
+        return 0
+    return math.ceil((ahead // row.workers) * row.typical_seconds / 60) if row.typical_seconds else None
+
+
 @router.post("/api/runs/estimate")
 async def estimate_run_cost(body: EstimateRequest, auth: AuthContext = Depends(require_capability("run.manage"))) -> dict[str, Any]:
+    """Say what a real request would answer now, and what it could cost at most."""
     settings = get_settings()
     n = body.agent_count
-    cap = _cap_micros(settings.max_run_cost_usd)
-    reason = None
-    async with get_tenant_session(auth.org.id) as tenant:
-        held = await dispute_hold(tenant, auth.org.id)
-    if settings.app_env == "production":
-        async with get_tenant_session(auth.org.id) as tenant:
-            reason = (await resolve_access(tenant, auth.org.id)).reason(n)
-        cap = min(cap, n * settings.inference_micros_per_credit)
+    cap = run_ceiling(n, _cap_micros(settings.max_run_cost_usd), settings.inference_micros_per_credit)
+    reason = mode = None
+    async with get_tenant_session(auth.org.id) as db:
+        held = await dispute_hold(db, auth.org.id)
+        if settings.app_env == "production":
+            reason = (await resolve_access(db, auth.org.id)).reason(n)
+        if settings.unified_intelligence:
+            try:
+                Allocation(n, cap)
+            except ValueError:
+                reason = "This workload has no adequate inference allowance."
+        if auth.org.credit_debt or auth.org.credit_balance < n:
+            reason = "Insufficient spendable workspace credits."
+        if held:
+            reason = "Credits are on hold during payment dispute review."
+        wait = await _expected_wait(db)
+    if body.environment_id is not None and reason is None:
+        # Ask the real admission, then take the answer back. A second copy of its rules would drift.
         try:
-            Allocation(n, cap)
-        except ValueError:
-            reason = "This workload has no adequate inference allowance."
-    if auth.org.credit_debt or auth.org.credit_balance < n:
-        reason = "Insufficient spendable workspace credits."
-    if held:
-        reason = "Credits are on hold during payment dispute review."
+            async with get_tenant_session(auth.org.id) as db:
+                trial = await admit_funded_run(db, org_id=auth.org.id, environment_id=body.environment_id, agent_count=n,
+                                               concurrency=2, request_key=None)
+                mode = trial.mode
+                await db.rollback()
+        except HTTPException as exc:
+            reason = str(exc.detail)
     return {"agent_count": n, "credits_required": n, "estimated_variable_cost_usd": None,
             "max_budget_cap_usd": max(0, cap) / 1_000_000, "available_credits": 0 if held else auth.org.credit_balance,
-            "max_concurrency": 1 if settings.unified_intelligence else min(n, settings.max_concurrent_browsers),
-            "blocking_reason": reason}
+            "mode": mode, "expected_wait_minutes": wait, "blocking_reason": reason}
 
 
 @router.post("/api/runs")
@@ -197,7 +178,7 @@ async def create_run(
             idempotency_key = auth.grant.request_key
         run = await admit_funded_run(
             db, org_id=auth.org.id, environment_id=body.environment_id, agent_count=body.agent_count,
-            concurrency=body.concurrency, request_key=idempotency_key, focus_areas=body.focus_areas,
+            concurrency=body.concurrency, request_key=idempotency_key, focus_areas=list(body.focus_areas),
             baseline_run_id=body.baseline_run_id, coordination=body.coordination, observe_only=bool(auth.grant),
         )
     return {"id": str(run.id), "status": run.status, "mode": run.mode, "credits_reserved": run.credits_reserved}
@@ -244,109 +225,7 @@ async def get_run_detail(
     db: AsyncSession = TENANT_DB,
 ) -> dict[str, Any]:
     """The run with its most important findings. `findings_total` tells whether the findings endpoint has more."""
-    return await _run_detail(run_id, auth, db, findings_limit)
-
-
-async def _run_detail(run_id: uuid.UUID, auth: AuthContext, db: AsyncSession, findings_limit: int | None) -> dict[str, Any]:
-    run = (await db.execute(select(Run).where(Run.id == run_id))).scalar_one_or_none()
-    if not run:
-        raise HTTPException(status_code=404, detail="Run not found")
-
-    app_model = (
-        (await db.execute(select(AppModel).where(AppModel.id == run.app_model_id))).scalar_one_or_none()
-        if run.app_model_id
-        else None
-    )
-    personas = (await db.execute(select(Persona).where(Persona.run_id == run_id))).scalars().all()
-    sessions = (await db.execute(select(AgentSession).where(AgentSession.run_id == run_id))).scalars().all()
-    findings = (await db.execute(select(Finding).where(Finding.run_id == run_id))).scalars().all()
-    cov = (await db.execute(select(CoverageItem).where(CoverageItem.run_id == run_id))).scalars().all()
-    load_tests = (await db.execute(select(LoadTest).where(LoadTest.run_id == run_id))).scalars().all()
-
-    manifest_ok, manifest_msg = await _manifest(run, auth)
-    signed_digests = _signed_evidence_digests(run, manifest_ok)
-    labels = {f.id: _finding_labels(f, signed_digests) for f in findings}
-    summary = summary_v2(run.summary_json)
-    summary["finding_counts"] = {"total": len(labels), **{
-        severity: sum(row["severity"] == severity for row in labels.values())
-        for severity in ("critical", "high", "medium", "low", "info", "unrated")
-    }}
-    for disposition in ("confirmed_defect", "reproduced_candidate", "unconfirmed_candidate", "testing_limitation",
-                        "qualitative_observation", "advisory", "measurement"):
-        summary["finding_verification"]["advisories" if disposition == "advisory" else disposition + "s"] = sum(
-            row["disposition"] == disposition for row in labels.values()
-        )
-
-    if run.evidence_expired_at:
-        # The recorded totals outlive the evidence. Absent rows must not read as a clean result.
-        summary["finding_counts"] = (run.summary_json or {}).get("finding_counts")
-
-    return {
-        "id": str(run.id),
-        "project_id": str(run.project_id),
-        "environment_id": str(run.environment_id),
-        "status": run.status,
-        "evidence_expired_at": run.evidence_expired_at.isoformat() if run.evidence_expired_at else None,
-        "mode": run.mode,
-        "agent_count": run.agent_count,
-        "concurrency": run.concurrency,
-        "actual_cost_usd": float(run.actual_cost_usd),
-        "credits_reserved": run.credits_reserved,
-        "credits_settled": run.credits_settled,
-        "contract_version": 2,
-        "manual_load_available": get_settings().service_role != "api",
-        "summary": summary,
-        "manifest_verified": manifest_ok,
-        "manifest_status": manifest_msg,
-        "manifest_scope": ("partial" if run.manifest_json.get("partial") else "complete") if run.manifest_signature else None,
-        "app_brief": app_model.brief_json if app_model else None,
-        "app_graph": app_model.graph_json if app_model else None,
-        "fingerprint": app_model.fingerprint_json if app_model else None,
-        "coverage_map": [{"engine": c.engine, "status": c.status, "reason": c.reason, **((run.summary_json or {}).get("engine_execution") or {}).get(c.engine, {})} for c in cov],
-        "personas": [
-            {
-                "id": str(p.id),
-                "name": p.name,
-                "segment_id": p.segment_id,
-                "narrative": p.narrative_json,
-                "behavioral_profile": p.behavioral_profile_json,
-                "domain_attributes": p.domain_attributes_json,
-                "mission": p.mission_json,
-            }
-            for p in personas
-        ],
-        "sessions": [
-            {
-                "id": str(s.id),
-                "persona_id": str(s.persona_id),
-                "status": s.status,
-                "outcome": s.outcome,
-                "outcome_verified": s.outcome_verified,
-                "frustration_score": s.frustration_score,
-                "modeled_human_ms": s.modeled_human_ms,
-                "measured_latency_ms": s.measured_latency_ms,
-                "step_count": s.step_count,
-                "abandonment_cause": s.abandonment_cause,
-                "trace_artifact_sha256": s.trace_artifact_sha256,
-                "har_artifact_sha256": s.har_artifact_sha256,
-                "video_artifact_sha256": s.video_artifact_sha256,
-            }
-            for s in sessions
-        ],
-        "findings_total": len(findings),
-        "findings": [_finding_row(f, labels[f.id]) for f in _by_weight(findings, labels)[:findings_limit]],
-        "load_tests": [
-            {
-                "id": str(lt.id),
-                "profile": lt.profile,
-                "target_vus": lt.target_vus,
-                "status": lt.status,
-                "metrics": lt.metrics_json,
-                "k6_script_text": lt.k6_script_text,
-            }
-            for lt in load_tests
-        ],
-    }
+    return await _run_detail(run_id, auth.org.id, db, findings_limit)
 
 
 @router.post("/api/runs/{run_id}/cancel")
@@ -491,7 +370,7 @@ async def _findings_of(run_id: uuid.UUID, auth: AuthContext, db: AsyncSession, o
     run = await db.scalar(select(Run).where(Run.id == run_id))
     if run is None:
         raise HTTPException(status_code=404, detail="Run not found")
-    verified, _ = await _manifest(run, auth)
+    verified, _ = await manifest(run, auth.org.id)
     digests = _signed_evidence_digests(run, verified)
     query = select(Finding).where(Finding.run_id == run_id)
     rows = (await db.scalars(query if only is None else query.where(Finding.id == only))).all()
@@ -514,7 +393,7 @@ async def list_findings(
             "counts": {"all": len(rows), "engine": Counter(f.engine for f in rows),
                        "disposition": Counter(row["disposition"] for row in labels.values()),
                        "severity": Counter(row["severity"] for row in labels.values())},
-            "findings": [_finding_row(f, labels[f.id]) for f in _by_weight(chosen, labels)[offset:offset + limit]]}
+            "findings": [finding_row(f, labels[f.id]) for f in by_weight(chosen, labels)[offset:offset + limit]]}
 
 
 @router.get("/api/runs/{run_id}/findings/{finding_id}")
@@ -524,7 +403,7 @@ async def get_finding(
     contract, rows, labels = await _findings_of(run_id, auth, db, finding_id)
     if not rows:
         raise HTTPException(status_code=404, detail="Finding not found")
-    return {**contract, "finding": _finding_row(rows[0], labels[finding_id])}
+    return {**contract, "finding": finding_row(rows[0], labels[finding_id])}
 
 
 @router.patch("/api/runs/{run_id}/findings/{finding_id}")
@@ -589,7 +468,9 @@ async def export_run_report(
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = TENANT_DB,
 ) -> Response:
-    detail = await _run_detail(run_id, auth, db, None)  # An export is never cut short.
+    if fmt == "pdf":
+        return await _pdf_response(run_id, auth.org.id, db)
+    detail = await _run_detail(run_id, auth.org.id, db, None)  # An export is never cut short.
     if detail["evidence_expired_at"]:
         raise HTTPException(status_code=410, detail="The evidence of this run has expired under the workspace's retention setting.")
     env = (await db.execute(select(Environment).where(Environment.id == uuid.UUID(detail["environment_id"])))).scalar_one()
@@ -608,111 +489,118 @@ async def export_run_report(
         return PlainTextResponse(generate_playwright_spec(findings), media_type="text/typescript")
     if fmt == "k6":
         lts = detail.get("load_tests") or []
-        script = lts[0]["k6_script_text"] if lts else "// Run an authorized load test or record HARs first."
+        script = next((row["k6_script_text"] for row in lts if row["k6_script_text"]), None) or "// No load test was run."
         return PlainTextResponse(script, media_type="application/javascript")
 
-    # These references were already checked against the signed manifest.
-    crops = [ref["sha256"] for row in findings for ref in row["evidence_refs"] if ref.get("kind") == "element_crop"]
-    pictures: dict[str, bytes] = {}
-    for digest in crops[:60]:
-        with contextlib.suppress(OSError):
-            data = await asyncio.to_thread(evidence_store().read_bytes, f"{auth.org.id}/{run_id}/{digest}")
-            if hashlib.sha256(data).hexdigest() == digest:
-                pictures[digest] = data
-    html_doc = generate_standalone_html_report(
-        pictures=pictures,
-        run_meta=detail,
-        app_brief=detail.get("app_brief") or {},
-        coverage_map=detail.get("coverage_map") or [],
-        findings=findings,
-        journey_analytics=(detail.get("summary") or {}).get("journey_analytics") or {},
-    )
-    if fmt == "html":
-        return Response(content=html_doc, media_type="text/html", headers={
-            "Content-Disposition": f'attachment; filename="report-{run_id}.html"',
-            "Content-Security-Policy": "sandbox; default-src 'none'; frame-ancestors 'none'",
-        })
-    if get_settings().service_role == "api":
-        raise HTTPException(status_code=503, detail="PDF rendering requires an isolated report worker. HTML is available.")
-    pdf_bytes = await render_pdf_report(html_doc)
-    return Response(content=pdf_bytes, media_type="application/pdf")
+    html_doc = await report_document(detail, auth.org.id)
+    return Response(content=html_doc, media_type="text/html", headers={
+        "Content-Disposition": f'attachment; filename="report-{run_id}.html"',
+        "Content-Security-Policy": "sandbox; default-src 'none'; frame-ancestors 'none'",
+    })
 
 
-@router.post("/api/runs/{run_id}/load")
-async def trigger_authorized_load(
+async def _pdf_response(run_id: uuid.UUID, org_id: uuid.UUID, db: AsyncSession) -> Response:
+    row = (await db.execute(text("""SELECT status, sha256, statement_json, signature FROM public.report_exports
+        WHERE run_id = :run AND format = 'pdf'"""), {"run": run_id})).one_or_none()
+    if row is None or row.status != "ready":
+        raise HTTPException(status_code=409, detail="Request the PDF first. The report page shows when it is ready."
+                            if row is None or row.status == "failed" else "The PDF is being prepared.")
+    statement = row.statement_json
+    if (statement.get("sha256") != row.sha256 or statement.get("run_id") != str(run_id) or statement.get("org_id") != str(org_id)
+            or not verify_run_manifest(statement, row.signature)[0]):
+        raise HTTPException(status_code=404, detail="The PDF does not match its signature. Request a new one.")
+    try:
+        data = await asyncio.to_thread(evidence_store().read_bytes, f"{org_id}/{run_id}/{row.sha256}")
+    except FileNotFoundError as exc:
+        ARTIFACT_ERRORS.labels("missing").inc()
+        raise HTTPException(status_code=404, detail="The PDF is no longer stored. Request a new one.") from exc
+    except OSError as exc:
+        ARTIFACT_ERRORS.labels("storage").inc()
+        raise HTTPException(status_code=503, detail="Evidence storage is unavailable. Try again shortly.") from exc
+    if hashlib.sha256(data).hexdigest() != row.sha256:
+        ARTIFACT_ERRORS.labels("mismatch").inc()
+        raise HTTPException(status_code=404, detail="The PDF does not match its signature. Request a new one.")
+    return Response(content=data, media_type="application/pdf", headers={
+        "Content-Disposition": f'attachment; filename="report-{run_id}.pdf"', "Cache-Control": "private, no-store"})
+
+
+@router.get("/api/runs/{run_id}/exports")
+async def list_exports(
+    run_id: uuid.UUID, auth: AuthContext = Depends(get_current_auth), db: AsyncSession = TENANT_DB,
+) -> list[dict[str, Any]]:
+    """What can be downloaded now, and why something cannot."""
+    run = await db.get(Run, run_id)
+    if run is None or run.org_id != auth.org.id:
+        raise HTTPException(status_code=404, detail="Run not found")
+    blocked = ("The evidence of this run has expired." if run.evidence_expired_at
+               else "The run has not finished." if run.status in {"queued", "running"} else None)
+    script = await db.scalar(select(LoadTest.id).where(LoadTest.run_id == run_id, LoadTest.k6_script_text != "").limit(1))
+    pdf = (await db.execute(text("SELECT status, completed_at FROM public.report_exports WHERE run_id = :run"),
+                            {"run": run_id})).one_or_none()
+    rows = [{"format": fmt, "status": "unavailable" if blocked else "ready", "reason": blocked}
+            for fmt in ("html", "json", "csv", "sarif", "junit", "playwright")]
+    rows.append({"format": "k6", "status": "unavailable" if blocked or not script else "ready",
+                 "reason": blocked or (None if script else "No load test was run.")})
+    status = "unavailable" if blocked else "on_request" if pdf is None else {"pending": "queued"}.get(str(pdf.status), str(pdf.status))
+    rows.insert(1, {"format": "pdf", "status": status, "reason": blocked or {
+        "queued": "A worker is preparing the document.", "failed": "The document could not be made. You can try again.",
+        "on_request": "Made when you ask for it."}.get(status),
+        "completed_at": pdf.completed_at.isoformat() if pdf and pdf.completed_at else None})
+    return rows
+
+
+@router.post("/api/runs/{run_id}/exports/pdf", status_code=202)
+async def request_pdf(
+    run_id: uuid.UUID, auth: AuthContext = Depends(require_capability("report.export")), db: AsyncSession = TENANT_DB,
+) -> dict[str, str]:
+    run = await db.get(Run, run_id)
+    if run is not None and (run.evidence_expired_at or run.status in {"queued", "running"}):
+        raise HTTPException(status_code=409, detail="A PDF needs a finished run whose evidence is still kept.")
+    result = await db.scalar(text("SELECT public.cl_request_export(:run)"), {"run": run_id})
+    if result == "missing":
+        raise HTTPException(status_code=404, detail="Run not found")
+    if result == "queued":
+        db.add(DurableJob(org_id=auth.org.id, run_id=run_id, job_type=customer_jobs.PDF_JOB, max_attempts=2,
+                          payload_json={"run_id": str(run_id)}))
+    return {"format": "pdf", "status": "queued"}
+
+
+@router.post("/api/runs/{run_id}/load", status_code=202)
+async def request_load_test(
     run_id: uuid.UUID,
     body: RunLoadRequest,
     auth: AuthContext = Depends(require_capability("load.dispatch")),
     db: AsyncSession = TENANT_DB,
 ) -> dict[str, Any]:
-    if get_settings().service_role == "api":
-        raise HTTPException(status_code=503, detail="Manual load dispatch requires the isolated worker queue.")
-    run = (await db.execute(select(Run).where(Run.id == run_id))).scalar_one_or_none()
+    """Queue one authorized load test. The worker checks the permission again when it starts."""
+    run = await db.scalar(select(Run).where(Run.id == run_id, Run.org_id == auth.org.id).with_for_update())
     if not run:
         raise HTTPException(status_code=404, detail="Run not found")
+    if run.status in {"queued", "running"}:
+        raise HTTPException(status_code=409, detail="A load test needs a finished run, whose pages it reads.")
     env = (await db.execute(select(Environment).where(Environment.id == run.environment_id))).scalar_one()
     if not env.is_sandbox_attested or not await has_current_authority(db, env):
-        raise HTTPException(status_code=403, detail="Authorized load testing requires Domain Verification & Sandbox Attestation.")
-
-    la = (
-        await db.execute(
-            select(LoadAuthorization).where(LoadAuthorization.id == body.authorization_id, LoadAuthorization.environment_id == env.id)
-        )
-    ).scalar_one_or_none()
-    if not la:
-        raise HTTPException(status_code=403, detail="Missing LoadAuthorization record.")
+        raise HTTPException(status_code=403, detail="Load tests require a verified domain and a confirmed non-production environment.")
+    grant = await db.scalar(select(LoadAuthorization).where(
+        LoadAuthorization.id == body.authorization_id, LoadAuthorization.environment_id == env.id))
+    if not grant:
+        raise HTTPException(status_code=403, detail="Missing load authorization.")
     try:
-        validate_load_dispatch(env, la, org_id=auth.org.id, vus=body.target_vus, duration_seconds=body.duration_seconds)
+        validate_load_dispatch(env, grant, org_id=auth.org.id, vus=body.target_vus, duration_seconds=body.duration_seconds)
     except ValueError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     if body.custom_k6_script is not None:
         raise HTTPException(status_code=422, detail="Load tests use server-generated workloads from recorded evidence.")
-    arts = (await db.execute(select(Artifact).where(Artifact.run_id == run_id, Artifact.kind == "har"))).scalars().all()
-    store = evidence_store()
-    hars = [json.loads(await asyncio.to_thread(store.read_bytes, a.storage_key)) for a in arts]
-    try:
-        script = compile_har_to_k6(
-            har_dicts=hars,
-            allowed_primary_hosts={env.origin_host},
-            target_vus=body.target_vus,
-            duration_seconds=body.duration_seconds,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    if str(run_id) in _active_load_aborts:
+    if await db.scalar(select(LoadTest.id).where(LoadTest.run_id == run_id, LoadTest.status.in_(("queued", "running"))).limit(1)):
         raise HTTPException(status_code=409, detail="A load test is already active for this run.")
-
-    abort_ev = asyncio.Event()
-    _active_load_aborts[str(run_id)] = abort_ev
-    try:
-        findings, metrics = await run_authorized_load_test(
-            run_id=str(run_id),
-            entry_url=env.base_url,
-            k6_script=script,
-            target_vus=body.target_vus,
-            duration_seconds=body.duration_seconds,
-            allowed_primary_hosts={env.origin_host},
-            work_dir=get_settings().artifacts_path / str(auth.org.id) / str(run_id) / "load_manual",
-            abort_event=abort_ev,
-            window_end=la.window_end,
-        )
-    finally:
-        _active_load_aborts.pop(str(run_id), None)
-
-    lt = LoadTest(
-        org_id=auth.org.id,
-        run_id=run_id,
-        authorization_id=la.id,
-        profile="recorded",
-        target_vus=body.target_vus,
-        duration_seconds=body.duration_seconds,
-        status=metrics.get("status", "completed"),
-        k6_script_text=script,
-        abort_reason=metrics.get("aborted_reason"),
-        metrics_json=metrics,
-    )
-    db.add(lt)
-    return {"load_test_status": lt.status, "metrics": metrics, "new_findings": len(findings)}
+    test = LoadTest(org_id=auth.org.id, run_id=run_id, authorization_id=grant.id, profile="recorded", target_vus=body.target_vus,
+                    duration_seconds=body.duration_seconds, status="queued", k6_script_text="", metrics_json={})
+    db.add(test)
+    await db.flush()
+    # One attempt. Traffic that was interrupted is never repeated without a new decision.
+    db.add(DurableJob(org_id=auth.org.id, run_id=run_id, job_type=customer_jobs.LOAD_JOB, max_attempts=1,
+                      payload_json={"load_test_id": str(test.id)}))
+    return {"id": str(test.id), "status": "queued"}
 
 
 @router.post("/api/runs/{run_id}/load/abort")
@@ -724,12 +612,10 @@ async def emergency_abort_load(
     owned = await db.scalar(select(Run.id).where(Run.id == run_id, Run.org_id == auth.org.id))
     if owned is None:
         raise HTTPException(status_code=404, detail="Run not found")
-    ev = _active_load_aborts.get(str(run_id))
-    if ev:
-        ev.set()
-    proxy = await get_global_egress_proxy()
-    proxy.abort_run(str(run_id))
-    return {"aborted": True}
+    # The worker reads this twice a second, wherever it runs.
+    stopped = await db.execute(update(LoadTest).where(
+        LoadTest.run_id == run_id, LoadTest.status.in_(("queued", "running"))).values(abort_requested=True).returning(LoadTest.id))
+    return {"aborted": stopped.first() is not None}
 
 
 @router.post("/api/runs/{run_id}/human-companion")

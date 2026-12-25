@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.auth.capabilities import require_capability
@@ -151,6 +151,18 @@ async def create_whop_checkout(
         "plan_slug": res.plan_slug,
         "sandbox": res.sandbox,
     }
+
+
+@router.get("/api/billing/checkouts/{checkout_id}")
+async def get_checkout_state(
+    checkout_id: str, auth: AuthContext = Depends(require_capability("billing.view")), db: AsyncSession = TENANT_DB,
+) -> dict[str, Any]:
+    """Where one checkout stands. Only a signed provider event moves it to paid, never the customer's return."""
+    row = (await db.execute(text("SELECT * FROM public.cl_checkout_state(:checkout)"), {"checkout": checkout_id[:128]})).one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Checkout not found")
+    return {"checkout_id": checkout_id, "state": row.state, "plan_slug": row.plan_slug, "expires_at": row.expires_at.isoformat(),
+            "credit_balance": auth.org.credit_balance}
 
 
 @router.post("/api/billing/cancel/{subscription_id}")

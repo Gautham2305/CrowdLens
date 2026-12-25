@@ -454,6 +454,10 @@ async def _apply_whop_billing_observation(
 
     if kind == "payment.failed":
         if sub is None:
+            nonce = _identifier(meta.get("crowdlens_link_nonce"))
+            first = await db.get(BillingCheckoutIntent, hashlib.sha256(nonce.encode()).hexdigest()) if nonce else None
+            if first is not None and first.used_payment_id is None:
+                first.payment_failed_at = datetime.now(UTC)
             return finish("ignored_unpaid_checkout")  # A first charge that failed never created an entitlement.
         row.org_id = sub.org_id
         failed_at = stamp(data.get("updated_at") or data.get("created_at")) or datetime.fromtimestamp(event.timestamp, UTC)
@@ -520,6 +524,9 @@ async def _apply_whop_billing_observation(
         or meta.get("crowdlens_plan_slug", intent.plan_slug) != intent.plan_slug
     ):
         return finish("ignored_checkout_mismatch")
+    if intent is not None:
+        # The customer who waits on the billing page can see that the money arrived, whatever happens next.
+        intent.payment_seen_at = intent.payment_seen_at or datetime.now(UTC)
     if sub is not None:
         if meta.get("crowdlens_org_id", str(sub.org_id)) != str(sub.org_id):
             return finish("ignored_plan_or_org_mismatch")

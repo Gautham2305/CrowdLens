@@ -188,6 +188,8 @@ class BillingCheckoutIntent(Base):
     plan_slug: Mapped[str] = mapped_column(String(64), nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     used_payment_id: Mapped[str | None] = mapped_column(String(128), unique=True, nullable=True)
+    payment_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    payment_failed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class Project(Base, TimestampMixin):
@@ -556,6 +558,7 @@ class LoadTest(Base, TimestampMixin):
     duration_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
     k6_script_text: Mapped[str] = mapped_column(Text, nullable=False)
+    abort_requested: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
     abort_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     metrics_json: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict, nullable=False)
 

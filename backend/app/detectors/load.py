@@ -202,6 +202,11 @@ async def _execute_profile(
                 proxy.abort_run(run_id)
                 with contextlib.suppress(ProcessLookupError):
                     proc.terminate()
+                # The proxy already refuses its requests. A tool that lingers is killed.
+                await asyncio.sleep(1)
+                if proc.returncode is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
                 break
             await asyncio.sleep(0.25)
 
@@ -240,7 +245,8 @@ async def _execute_profile(
     total_reqs = int(metrics.get("http_reqs", {}).get("count", 0))
 
     findings: list[CandidateFinding] = []
-    if fail_rate > 0.05 or p95_ms > 1000.0:
+    # A stopped test fails its own requests. That says nothing about the site.
+    if not aborted_reason and (fail_rate > 0.05 or p95_ms > 1000.0):
         findings.append(
             CandidateFinding(
                 category="load",

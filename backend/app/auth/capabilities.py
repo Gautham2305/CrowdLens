@@ -20,6 +20,7 @@ OWNER = frozenset({"owner"})
 CAPABILITIES: dict[str, frozenset[str]] = {
     "finding.triage": MEMBER,
     "persona.interview": MEMBER,
+    "report.export": MEMBER,
     "project.manage": MANAGER,
     "environment.verify": MANAGER,
     "run.manage": MANAGER,

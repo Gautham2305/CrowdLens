@@ -12,6 +12,8 @@
 #
 # Nothing here reads .env. All credentials are fixed test values bound to loopback.
 set -euo pipefail
+# Tests hold a thousand connections at once, as the production services may. The usual limit is 1024.
+[ "$(ulimit -n)" -ge 20000 ] || ulimit -n 20000 || true
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PORT=55439

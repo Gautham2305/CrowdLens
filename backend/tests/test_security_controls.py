@@ -6,14 +6,19 @@ import asyncio
 import hashlib
 import hmac
 import json
+import shutil
+import sys
 import uuid
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 from backend.app.config import get_settings
 from backend.app.db.models import Environment, LoadAuthorization
 from backend.app.detectors.load import compile_har_to_k6
+from backend.app.security.egress_proxy import EgressScopePolicy, isolated_egress_proxy
 from backend.app.security.policy_gate import PolicyContext, ProposedAction, evaluate_action
+from backend.app.security.process_sandbox import isolated_command
 from backend.app.security.redactor import redact_evidence_url
 from backend.app.verification.service import sign_load_authorization, validate_load_dispatch, verify_domain_meta_tag
 
@@ -105,3 +110,20 @@ async def test_domain_verification_uses_local_pinned_transport_without_following
         allowed, _ = await verify_domain_meta_tag("http://127.0.0.1:8765/valid", "synthetic-token")
         refused, _ = await verify_domain_meta_tag("http://127.0.0.1:8765/redirect", "synthetic-token")
     assert allowed and not refused and received == [b"/valid", b"/redirect"]
+
+
+@pytest.mark.asyncio
+async def test_the_sandbox_starts_with_a_python_from_any_folder_and_shows_nothing_beside_it(tmp_path, monkeypatch):
+    base, moved = Path(sys.base_prefix), tmp_path / "python"
+    version = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    (moved / "bin").mkdir(parents=True)
+    shutil.copy2(base / "bin" / version, moved / "bin" / version)
+    shutil.copytree(base / "lib" / version, moved / "lib" / version, ignore=shutil.ignore_patterns("site-packages", "test", "__pycache__", "idlelib"))
+    for library in (base / "lib").glob("libpython*"):
+        shutil.copy2(library, moved / "lib" / library.name)
+    (tmp_path / "private.txt").write_text("not for a page")
+    monkeypatch.setattr(sys, "executable", str(moved / "bin" / version))
+    async with isolated_egress_proxy(EgressScopePolicy(run_id="moved", primary_hosts=set())) as (_, proxy):
+        command = isolated_command((sys.executable, "-S", "-c", f"import os, sys; sys.exit(os.path.exists({str(tmp_path / 'private.txt')!r}))"), proxy_socket=proxy)
+        process = await asyncio.create_subprocess_exec(*command)
+        assert await process.wait() == 0

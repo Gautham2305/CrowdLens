@@ -7,6 +7,7 @@ from datetime import date
 from pathlib import Path
 
 import pytest
+import yaml
 from packaging.requirements import Requirement
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -98,3 +99,8 @@ def test_the_secrets_helper_keeps_what_it_made_and_never_prints_a_value(tmp_path
     prepare(read_env(source), out)
     assert held == {path.name: path.read_text() for path in out.iterdir()}
     assert out.stat().st_mode & 0o077 == 0 and not capsys.readouterr().out
+
+
+def test_every_service_that_holds_connections_may_open_enough_files():
+    services = yaml.safe_load((ROOT / "docker-compose.prod.yml").read_text(encoding="utf-8"))["services"]
+    assert all(services[name]["ulimits"]["nofile"]["soft"] >= 20_000 for name in ("caddy", "api", "browser-worker"))

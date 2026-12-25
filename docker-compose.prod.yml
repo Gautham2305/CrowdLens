@@ -22,11 +22,16 @@ x-runtime-environment: &runtime-environment
   S3_REGION: ${S3_REGION:-}
   S3_KMS_KEY_ID: ${S3_KMS_KEY_ID:-}
 
+# Every live view, target connection and browser pipe is an open file. Some Docker versions start at 1024.
+x-files: &files
+  nofile: {soft: 65536, hard: 65536}
+
 x-backend: &backend
   build:
     context: .
     dockerfile: Dockerfile.backend
   restart: unless-stopped
+  ulimits: *files
   read_only: true
   cap_drop: [ALL]
   security_opt: [no-new-privileges:true]
@@ -47,6 +52,7 @@ services:
   caddy:
     image: docker.io/library/caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     restart: unless-stopped
+    ulimits: *files
     ports:
       - "${CROWDLENS_BIND_IP:-127.0.0.1}:80:80"
       - "${CROWDLENS_BIND_IP:-127.0.0.1}:443:443"
@@ -173,6 +179,7 @@ services:
       - "seccomp=${TARGET_SECCOMP_PROFILE:?Set the verified namespace-capable seccomp profile path}"
     pids_limit: 256
     mem_limit: 4g
+    ulimits: *files
     volumes:
       - artifacts_prod:/app/artifacts
 

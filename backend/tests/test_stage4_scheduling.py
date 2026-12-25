@@ -58,3 +58,19 @@ async def test_older_scheduled_work_eventually_precedes_new_runs(workspaces):
     await queue.complete_job(paid, 1)
     await queue.enqueue(org_id=two, run_id=None, job_type="execute_run", payload={})
     assert (await queue.claim_next_job()).id == scheduled
+
+
+@pytest.mark.asyncio
+async def test_a_crowded_queue_starts_paid_work_first_and_the_second_workspace_next(workspaces):
+    _, [(one, *_), (two, *_)] = workspaces
+    queue = DurableJobQueue(worker_id="crowd")
+    background = [await queue.enqueue(org_id=one, run_id=None, job_type="trigger_scheduled_run", payload={}) for _ in range(20)]
+    paid = [await queue.enqueue(org_id=one, run_id=None, job_type="execute_run", payload={}) for _ in range(10)]
+    other = await queue.enqueue(org_id=two, run_id=None, job_type="execute_run", payload={})
+    order = []
+    for _ in range(12):
+        job = await queue.claim_next_job()
+        order.append(job.id)
+        await queue.complete_job(job.id, job.attempts)
+    assert order[0] == paid[0] and order[1] == other
+    assert order[2:11] == paid[1:] and order[11] in background

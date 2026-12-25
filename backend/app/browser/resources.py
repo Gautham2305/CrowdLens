@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import logging
 import time
 from pathlib import Path
 
 import psutil
 
 MIB = 2**20
+_LOG = logging.getLogger(__name__)
 CGROUP = Path("/sys/fs/cgroup")
 
 
@@ -21,8 +24,12 @@ def available_memory() -> int:
     try:
         maximum = (CGROUP / "memory.max").read_text().strip()
         if maximum.isdecimal():
-            current = int((CGROUP / "memory.current").read_text())
-            available = min(available, max(0, int(maximum) - current))
+            used = int((CGROUP / "memory.current").read_text())
+            with contextlib.suppress(OSError, ValueError):
+                # The kernel drops this file cache on demand. Counted as used, it would make a long-lived worker look full.
+                counters = dict(line.split() for line in (CGROUP / "memory.stat").read_text().splitlines())
+                used -= int(counters.get("inactive_file", 0))
+            available = min(available, max(0, int(maximum) - used))
     except (OSError, ValueError):
         pass
     return available
@@ -37,7 +44,7 @@ class BrowserSlots:
         self.lock = asyncio.Lock()
 
     async def acquire(self, *, wait_seconds: float = 45) -> None:
-        deadline = time.monotonic() + wait_seconds
+        deadline, noted = time.monotonic() + wait_seconds, False
         while True:
             async with self.lock:
                 # Keep 512 MiB free and budget 448 MiB for each overlapping launch.
@@ -45,6 +52,9 @@ class BrowserSlots:
                 if self.active < min(self.limit, capacity):
                     self.active += 1
                     return
+            if capacity <= self.active < self.limit and not noted:
+                noted = True
+                _LOG.warning("A browser waits for memory: %d open, %d MiB free.", self.active, available_memory() // MIB)
             if time.monotonic() >= deadline:
                 raise BrowserCapacityError("Browser capacity was unavailable before the admission deadline.")
             await asyncio.sleep(0.2)

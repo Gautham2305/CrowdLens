@@ -7,7 +7,10 @@ devices experience. Field data from the Chrome UX Report is shown beside them wh
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import os
+import signal
 from pathlib import Path
 from statistics import median
 from typing import Any
@@ -107,8 +110,14 @@ async def run_lighthouse_node(url: str, chrome_path: str | None) -> dict[str, An
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=browser_environment(),
+            start_new_session=True,
         )
-        stdout, _stderr = await asyncio.wait_for(proc.communicate(), timeout=60.0)
+        try:
+            stdout, _stderr = await asyncio.wait_for(proc.communicate(), timeout=60.0)
+        finally:
+            # Node starts its own Chrome. End the whole group on a timeout or a cancelled run.
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(proc.pid, signal.SIGKILL)
         if proc.returncode == 0 and stdout:
             return json.loads(stdout.decode("utf-8"))
     except Exception:

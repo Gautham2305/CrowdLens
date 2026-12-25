@@ -10,7 +10,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import psutil
 from playwright.async_api import Browser, BrowserContext, CDPSession, Page, Playwright
 from playwright.async_api import Error as BrowserError
 
@@ -18,7 +17,7 @@ from backend.app.browser.capabilities import NOTHING, reads
 from backend.app.browser.driver import browser_environment, start_browser_driver
 from backend.app.browser.guard import NO_SPECULATION, ReadGuard, is_static
 from backend.app.browser.network import ResourceJournal, browser_failure, origin_response, resource_identity
-from backend.app.browser.resources import BrowserSlots
+from backend.app.browser.resources import MIB, BrowserSlots, available_memory
 from backend.app.config import get_settings
 from backend.app.security.egress_proxy import EgressScopePolicy, get_global_egress_proxy, isolated_egress_proxy
 from backend.app.security.process_sandbox import PROXY_PORT, target_process_isolation_required
@@ -244,10 +243,8 @@ class BoundedBrowserPool:
         async with self._heavy_task_lock:
             yield
 
-    async def check_memory_headroom(self, max_used_gb: float = 13.8) -> None:
-        mem = psutil.virtual_memory()
-        used_gb = (mem.total - mem.available) / (1024**3)
-        if used_gb > max_used_gb:
+    async def check_memory_headroom(self) -> None:
+        if available_memory() < 1024 * MIB:
             # Recycle only idle browsers (zero active contexts) to reclaim RAM safely
             for engine in list(self._browsers.keys()):
                 if self._active_sessions.get(engine, 0) == 0:
@@ -328,7 +325,11 @@ class BoundedBrowserPool:
             context = await browser.new_context(**ctx_kwargs)
             resources = ResourceJournal(spec.extra_secrets)
             origin = f"https://{next(iter(sorted(spec.allowed_primary_hosts)), 'target')}/"
-            policy.on_limit = lambda limit: resources.add(origin, "session", "policy_rejected", reason=f"limit_{limit}")
+
+            def note_limit(limit: str) -> None:
+                resources.add(origin, "session", "policy_rejected", reason=f"limit_{limit}")
+
+            policy.on_limit = note_limit
             guard = ReadGuard(scope, policy.primary_hosts | policy.third_party_allowlist, resources)
             denied: dict[Any, str] = {}
             if guarded:

@@ -1,13 +1,16 @@
 """What survives when a worker process, its database or two workers at once go wrong."""
 import asyncio
 import contextlib
+import json
 import os
 import signal
 import sys
 import uuid
 from pathlib import Path
 
+import httpx
 import pytest
+from backend.app.browser import resources
 from backend.app.config import get_settings
 from backend.app.db.models import AgentSession, CreditLedgerEntry, DurableJob, Environment, Organization, Run
 from backend.app.db.session import get_admin_session
@@ -146,3 +149,102 @@ async def test_a_worker_without_its_database_exits_so_that_the_host_restarts_it(
         server.close()
     assert process.returncode not in {0, -signal.SIGKILL}, output.decode()[-2000:]
     assert not log.with_suffix(".alive").exists() and b"required queue loop stopped" in output
+
+
+async def free_port():
+    server = await asyncio.start_server(lambda *_: None, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    server.close()
+    await server.wait_closed()
+    return port
+
+
+async def test_two_api_replicas_and_two_workers_share_the_work(workspaces, site, tmp_path):  # noqa: F811
+    """Every process is separate. They have only the database and the evidence store in common."""
+    _, owners = workspaces
+    site.pages.update(PAGES)
+    async with get_admin_session() as db:
+        for org_id, _, env_id, _ in owners:
+            (await db.get(Organization, org_id)).credit_balance = 3
+            env = await db.get(Environment, env_id)
+            env.base_url, env.observe_read_paths = env.base_url.rsplit("/", 1)[0] + "/saas", ["/guide"]
+    log, ports = tmp_path / "decisions", [await free_port(), await free_port()]
+    apis = [await spawn("uvicorn", "backend.app.main:app", "--port", str(port), "--log-level", "warning", SERVICE_ROLE="api") for port in ports]
+    workers = [await spawn("backend.tests.worker_drill", str(log.with_name(f"decisions-{n}")), "0") for n in range(2)]
+    try:
+        async with asyncio.timeout(240), httpx.AsyncClient(trust_env=False, timeout=20) as web:
+            for port, process in zip(ports, apis, strict=True):
+                while True:
+                    assert process.returncode is None, (await process.communicate())[0].decode()[-3000:]
+                    with contextlib.suppress(httpx.TransportError):
+                        if (await web.get(f"http://127.0.0.1:{port}/livez")).is_success:
+                            break
+                    await asyncio.sleep(0.3)
+
+            async def order(owner, port):
+                body = {"environment_id": str(owner[2]), "agent_count": 3, "focus_areas": ["functional"]}
+                reply = await web.post(f"http://127.0.0.1:{port}/api/runs", headers=owner[3], json=body)
+                assert reply.status_code == 200, reply.text
+                return reply.json()["id"]
+
+            async def watch(run_id, owner, port):
+                """Follow a run through the replica that did not take the order. A stream ends each minute, so resume it as a browser does."""
+                seen, last = [], "0"
+                while True:
+                    async with web.stream("GET", f"http://127.0.0.1:{port}/api/runs/{run_id}/events",
+                                          headers={**owner[3], "Last-Event-ID": last}, timeout=90) as stream:
+                        assert stream.status_code == 200
+                        async for line in stream.aiter_lines():
+                            if line.startswith("id:"):
+                                last = line[3:].strip()
+                            if line.startswith("data:"):
+                                seen.append(json.loads(line[5:]))
+                                if seen[-1]["type"] == "completed":
+                                    return seen
+
+            runs = await asyncio.gather(*(order(owner, port) for owner, port in zip(owners, ports, strict=True)))
+            events = await asyncio.gather(*(watch(run, owner, port) for run, owner, port in zip(runs, owners, reversed(ports), strict=True)))
+            details = [(await web.get(f"http://127.0.0.1:{port}/api/runs/{run}", headers=owner[3])).json()
+                       for run, owner, port in zip(runs, owners, reversed(ports), strict=True)]
+            crossed = await web.get(f"http://127.0.0.1:{ports[0]}/api/runs/{runs[1]}", headers=owners[0][3])
+        assert crossed.status_code == 404
+        assert all(any(event.get("type") == "agent_step" for event in seen) for seen in events), events
+        for detail in details:
+            assert detail["status"] == "completed" and detail["manifest_verified"], detail["summary"]
+            assert sum(row["outcome_verified"] for row in detail["sessions"]) == 3 and detail["credits_settled"] == 3
+    finally:
+        for process in (*apis, *workers):
+            await end(process)
+    # Two workers, one run each, and no seat decided twice.
+    lines = [path.read_text().splitlines() for path in (log.with_name(f"decisions-{n}") for n in range(2))]
+    assert [sorted({int(line.split()[1]) for line in rows}) for rows in lines] == [[1, 2, 3], [1, 2, 3]]
+    async with get_admin_session() as db:
+        for (org_id, *_), run in zip(owners, runs, strict=True):
+            entries = (await db.scalars(select(CreditLedgerEntry).where(CreditLedgerEntry.run_id == uuid.UUID(run)))).all()
+            assert sorted((row.entry_type, row.delta) for row in entries) == [("reserve_run", -3), ("settle_run", 0)]
+            org = await db.get(Organization, org_id)
+            assert (org.credit_balance, org.reserved_credits) == (0, 0)
+
+
+async def test_a_small_container_pauses_new_browsers_and_ignores_file_cache(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(resources, "CGROUP", tmp_path)
+
+    def container(used, cache):
+        (tmp_path / "memory.max").write_text(str(1024 * resources.MIB))
+        (tmp_path / "memory.current").write_text(str((used + cache) * resources.MIB))
+        (tmp_path / "memory.stat").write_text(f"anon {used * resources.MIB}\ninactive_file {cache * resources.MIB}\n")
+
+    container(60, 960)
+    slots = resources.BrowserSlots(4)
+    await slots.acquire(wait_seconds=0)
+    container(600, 300)
+    with pytest.raises(resources.BrowserCapacityError):
+        await slots.acquire(wait_seconds=0.3)
+    assert slots.active == 1 and "waits for memory" in caplog.text
+    slots.release()
+    waiting = asyncio.create_task(slots.acquire(wait_seconds=5))
+    await asyncio.sleep(0.3)
+    assert not waiting.done()
+    container(60, 300)
+    await waiting
+    assert slots.active == 1

@@ -4,11 +4,11 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from fastapi import HTTPException
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.config import get_settings
-from backend.app.db.models import Subscription
+from backend.app.db.models import CreditLedgerEntry, Subscription
 
 
 @dataclass(frozen=True)
@@ -45,8 +45,16 @@ async def resolve_access(db: AsyncSession, org_id: UUID, *, now: datetime | None
         limit = plan.get("max_agents")
         if type(limit) is int and 1 <= limit <= 20:
             return Access(sub.plan_slug, limit, plan.get("allow_schedules") is True)
-    # Existing credits remain spendable subject to the base plan's per-run limit.
+    # Credits stay usable without a subscription. The size of a run follows what was paid for: a credit pack that was not
+    # refunded in full gives the limit that it was sold with, and otherwise the base plan counts.
     limit = plans["instant_audit"]["max_agents"]
+    undone = select(CreditLedgerEntry.reference_id).where(
+        CreditLedgerEntry.org_id == org_id, CreditLedgerEntry.entry_type == "revoke_refund_dispute")
+    pack = select(CreditLedgerEntry.id).where(
+        CreditLedgerEntry.org_id == org_id, CreditLedgerEntry.entry_type == "grant_topup",
+        func.replace(CreditLedgerEntry.reference_id, "whop_pay:", "whop_rev:").not_in(undone))
+    if await db.scalar(pack.limit(1)):
+        limit = max((plan.get("max_agents", 0) for plan in plans.values() if plan.get("billing_period") == "one_time"), default=limit)
     return Access("instant_audit", limit if type(limit) is int and 1 <= limit <= 20 else 0, False)
 
 

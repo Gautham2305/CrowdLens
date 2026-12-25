@@ -3,6 +3,7 @@
 from uuid import uuid4
 
 import pytest
+from backend.app.billing.entitlements import resolve_access
 from backend.app.billing.ledger import grant_credits, reconcile_whop_payment_receipt
 from backend.app.config import get_settings
 from backend.app.db.models import AuditLog, Organization
@@ -45,6 +46,10 @@ async def test_cumulative_partial_then_full_reversal(workspaces, monkeypatch):
     async with get_admin_session() as db:
         await grant_credits(db, org_id=org, delta=100, entry_type="grant_topup", reference_id="whop_pay:"+payment,
                             description="Synthetic local scenario")
+    async with get_tenant_session(org) as db:
+        # The pack is sold for runs with up to 20 personas, also without a subscription. It includes no schedule.
+        assert not (await resolve_access(db, org)).reason(20) and (await resolve_access(db, org)).reason(1, scheduled=True)
+        assert (await resolve_access(db, actors[1][0])).reason(20)
     for amount, expected in [(11, 93), (11, 93), (22, 83), (5, 83), (110, 3)]:
         async with get_admin_session() as db:
             event = {**receipt, "refunded_amount": amount}
@@ -53,6 +58,8 @@ async def test_cumulative_partial_then_full_reversal(workspaces, monkeypatch):
             await reconcile_whop_payment_receipt(db, receipt=event)
             account = await db.get(Organization, org)
             assert account.credit_balance == expected and not account.credit_debt
+        async with get_tenant_session(org) as db:
+            assert bool((await resolve_access(db, org)).reason(20)) is (amount == 110)
     async with get_admin_session() as db:
         with pytest.raises(ValueError):
             await reconcile_whop_payment_receipt(db, receipt={**receipt, "refunded_amount": 115})

@@ -50,6 +50,14 @@ def test_every_setting_in_the_documents_exists():
     assert not unknown
 
 
+def test_every_setting_that_is_offered_does_something():
+    code = "\n".join(path.read_text(encoding="utf-8").lower() for path in [
+        *(ROOT / "backend/app").rglob("*.py"), *(ROOT / "scripts").iterdir(), *(ROOT / "deploy").rglob("*"), *ROOT.glob("docker-compose*.yml"),
+        ROOT / "apps/web/next.config.ts"] if path.is_file())
+    offered = re.findall(r"^([A-Z][A-Z0-9_]+)=", (ROOT / ".env.example").read_text(encoding="utf-8"), re.M)
+    assert not [name for name in offered if not re.search(rf"\b{name.lower()}\b", code)]
+
+
 def test_the_graders_import_nothing_from_the_product():
     for name in ("scorer", "blind_v2", "live_trial"):
         assert "backend.app" not in (ROOT / f"backend/evals/{name}.py").read_text(encoding="utf-8")

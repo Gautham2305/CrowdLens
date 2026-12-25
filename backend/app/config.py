@@ -39,6 +39,7 @@ DEFAULT_WHOP_PLAN_MAP: dict[str, dict[str, Any]] = {
         "credits": 400,
         "billing_period": "monthly",
         "max_agents": 20,
+        "allow_schedules": True,
     },
     "agency_scale": {
         "whop_plan_id": "",
@@ -47,6 +48,7 @@ DEFAULT_WHOP_PLAN_MAP: dict[str, dict[str, Any]] = {
         "credits": 1000,
         "billing_period": "monthly",
         "max_agents": 20,
+        "allow_schedules": True,
     },
     "credit_pack_100": {
         "whop_plan_id": "",

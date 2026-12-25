@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 from collections import Counter, defaultdict
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import parse_qsl, urljoin, urlsplit
 
 import httpx
@@ -89,7 +89,7 @@ async def run_security_hygiene_engine(
     maps: list[str] = []
     unread: list[str] = []
 
-    def report(title: str, summary: str, cause: str, url: str, *, hint: str = "medium", **detail: Any) -> None:
+    def report(title: str, summary: str, cause: str, url: str, *, hint: Literal["critical", "high", "medium", "low", "info"] = "medium", **detail: Any) -> None:
         findings.append(CandidateFinding(
             category="security_hygiene", engine="security_hygiene", title=title, summary=summary, provenance="measured", severity_hint=hint, confidence=0.95,
             url=url, step_index=None, persona_id="detector:security_hygiene", persona_name="Passive Security Hygiene", device_name="http", modality="passive",

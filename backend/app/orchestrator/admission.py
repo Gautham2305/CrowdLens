@@ -89,8 +89,8 @@ async def admit_funded_run(
 
     # Serialize admission and ledger changes for this workspace. At READ COMMITTED a
     # concurrent retry checks the request only after the original transaction commits.
-    locked_org = await db.scalar(select(Organization.id).where(Organization.id == org_id).with_for_update())
-    if locked_org is None:
+    processing = await db.scalar(select(Organization.model_processing).where(Organization.id == org_id).with_for_update())
+    if processing is None:
         raise HTTPException(status_code=404, detail="Workspace not found")
     run_id = uuid.uuid4()
     fingerprint = None
@@ -116,6 +116,9 @@ async def admit_funded_run(
         raise HTTPException(403, "Environment no longer in token scope.")
     if coordination != "legacy" and env.mode != "observe":
         raise HTTPException(status_code=422, detail="Follow-up coordination requires Observe mode.")
+    if not processing:
+        raise HTTPException(status_code=409, detail="Model processing is off for this workspace, and personas cannot work without it. "
+                                                    "An owner can turn it on in Settings. No credits reserved.")
     settings = get_settings()
     await require_access(db, org_id, agent_count, scheduled=schedule_id is not None)
     # Existing admissions remain retrievable while the tenant queue is saturated.
@@ -187,12 +190,12 @@ async def release_run(db: AsyncSession, run: Run, *, status: str) -> None:
                 db, org_id=run.org_id, run_id=run.id, credits_reserved=run.credits_reserved, credits_consumed=0,
             )
     run.status = status
-    run.completed_at = datetime.now(UTC)
+    run.completed_at = finished = datetime.now(UTC)
     if interrupted:
-        await _recover_journey_checkpoints(db, run)
+        await _recover_journey_checkpoints(db, run, finished)
 
 
-async def _recover_journey_checkpoints(db: AsyncSession, run: Run) -> None:
+async def _recover_journey_checkpoints(db: AsyncSession, run: Run, finished: datetime) -> None:
     checkpoints = (await db.scalars(select(Artifact).where(
         Artifact.org_id == run.org_id, Artifact.run_id == run.id,
         Artifact.kind.in_(("journey_checkpoint_json", "discovery_failure_json")),
@@ -221,7 +224,7 @@ async def _recover_journey_checkpoints(db: AsyncSession, run: Run) -> None:
                         "unavailable_checkpoints": sum(artifact.kind == "journey_checkpoint_json" for artifact in checkpoints)
                         - sum(artifact["kind"] == "journey_checkpoint_json" for artifact in verified)}
     if verified and not run.manifest_signature:
-        manifest = {"run_id": str(run.id), "org_id": str(run.org_id), "completed_at": run.completed_at.isoformat(),
+        manifest = {"run_id": str(run.id), "org_id": str(run.org_id), "completed_at": finished.isoformat(),
                     "partial": True, "artifacts": verified}
         run.manifest_json = manifest
         run.manifest_signature = sign_run_manifest(manifest)

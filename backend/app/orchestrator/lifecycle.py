@@ -11,9 +11,9 @@ import logging
 import time
 import uuid
 from datetime import timedelta
-from typing import Any
+from typing import Any, cast
 
-from sqlalchemy import select, text
+from sqlalchemy import CursorResult, select, text
 
 from backend.app.billing.whop import WhopBillingProvider
 from backend.app.config import get_settings
@@ -183,7 +183,7 @@ async def _erase(org_id: uuid.UUID, store: EvidenceStore) -> None:
         counts = {"files": files}
         for table in WORKSPACE_TABLES:
             result = await db.execute(text(f"DELETE FROM public.{table} WHERE org_id = :org"), {"org": org_id})  # noqa: S608 - fixed names
-            counts[table] = result.rowcount
+            counts[table] = cast(CursorResult[Any], result).rowcount
         await db.execute(text("DELETE FROM public.durable_jobs WHERE org_id = :org"), {"org": org_id})
         await db.execute(text("UPDATE public.audit_logs SET details_json = '{}'::jsonb WHERE org_id = :org"), {"org": org_id})
         # A person who belongs to another workspace keeps that account.

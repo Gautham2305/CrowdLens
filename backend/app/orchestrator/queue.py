@@ -11,16 +11,16 @@ import uuid
 from collections.abc import Callable, Coroutine
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from asyncpg import PostgresConnectionError
-from sqlalchemy import and_, case, func, or_, select, update
+from sqlalchemy import CursorResult, and_, case, func, or_, select, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from backend.app.db.models import DurableJob, Organization, Run, ScheduledRun
-from backend.app.db.session import get_admin_session, get_tenant_session
+from backend.app.db.session import database_now, get_admin_session, get_tenant_session
 from backend.app.orchestrator.admission import lock_job_run, release_run
 from backend.app.orchestrator.lease_guard import LeaseGuard
 from backend.app.orchestrator.recovery import KEY as UNITS_KEY
@@ -32,8 +32,8 @@ _CRON_ALIASES = {
 }
 _LOG = logging.getLogger(__name__)
 _IDLE_RETRY_SECONDS = 8.0
-_MONTHS = dict(zip("jan feb mar apr may jun jul aug sep oct nov dec".split(), range(1, 13), strict=True))
-_WEEKDAYS = dict(zip("sun mon tue wed thu fri sat".split(), range(7), strict=True))
+_MONTHS: dict[str, int] = dict(zip("jan feb mar apr may jun jul aug sep oct nov dec".split(), range(1, 13), strict=True))
+_WEEKDAYS: dict[str, int] = dict(zip("sun mon tue wed thu fri sat".split(), range(7), strict=True))
 
 
 def _cron_field(value: str, low: int, high: int, labels: dict[str, int] | None = None) -> set[int]:
@@ -139,7 +139,7 @@ class DurableJobQueue:
             # still avoids racing finalization and cancellation of individual jobs.
             if not await db.scalar(select(func.pg_try_advisory_xact_lock(1129074261, 1))):
                 return None
-            now = await db.scalar(select(func.clock_timestamp()))
+            now = await database_now(db)
             expired = (await db.scalars(select(DurableJob).where(
                 DurableJob.status == "running", DurableJob.lease_expires_at < now,
                 DurableJob.attempts >= DurableJob.max_attempts,
@@ -193,7 +193,7 @@ class DurableJobQueue:
 
     async def heartbeat_job(self, job_id: uuid.UUID, attempt: int) -> None:
         async with get_admin_session() as db:
-            now = await db.scalar(select(func.clock_timestamp()))
+            now = await database_now(db)
             result = await db.execute(
                 update(DurableJob)
                 .where(DurableJob.id == job_id, DurableJob.locked_by == self.worker_id,
@@ -205,7 +205,7 @@ class DurableJobQueue:
                 )
             )
 
-            if result.rowcount != 1:
+            if cast(CursorResult[Any], result).rowcount != 1:
                 raise RuntimeError("Worker lease lost.")
 
     async def complete_job(self, job_id: uuid.UUID, attempt: int | None = None) -> None:

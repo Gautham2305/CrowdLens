@@ -41,7 +41,7 @@ async def report() -> dict[str, Any]:
             damaged.append(key)
     result["artifacts_missing_or_changed"] = damaged[:50]
     result["manifests"] = len(signed)
-    result["manifests_invalid"] = [str(run) for run, manifest, signature in signed
+    result["manifests_invalid"] = [str(run) for run, manifest, signature in signed if manifest and signature
                                    if not (await asyncio.to_thread(verify_run_manifest, manifest, signature, store))[0]][:50]
     result["ok"] = not (result["ledger_differences"] or damaged or result["manifests_invalid"])
     return result

@@ -123,10 +123,10 @@ class ProductionInterpretation(QualityInterpretation):
         normalized = []
         for item in value:
             if isinstance(item, dict):
-                item = item.copy()
+                item = dict[str, Any](item)
                 for name, limit in (("role", 44), ("motivation", 120)):
-                    if isinstance(item.get(name), str):
-                        item[name] = item[name].strip()[:limit]
+                    if isinstance(words := item.get(name), str):
+                        item[name] = words.strip()[:limit]
             normalized.append(item)
         return normalized
 
@@ -228,8 +228,10 @@ def destination_heading(source: list[str], target: list[str], label: str) -> str
 def observed_objectives(states: list[dict], edges: list[dict], operators: list[Operator] | None = None) -> list[ObservedObjective]:
     by_id = {s["state_signature"]: s for s in states}
     objectives: dict[str, ObservedObjective] = {}
-    entry = next(iter(by_id), None)
-    reachable = {entry}
+    if not by_id:
+        return []
+    entry: str = next(iter(by_id))
+    reachable: set[str] = {entry}
     for _ in states:
         expanded = reachable | {e["to"] for e in edges if e["from"] in reachable and e["to"] in by_id}
         if expanded == reachable:
@@ -261,18 +263,17 @@ def observed_objectives(states: list[dict], edges: list[dict], operators: list[O
     for objective in sorted(objectives.values(), key=lambda o: not by_id[o.destination_state].get("fragment_heading")):
         distinct.setdefault(objective.destination_state, objective)
     objectives = {objective.id: objective for objective in list(distinct.values())[:24]}
-    if entry is not None:
-        state = by_id[entry]
-        headings = [normalize_visible_text(heading) for heading in state["headings"]]
-        for name in state.get("content_sections", []):
-            normalized = normalize_visible_text(name)
-            if not 1 <= len(name) <= 100 or headings.count(normalized) != 1:
-                continue
-            objective_id = "objective-" + hashlib.sha256(f"{entry}:section:{normalized}".encode()).hexdigest()[:12]
-            objectives[objective_id] = ObservedObjective(
-                id=objective_id, label=name, kind="navigation", source_state=entry, destination_state=entry,
-                starts_with_heading=next(iter(state["headings"]), None), section_heading=name, interaction="reading",
-            )
+    state = by_id[entry]
+    headings = [normalize_visible_text(heading) for heading in state["headings"]]
+    for name in state.get("content_sections", []):
+        normalized = normalize_visible_text(name)
+        if not 1 <= len(name) <= 100 or headings.count(normalized) != 1:
+            continue
+        objective_id = "objective-" + hashlib.sha256(f"{entry}:section:{normalized}".encode()).hexdigest()[:12]
+        objectives[objective_id] = ObservedObjective(
+            id=objective_id, label=name, kind="navigation", source_state=entry, destination_state=entry,
+            starts_with_heading=next(iter(state["headings"]), None), section_heading=name, interaction="reading",
+        )
     for state in states:
         signature = state["state_signature"]
         panel = state.get("panel_witness")
@@ -287,7 +288,7 @@ def observed_objectives(states: list[dict], edges: list[dict], operators: list[O
         )
     panels = {(urldefrag(by_id[o.destination_state]["url"]).url, normalize_visible_text(o.label))
               for o in objectives.values() if o.panel_witness}
-    entry_headings = list(by_id[entry].get("stable_headings", by_id[entry]["headings"])) if entry else []
+    entry_headings = list(by_id[entry].get("stable_headings", by_id[entry]["headings"]))
     for operator in operators or []:
         last = operator.steps[-1]
         if operator.source_state not in reachable or (
@@ -428,12 +429,13 @@ async def build_intelligence(
                        authentication_boundary=result.authentication_boundary, visual_map="entry" if layout_png else None)
     if persona_slots is not None:
         payload["persona_slots"] = persona_slots
+        schema: type[BaseModel]
         schema, prompt, output = ProductionMasterResponse, PRODUCTION_MASTER_PROMPT, MASTER_OUTPUT_LIMIT
     elif quality_first:
         schema, prompt, output = QualityInterpretation, QUALITY_MASTER_PROMPT, 2000
     else:
         schema, prompt, output = ApplicationInterpretation, MASTER_SYSTEM_PROMPT, 1600
-    request_options = {"image_png": layout_png} if layout_png is not None else {}
+    request_options: dict[str, Any] = {"image_png": layout_png} if layout_png is not None else {}
     if persona_slots is not None:
         request_options["schema_override"] = production_master_schema(
             persona_slots, list(objective.id for objective in objectives), [item["id"] for item in payload["states"]],
@@ -474,6 +476,7 @@ async def build_intelligence(
             result.advisory_status = "rejected"
             result.advisory_failure = {"code": "invalid_advisory_metadata"}
             return result
+    assert isinstance(interpretation, ApplicationInterpretation)
     ranked = interpretation.ranked_objective_ids
     if not set(interpretation.source_states) <= state_ids or not set(ranked) <= objective_order.keys() or len(ranked) != len(set(ranked)):
         result.advisory_status = "rejected"

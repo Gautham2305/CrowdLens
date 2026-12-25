@@ -11,11 +11,12 @@ import itertools
 import math
 import uuid
 from collections import Counter
+from collections.abc import Mapping
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from backend.app.agent.objectives import ObjectiveCondition, ObjectiveContract
+from backend.app.agent.objectives import Feasibility, ObjectiveCondition, ObjectiveContract
 from backend.app.appintel.explorer import AppBrief, DiscoveryResult, InferredWorkflow
 from backend.app.appintel.intelligence import ApplicationIntelligence, ObservedObjective
 from backend.app.llm.gateway import LLMGateway
@@ -138,7 +139,7 @@ MODALITY_DEVICES = {
 }
 
 
-def _trait_pairs(item: dict[str, Any]) -> list[tuple]:
+def _trait_pairs(item: Mapping[Any, Any]) -> list[tuple]:
     return [((a, item[a]), (b, item[b])) for a, b in itertools.combinations(TRAITS, 2)]
 
 
@@ -359,7 +360,7 @@ def _focus(profile: BehavioralProfile) -> str:
     return "Look for the most direct advertised option, then consider an alternative if it stops making progress."
 
 
-def objective_stage(objective: ObservedObjective, states: dict) -> tuple[str, list[dict[str, str]], str]:
+def objective_stage(objective: ObservedObjective, states: dict) -> tuple[str, list[dict[str, Any]], Feasibility]:
     """State one outcome in a visitor's words, with the evidence that proves it and how discovery witnessed it."""
     destination = states[objective.destination_state]
     here = {"type": "url_exact", "value": destination["url"]}
@@ -395,7 +396,8 @@ def _apply_objectives(persona: GeneratedPersona, objectives: list[ObservedObject
     source = states[objective.source_state]
     profile, focus = persona.behavioral_profile, _focus(persona.behavioral_profile)
     goals: list[str] = []
-    stages: list[list[dict[str, str]]] = []
+    stages: list[list[dict[str, Any]]] = []
+    feasibility: Feasibility = "observed_surface"
     if states.get(objective.destination_state):
         for item in objectives:
             goal, rules, feasibility = objective_stage(item, states)

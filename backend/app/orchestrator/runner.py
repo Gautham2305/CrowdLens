@@ -11,7 +11,7 @@ import uuid
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlparse, urlsplit
 
 from playwright.async_api import Error as BrowserError
@@ -386,7 +386,7 @@ async def execute_full_run(
         eligible = False
     if not resumed:
         async with get_tenant_session(org_id) as db:
-            if eligible:
+            if eligible and lease:
                 units = ObserveUnits(scope=scope, discovery=discovery, personas=personas)
                 await lease.save(db, units)
             for ci in coverage_items:
@@ -596,7 +596,7 @@ async def execute_full_run(
                     )
                 )
 
-            if units:
+            if units and lease:
                 # Never store raw screenshots, tracing paths or HAR data inside queue metadata.
                 units.outcomes.append(replace(o, trace_path=None, har_path=None, video_path=None,
                     steps=[replace(st, screenshot_png=None, som_screenshot_png=None) for st in o.steps],
@@ -613,7 +613,7 @@ async def execute_full_run(
     async def run_in_slot(index: int, persona: Any) -> AgentSessionOutcome:
         async with agent_slots:
             session_id = str(uuid.uuid4())
-            if units:
+            if units and lease:
                 if index < len(units.outcomes):
                     return units.outcomes[index]
                 if not units.begin_seat(index, persona.id, session_id):
@@ -690,7 +690,7 @@ async def execute_full_run(
         return found
 
     async def saved_unit(engine: str, operation):
-        if not units:
+        if not units or not lease:
             return await bounded_check(engine, operation)
         if engine in units.specialists:
             saved = units.specialists[engine]
@@ -760,7 +760,7 @@ async def execute_full_run(
 
         responsive_findings, viewport_results = await measured_unit("responsive", responsive_probe)
         responsive_urls = set(viewport_results.get("urls", []))
-        responsive_limits = viewport_results.get("limits", [])
+        responsive_limits = cast(list[dict[str, Any]], viewport_results.get("limits") or [])
         all_candidates.extend(responsive_findings)
 
     xbr_meta: dict[str, Any] = {}

@@ -60,7 +60,7 @@ async def inspect(base: str, variant: str, name: str, entry_path: str, paths: li
     model = found.app_model
     states = list({row["url"]: row for row in [*model["states"], *({"url": f"{base}{path}?defects={variant}"} for path in paths)]}.values())
     recipes = recipe_states(model.get("operators") or [])
-    common = {"run_id": run, "entry_url": entry}
+    common: dict[str, Any] = {"run_id": run, "entry_url": entry}
     policy = PolicyContext("observe", {host}, set(), False, False)
     findings = await run_functional_engine(**common, discovered_states=states, agent_outcomes=[], mode="observe", policy=policy, recipes=recipes)
     limits: dict[str, Any] = {"states": len(states), "recipes": len(recipes)}

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Literal, cast
 
 from backend.app.evidence.verifier import read_verdict
 
+Provenance = Literal["measured", "reproduced", "observed", "synthetic_behavioral", "human_validated"]
 VERIFICATION_KEY = "independent_browser_verification"
 
 
@@ -61,7 +62,7 @@ def evidence_status(provenance: str, category: str, metrics: dict[str, Any], ref
     return "measurement" if provenance == "measured" else "needs_review"
 
 
-def published_provenance(provenance: str, category: str, metrics: dict[str, Any], refs: list | None = None) -> str:
+def published_provenance(provenance: Provenance, category: str, metrics: dict[str, Any], refs: list | None = None) -> Provenance:
     if provenance in {"reproduced", "human_validated"} and evidence_status(provenance, category, metrics, refs) == "needs_review":
         return "observed"
     return provenance
@@ -98,7 +99,7 @@ def publication_v2(provenance: str, category: str, metrics: dict[str, Any], refs
         disposition = "testing_limitation"
     return {"contract_version": 2, "disposition": disposition, "replay_status": replay,
             "independent_verification": "not_attempted", "evidence_status": status,
-            "provenance": published_provenance(provenance, category, metrics, refs),
+            "provenance": published_provenance(cast(Provenance, provenance), category, metrics, refs),
             "evidence_refs": refs, "confidence": None, "severity": "unrated", "severity_breakdown": {}}
 
 

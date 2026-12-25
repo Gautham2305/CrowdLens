@@ -15,7 +15,7 @@ from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.auth.capabilities import record, require_capability
-from backend.app.auth.service import AuthContext, get_current_auth, get_tenant_db_for_auth
+from backend.app.auth.service import TENANT_DB, AuthContext, get_current_auth
 from backend.app.billing.entitlements import require_access
 from backend.app.db.models import (
     CredentialSet,
@@ -110,7 +110,8 @@ class WebhookCreateRequest(BaseModel):
 
 
 class OrgSettingsUpdate(BaseModel):
-    retention_days: int = Field(ge=7, le=365)
+    retention_days: int | None = Field(default=None, ge=7, le=365)
+    model_processing: bool | None = None
 
 
 async def _effective_access(db: AsyncSession, env: Environment) -> dict[str, Any]:
@@ -132,7 +133,7 @@ async def _retire_grants(db: AsyncSession, env: Environment) -> None:
 @router.get("/projects")
 async def list_projects(
     auth: AuthContext = Depends(get_current_auth),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    db: AsyncSession = TENANT_DB,
 ) -> list[dict[str, Any]]:
     projs = (await db.execute(select(Project).order_by(Project.created_at.desc()))).scalars().all()
     envs = (await db.execute(select(Environment))).scalars().all()
@@ -164,7 +165,7 @@ async def list_projects(
 async def create_project(
     body: ProjectCreate,
     auth: AuthContext = Depends(require_capability("project.manage")),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    db: AsyncSession = TENANT_DB,
 ) -> dict[str, Any]:
     try:
         await asyncio.to_thread(validate_and_pin_url, body.primary_url)
@@ -203,7 +204,7 @@ async def create_project(
 async def get_project(
     project_id: uuid.UUID,
     auth: AuthContext = Depends(get_current_auth),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    db: AsyncSession = TENANT_DB,
 ) -> dict[str, Any]:
     proj = (await db.execute(select(Project).where(Project.id == project_id))).scalar_one_or_none()
     if not proj:
@@ -235,7 +236,7 @@ async def create_environment(
     project_id: uuid.UUID,
     body: EnvironmentCreate,
     auth: AuthContext = Depends(require_capability("project.manage")),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    db: AsyncSession = TENANT_DB,
 ) -> dict[str, Any]:
     proj = (await db.execute(select(Project).where(Project.id == project_id))).scalar_one_or_none()
     if not proj:
@@ -276,7 +277,7 @@ async def _verified_environment(db: AsyncSession, env_id: uuid.UUID) -> Environm
 async def set_observe_scope(
     env_id: uuid.UUID, body: ObserveScopeUpdate,
     auth: AuthContext = Depends(require_capability("environment.scope")),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    db: AsyncSession = TENANT_DB,
 ) -> dict[str, Any]:
     from backend.app.browser.capabilities import read_scope
     env = await _verified_environment(db, env_id)
@@ -294,7 +295,7 @@ async def set_observe_scope(
 @router.post("/environments/{env_id}/scope/preview")
 async def preview_observe_scope(
     env_id: uuid.UUID, auth: AuthContext = Depends(require_capability("project.manage")),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    db: AsyncSession = TENANT_DB,
 ) -> dict[str, Any]:
     from backend.app.verification.scope_preview import preview_scope
     env = await _verified_environment(db, env_id)
@@ -309,7 +310,7 @@ async def init_domain_verification(
     env_id: uuid.UUID,
     body: VerifyInitRequest,
     auth: AuthContext = Depends(require_capability("environment.verify")),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    db: AsyncSession = TENANT_DB,
 ) -> dict[str, Any]:
     env = (await db.execute(select(Environment).where(Environment.id == env_id))).scalar_one_or_none()
     if not env:
@@ -341,7 +342,7 @@ async def check_domain_verification(
     env_id: uuid.UUID,
     verification_id: uuid.UUID,
     auth: AuthContext = Depends(require_capability("environment.verify")),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    db: AsyncSession = TENANT_DB,
 ) -> dict[str, Any]:
     env = await db.get(Environment, env_id, with_for_update=True)
     ver = (
@@ -383,7 +384,7 @@ async def check_domain_verification(
 @router.delete("/environments/{env_id}/verification")
 async def revoke_verification(
     env_id: uuid.UUID, auth: AuthContext = Depends(require_capability("environment.verify")),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    db: AsyncSession = TENANT_DB,
 ) -> dict[str, bool]:
     env = await db.get(Environment, env_id, with_for_update=True)
     if not env or env.org_id != auth.org.id:
@@ -404,7 +405,7 @@ async def attest_sandbox_environment(
     env_id: uuid.UUID,
     body: SandboxAttestRequest,
     auth: AuthContext = Depends(require_capability("environment.attest")),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    db: AsyncSession = TENANT_DB,
 ) -> dict[str, Any]:
     env = await db.get(Environment, env_id, with_for_update=True)
     if not env:
@@ -427,7 +428,7 @@ async def create_load_authorization(
     env_id: uuid.UUID,
     body: LoadAuthCreateRequest,
     auth: AuthContext = Depends(require_capability("load.authorize")),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    db: AsyncSession = TENANT_DB,
 ) -> dict[str, Any]:
     env = (await db.execute(select(Environment).where(Environment.id == env_id))).scalar_one_or_none()
     if not env:
@@ -477,7 +478,7 @@ async def create_load_authorization(
 async def list_credentials(
     env_id: uuid.UUID,
     auth: AuthContext = Depends(get_current_auth),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    db: AsyncSession = TENANT_DB,
 ) -> list[dict[str, Any]]:
     rows = (
         await db.execute(select(CredentialSet).where(CredentialSet.environment_id == env_id))
@@ -500,7 +501,7 @@ async def create_credential(
     env_id: uuid.UUID,
     body: CredentialCreateRequest,
     auth: AuthContext = Depends(require_capability("credential.manage")),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    db: AsyncSession = TENANT_DB,
 ) -> dict[str, Any]:
     env = (await db.execute(select(Environment).where(Environment.id == env_id))).scalar_one_or_none()
     if not env:
@@ -528,7 +529,7 @@ async def delete_credential(
     env_id: uuid.UUID,
     cred_id: uuid.UUID,
     auth: AuthContext = Depends(require_capability("credential.manage")),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    db: AsyncSession = TENANT_DB,
 ) -> dict[str, bool]:
     await db.execute(
         delete(CredentialSet).where(CredentialSet.id == cred_id, CredentialSet.environment_id == env_id)
@@ -540,7 +541,7 @@ async def delete_credential(
 async def list_schedules(
     project_id: uuid.UUID,
     auth: AuthContext = Depends(get_current_auth),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    db: AsyncSession = TENANT_DB,
 ) -> list[dict[str, Any]]:
     rows = (await db.execute(select(ScheduledRun).where(ScheduledRun.project_id == project_id))).scalars().all()
     return [
@@ -561,7 +562,7 @@ async def create_schedule(
     project_id: uuid.UUID,
     body: ScheduleCreateRequest,
     auth: AuthContext = Depends(require_capability("schedule.manage")),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    db: AsyncSession = TENANT_DB,
 ) -> dict[str, Any]:
     await get_run_environment(db, org_id=auth.org.id, environment_id=body.environment_id, project_id=project_id)
     await require_access(db, auth.org.id, body.agent_count, scheduled=True)
@@ -585,7 +586,7 @@ async def create_schedule(
 @router.delete("/projects/{project_id}/schedules/{schedule_id}")
 async def disable_schedule(
     project_id: uuid.UUID, schedule_id: uuid.UUID, auth: AuthContext = Depends(require_capability("schedule.manage")),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    db: AsyncSession = TENANT_DB,
 ) -> dict[str, bool]:
     schedule = await db.get(ScheduledRun, schedule_id, with_for_update=True)
     if not schedule or schedule.org_id != auth.org.id or schedule.project_id != project_id:
@@ -598,7 +599,7 @@ async def disable_schedule(
 async def list_webhooks(
     project_id: uuid.UUID,
     auth: AuthContext = Depends(get_current_auth),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    db: AsyncSession = TENANT_DB,
 ) -> list[dict[str, Any]]:
     rows = (await db.execute(select(OutboundWebhook).where(OutboundWebhook.project_id == project_id))).scalars().all()
     return [{"id": str(w.id), "url": w.url, "events": w.events, "enabled": w.enabled} for w in rows]
@@ -609,7 +610,7 @@ async def create_webhook(
     project_id: uuid.UUID,
     body: WebhookCreateRequest,
     auth: AuthContext = Depends(require_capability("webhook.manage")),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    db: AsyncSession = TENANT_DB,
 ) -> dict[str, Any]:
     project = await db.get(Project, project_id)
     if project is None or project.org_id != auth.org.id:
@@ -620,8 +621,9 @@ async def create_webhook(
         await asyncio.to_thread(validate_and_pin_url, body.url)
     except SSRFBlockedError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if await db.scalar(select(func.count()).select_from(OutboundWebhook).where(
-            OutboundWebhook.project_id == project_id, OutboundWebhook.enabled.is_(True))) >= 5:
+    active = await db.scalar(select(func.count()).select_from(OutboundWebhook).where(
+        OutboundWebhook.project_id == project_id, OutboundWebhook.enabled.is_(True)))
+    if (active or 0) >= 5:
         raise HTTPException(status_code=409, detail="A project can have five active webhooks.")
     secret = new_secret()
     wh = OutboundWebhook(
@@ -640,7 +642,7 @@ async def create_webhook(
 @router.post("/projects/{project_id}/webhooks/{hook_id}/rotate")
 async def rotate_webhook_secret(
     project_id: uuid.UUID, hook_id: uuid.UUID, auth: AuthContext = Depends(require_capability("webhook.manage")),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    db: AsyncSession = TENANT_DB,
 ) -> dict[str, str]:
     hook = await _webhook(db, auth, project_id, hook_id)
     if not hook.enabled:
@@ -653,7 +655,7 @@ async def rotate_webhook_secret(
 @router.get("/projects/{project_id}/webhooks/{hook_id}/deliveries")
 async def list_webhook_deliveries(
     project_id: uuid.UUID, hook_id: uuid.UUID, auth: AuthContext = Depends(require_capability("project.manage")),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    db: AsyncSession = TENANT_DB,
 ) -> list[dict[str, Any]]:
     await _webhook(db, auth, project_id, hook_id)
     rows = await db.execute(text("""
@@ -674,7 +676,7 @@ async def _webhook(db: AsyncSession, auth: AuthContext, project_id: uuid.UUID, h
 @router.delete("/projects/{project_id}/webhooks/{hook_id}")
 async def revoke_webhook(
     project_id: uuid.UUID, hook_id: uuid.UUID, auth: AuthContext = Depends(require_capability("webhook.manage")),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    db: AsyncSession = TENANT_DB,
 ) -> dict[str, bool]:
     (await _webhook(db, auth, project_id, hook_id)).enabled = False
     return {"revoked": True}
@@ -684,8 +686,10 @@ async def revoke_webhook(
 async def update_org_settings(
     body: OrgSettingsUpdate,
     auth: AuthContext = Depends(require_capability("workspace.settings")),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
-) -> dict[str, int]:
-    org = (await db.execute(select(Organization).where(Organization.id == auth.org.id))).scalar_one()
-    org.retention_days = body.retention_days
-    return {"retention_days": body.retention_days}
+    db: AsyncSession = TENANT_DB,
+) -> dict[str, Any]:
+    """Change only what the request names. Turning model processing off stops the next model request, even in a run that is under way."""
+    org = (await db.execute(select(Organization).where(Organization.id == auth.org.id).with_for_update())).scalar_one()
+    for name, value in body.model_dump(exclude_none=True).items():
+        setattr(org, name, value)
+    return {"retention_days": org.retention_days, "model_processing": org.model_processing}

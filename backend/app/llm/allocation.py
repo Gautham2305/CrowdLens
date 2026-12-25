@@ -95,9 +95,9 @@ async def workspace_cap(db: AsyncSession, org_id: uuid.UUID, configured: int, pe
     org = await db.get(Organization, org_id)
     if org is None or per_credit <= 0:
         return configured
-    used = await db.scalar(select(func.coalesce(func.sum(Run.credits_settled), 0)).where(
+    used = await db.scalar(select(func.sum(Run.credits_settled)).where(
         Run.org_id == org_id, Run.completed_at >= month_start(datetime.now(UTC))))
-    return max(configured, (max(org.credit_balance, 0) + org.reserved_credits + int(used)) * per_credit)
+    return max(configured, (max(org.credit_balance, 0) + org.reserved_credits + int(used or 0)) * per_credit)
 
 
 async def commitments(db: AsyncSession, org_id: uuid.UUID, since: datetime) -> tuple[int, int]:

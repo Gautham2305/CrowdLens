@@ -50,7 +50,7 @@ from backend.app.perception.serializer import (
 from backend.app.personas.generator import GeneratedPersona
 from backend.app.security.http_client import http_origin
 from backend.app.security.policy_gate import EnvironmentMode, PolicyContext, ProposedAction, evaluate_action
-from backend.app.security.redactor import redact_evidence_url, redact_text
+from backend.app.security.redactor import observed_secrets, redact_evidence_url, redact_text
 from backend.app.security.ssrf import is_proving_ground_allowed
 
 
@@ -579,7 +579,7 @@ def fragment_objective(postconditions: list[dict[str, str]], url: str) -> tuple[
     return None, None
 
 
-async def run_persona_session(
+async def run_persona_session(  # pyright: ignore[reportGeneralTypeIssues] - the checker gives up on its size
     *,
     run_id: str,
     org_id: str,
@@ -1237,6 +1237,7 @@ async def run_persona_session(
                     await page.wait_for_timeout(350)
                 elif proposal.action_type == "type" and target_el:
                     loc = page.locator(target_el.css).first if target_el.css else page.get_by_role("textbox").first
+                    observed_secrets().typed.add(" ".join(exec_value.split()))
                     await loc.fill(exec_value, timeout=5000)
                     mutation_completed = True
                 elif proposal.action_type == "select" and target_el:

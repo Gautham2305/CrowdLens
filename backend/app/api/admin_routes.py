@@ -197,7 +197,7 @@ async def admin_overview(_admin: AuthContext = Depends(require_admin)) -> dict[s
         recent_runs = (
             await db.execute(select(Run).order_by(Run.created_at.desc()).limit(25))
         ).scalars().all()
-        economics = await recent_costs(db, recent_runs)
+        economics = await recent_costs(db, list(recent_runs))
 
     return {
         "metrics": {

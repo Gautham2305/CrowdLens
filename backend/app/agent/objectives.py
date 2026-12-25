@@ -12,6 +12,8 @@ from backend.app.security.ssrf import destination_in_scope
 Modality = Literal["pointer", "touch", "keyboard_only", "ax_tree_probe"]
 MODALITIES: tuple[Modality, ...] = ("pointer", "touch", "keyboard_only", "ax_tree_probe")
 
+Feasibility = Literal["witnessed_link", "witnessed_control", "witnessed_section", "witnessed_operator", "observed_surface", "independently_specified"]
+
 
 class ObjectiveCondition(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
@@ -47,7 +49,7 @@ class ObjectiveContract(BaseModel):
     goal: str = Field(min_length=5, max_length=900)
     start_url: str = Field(min_length=1, max_length=2048)
     kind: Literal["journey", "exploration"]
-    feasibility: Literal["witnessed_link", "witnessed_control", "witnessed_section", "witnessed_operator", "observed_surface", "independently_specified"]
+    feasibility: Feasibility
     complexity: Literal["simple", "moderate", "complex"] | None = None
     start_conditions: tuple[ObjectiveCondition, ...] = Field(default=(), max_length=4)
     completion: tuple[ObjectiveCondition, ...] = Field(default=(), max_length=4)

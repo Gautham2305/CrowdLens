@@ -17,12 +17,12 @@ from backend.app.auth.challenges import CHALLENGE_AGE_SECONDS, consume_oauth_cha
 from backend.app.auth.service import (
     OAUTH_STATE_COOKIE,
     SESSION_COOKIE_NAME,
+    TENANT_DB,
     AuthContext,
     build_google_authorize_url,
     exchange_google_code,
     generate_pkce_pair,
     get_current_auth,
-    get_tenant_db_for_auth,
     hash_session_token,
     revoke_session,
     set_session_cookie,
@@ -248,6 +248,7 @@ async def get_me(auth: AuthContext = Depends(get_current_auth)) -> dict[str, obj
             "credit_debt": auth.org.credit_debt,
             "reserved_credits": auth.org.reserved_credits,
             "retention_days": auth.org.retention_days,
+            "model_processing": auth.org.model_processing,
         },
         "membership_role": auth.role,
     }
@@ -304,7 +305,7 @@ async def delete_account(
     body: CloseWorkspaceRequest,
     response: Response,
     auth: AuthContext = Depends(require_capability("workspace.delete")),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    db: AsyncSession = TENANT_DB,
 ) -> dict[str, object]:
     """Close the workspace now. Cancellation at the provider and erasure continue in the background."""
     if body.confirm_name.strip() != auth.org.name.strip():

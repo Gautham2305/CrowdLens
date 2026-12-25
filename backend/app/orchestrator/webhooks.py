@@ -10,10 +10,10 @@ import secrets
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 import httpx
-from sqlalchemy import select, text
+from sqlalchemy import CursorResult, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.db.models import OutboundWebhook
@@ -63,7 +63,7 @@ async def queue_event(db: AsyncSession, *, org_id: uuid.UUID, project_id: uuid.U
             INSERT INTO public.webhook_deliveries(org_id, webhook_id, event, dedupe_key, payload)
             VALUES (:org, :hook, :event, :key, CAST(:payload AS jsonb)) ON CONFLICT (webhook_id, dedupe_key) DO NOTHING
         """), {"org": org_id, "hook": hook.id, "event": event, "key": f"{event}:{subject}", "payload": json.dumps(payload)})
-        queued += result.rowcount
+        queued += cast(CursorResult[Any], result).rowcount
     return queued
 
 

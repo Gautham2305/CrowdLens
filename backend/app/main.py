@@ -15,7 +15,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
-from sqlalchemy import func, select, text
+from sqlalchemy import select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from backend.app.api.admin_routes import router as admin_router
@@ -29,7 +29,13 @@ from backend.app.billing.entitlements import require_access
 from backend.app.browser.pool import get_browser_pool
 from backend.app.config import get_settings
 from backend.app.db.models import DurableJob, ScheduledRun
-from backend.app.db.session import UnsafeDatabaseRole, get_app_engine, get_service_session, get_tenant_session
+from backend.app.db.session import (
+    UnsafeDatabaseRole,
+    database_now,
+    get_app_engine,
+    get_service_session,
+    get_tenant_session,
+)
 from backend.app.evidence.store import evidence_store
 from backend.app.inbox.service import get_inbox_service
 from backend.app.orchestrator import interviews
@@ -65,7 +71,7 @@ async def _handle_execute_run(job: DurableJob) -> None:
             current is None or current.job_type != "execute_run" or current.status != "running"
             or current.locked_by != job.locked_by or not current.locked_by or current.attempts != job.attempts
             or current.org_id != job.org_id or current.run_id != job.run_id
-            or current.lease_expires_at is None or current.lease_expires_at <= await db.scalar(select(func.clock_timestamp()))
+            or current.lease_expires_at is None or current.lease_expires_at <= await database_now(db)
         ):
             return
         run = await lock_job_run(db, current)
@@ -124,7 +130,7 @@ async def _handle_scheduled_trigger(job: DurableJob) -> None:
             current is None or current.job_type != "trigger_scheduled_run" or current.status != "running"
             or not current.locked_by or current.locked_by != job.locked_by or current.attempts != job.attempts
             or current.org_id != job.org_id or current.payload_json.get("scheduled_run_id") != str(sched_id)
-            or current.lease_expires_at is None or current.lease_expires_at <= await db.scalar(select(func.clock_timestamp()))
+            or current.lease_expires_at is None or current.lease_expires_at <= await database_now(db)
         ):
             return
         sched = await db.scalar(select(ScheduledRun).where(

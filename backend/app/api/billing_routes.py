@@ -15,7 +15,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.auth.capabilities import require_capability
-from backend.app.auth.service import AuthContext, get_tenant_db_for_auth
+from backend.app.auth.service import TENANT_DB, AuthContext
 from backend.app.billing.entitlements import dispute_hold, resolve_access
 from backend.app.billing.ledger import (
     process_whop_webhook_idempotently,
@@ -56,7 +56,7 @@ async def get_billing_plans() -> dict[str, Any]:
 @router.get("/api/billing/summary")
 async def get_billing_summary(
     auth: AuthContext = Depends(require_capability("billing.view")),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    db: AsyncSession = TENANT_DB,
 ) -> dict[str, Any]:
     access = await resolve_access(db, auth.org.id)
     held = await dispute_hold(db, auth.org.id)
@@ -157,7 +157,7 @@ async def create_whop_checkout(
 async def cancel_whop_subscription(
     subscription_id: uuid.UUID,
     auth: AuthContext = Depends(require_capability("billing.manage")),
-    db: AsyncSession = Depends(get_tenant_db_for_auth),
+    db: AsyncSession = TENANT_DB,
 ) -> dict[str, Any]:
     sub = (
         await db.execute(select(Subscription).where(Subscription.id == subscription_id))

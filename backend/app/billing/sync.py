@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
@@ -19,8 +18,9 @@ _REFUNDED = {"refunded", "partially_refunded"}
 
 
 class Payments(Protocol):
-    list_payments: Callable[..., Awaitable[list[dict[str, Any]]]]
-    retrieve_payment: Callable[..., Awaitable[dict[str, Any]]]
+    async def list_payments(self, *, created_after: str) -> list[dict[str, Any]]: ...
+
+    async def retrieve_payment(self, payment_id: str, /) -> dict[str, Any]: ...
 
 
 async def recent_payments(provider: Payments | None = None, *, days: int = 3) -> int:

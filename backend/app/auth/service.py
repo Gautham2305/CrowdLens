@@ -332,3 +332,7 @@ async def get_tenant_db_for_auth(auth: AuthContext = Depends(get_current_auth)) 
         except Exception:
             await session.rollback()
             raise
+
+
+# "function" ends the transaction before the response leaves, so a change that could not be saved is never reported as saved.
+TENANT_DB = Depends(get_tenant_db_for_auth, scope="function")

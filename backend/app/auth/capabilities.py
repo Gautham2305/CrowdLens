@@ -11,7 +11,7 @@ from fastapi import Depends, HTTPException, Request
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.app.auth.service import AuthContext, get_current_auth, get_tenant_db_for_auth
+from backend.app.auth.service import TENANT_DB, AuthContext, get_current_auth
 
 MEMBER = frozenset({"owner", "admin", "member"})
 MANAGER = frozenset({"owner", "admin"})
@@ -70,12 +70,12 @@ def require_capability(capability: str) -> Callable[..., Awaitable[AuthContext]]
         return auth
 
     if capability not in AUDITED:
-        async def gate(auth: AuthContext = Depends(get_current_auth)) -> AuthContext:
+        async def gate(auth: AuthContext = Depends(get_current_auth)) -> AuthContext:  # pyright: ignore[reportRedeclaration]
             return check(auth)
     else:
-        async def gate(  # type: ignore[misc]
+        async def gate(
             request: Request, auth: AuthContext = Depends(get_current_auth),
-            db: AsyncSession = Depends(get_tenant_db_for_auth),
+            db: AsyncSession = TENANT_DB,
         ) -> AuthContext:
             check(auth)
             try:

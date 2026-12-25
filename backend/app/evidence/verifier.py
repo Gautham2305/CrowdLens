@@ -18,7 +18,7 @@ from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from itertools import zip_longest
-from typing import Any
+from typing import Any, cast
 from urllib.parse import parse_qsl, urldefrag, urljoin, urlsplit
 
 from PIL import Image, ImageChops, ImageDraw
@@ -234,7 +234,7 @@ async def contrast(look: Look) -> Verdict:
     image = await _pixels(look.page, box) if box else None
     if image is None or not parsed or style.get("opacity") != "1" or style.get("text-shadow", "none") != "none":
         return "unconfirmed", {"reason": "unreadable_text_paint"}
-    counts = Counter(image.get_flattened_data() if hasattr(image, "get_flattened_data") else image.getdata())
+    counts: Counter[tuple[int, int, int]] = Counter(cast(Any, image).get_flattened_data())
     background, area = counts.most_common(1)[0]
     share, alpha = area / (image.width * image.height), float(parsed[4] or 1)
     text = tuple(round(int(parsed[i + 1]) * alpha + background[i] * (1 - alpha)) for i in range(3))
@@ -252,7 +252,7 @@ async def target_size(look: Look) -> Verdict:
     """WCAG 2.5.8 measured from layout boxes: under 24 by 24 CSS pixels and without the spacing exception."""
     node = await _node(look.cdp, look.claim.detail.get("selector"))
     box = await _box(look.cdp, node) if node else None
-    if box is None:
+    if node is None or box is None:
         return "unconfirmed", {"reason": "element_not_unique"}
     width, height = box[2] - box[0], box[3] - box[1]
     if width >= 24 and height >= 24:
@@ -324,7 +324,7 @@ async def _overflowing_container(look: Look) -> Verdict:
     node, holder = await _node(look.cdp, look.claim.detail.get("selector")), await _node(look.cdp, look.claim.detail["container"])
     inner = await _box(look.cdp, node) if node else None
     outer = await _box(look.cdp, holder) if holder else None
-    if inner is None or outer is None:
+    if holder is None or inner is None or outer is None:
         return "unconfirmed", {"reason": "element_not_unique"}
     scrolls = (await _style(look.cdp, holder)).get("overflow-x")
     seen = {"content_right": round(inner[2]), "container_right": round(outer[2]), "overflow_x": scrolls}
@@ -340,13 +340,13 @@ async def control_occluded(look: Look) -> Verdict:
     await look.cdp.send("DOM.scrollIntoViewIfNeeded", {"nodeId": node})
     box = await _box(look.cdp, node)
     before = await _pixels(look.page, box) if box else None
-    if before is None:
+    if box is None or before is None:
         return "unconfirmed", {"reason": "outside_viewport"}
     await look.cdp.send("DOM.setAttributeValue", {"nodeId": cover, "name": "style", "value": "visibility:hidden !important"})
     after = await _pixels(look.page, await _box(look.cdp, node) or box)
     if after is None or after.size != before.size:
         return "unconfirmed", {"reason": "layout_moved"}
-    difference = ImageChops.difference(before, after).convert("L").point(lambda value: 255 if value > 12 else 0)
+    difference = ImageChops.difference(before, after).convert("L").point([255 if value > 12 else 0 for value in range(256)])
     changed = difference.histogram()[255] / (before.width * before.height)
     status = "independently_verified" if changed >= 0.25 else "contradicted" if changed == 0 else "unconfirmed"
     return status, {"control_pixels_changed": round(changed, 3)}
@@ -562,7 +562,7 @@ async def keyboard_focus_dropped(look: Look) -> Verdict:
 
 async def price_conflict(look: Look) -> Verdict:
     """Read each page through the accessibility tree and look for the plan's name and its stated price."""
-    rows, shown = look.claim.detail.get("prices") or [], []
+    rows, shown, digits = look.claim.detail.get("prices") or [], [], ""
     plan = " ".join(str(look.claim.detail.get("plan") or "").split()).casefold()
     for row in rows[:4]:
         await look.page.goto(row["url"], wait_until="load", timeout=12_000)
@@ -711,15 +711,18 @@ class Verifier:
                                   record_video=False, viewport={"width": width, "height": height}, is_mobile=mobile, has_touch=mobile)
         try:
             async with asyncio.timeout(35), get_browser_pool().open_session(spec) as session:
+                cdp = session.cdp
+                if cdp is None:
+                    return result
                 responses: list[dict[str, Any]] = []
                 exceptions: list[str] = []
-                session.cdp.on("Network.responseReceived", lambda event: responses.append({
+                cdp.on("Network.responseReceived", lambda event: responses.append({
                     "identity": resource_identity(event["response"]["url"]), "path": urlsplit(event["response"]["url"]).path,
                     "status": event["response"]["status"]}))
-                session.cdp.on("Runtime.exceptionThrown", lambda event: exceptions.append(
+                cdp.on("Runtime.exceptionThrown", lambda event: exceptions.append(
                     (event["exceptionDetails"].get("exception") or {}).get("description") or event["exceptionDetails"].get("text", "")))
                 for domain in ("Network", "Runtime", "DOM", "CSS", "Page", "Accessibility"):
-                    await session.cdp.send(domain + ".enable")
+                    await cdp.send(domain + ".enable")
                 state = {"url": first.url, **{key: first.detail[key] for key in ("disclosure", "recipe") if first.detail.get(key)}}
                 if first.kind == "failed_request" and not first.detail.get("recipe"):
                     response = await session.page.goto(first.url, wait_until="load", timeout=12_000)

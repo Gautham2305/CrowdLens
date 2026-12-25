@@ -149,7 +149,7 @@ class AnthropicAdapter:
         }
         native_json = response_schema is not None and model in {"claude-sonnet-5-5", "claude-opus-5-5"}
         strict_tools = self._strict_tool or bool(response_schema and response_schema.get("title") == "LegalActionChoice")
-        if native_json:
+        if native_json and response_schema is not None:
             kwargs["output_config"] = {"format": {"type": "json_schema", "schema": self.strict_schema(response_schema)}}
         elif response_schema:
             kwargs["tools"] = [
@@ -159,11 +159,12 @@ class AnthropicAdapter:
                     "input_schema": response_schema,
                 }
             ]
-            kwargs["tool_choice"] = {"type": "tool", "name": "emit_structured_output"}
+            choice: dict[str, Any] = {"type": "tool", "name": "emit_structured_output"}
+            kwargs["tool_choice"] = choice
             if strict_tools:
                 kwargs["tools"][0]["input_schema"] = self.strict_schema(response_schema)
                 kwargs["tools"][0]["strict"] = True
-                kwargs["tool_choice"]["disable_parallel_tool_use"] = True
+                choice["disable_parallel_tool_use"] = True
 
         resp = await self._client.messages.create(**kwargs)
         latency_ms = int((time.perf_counter() - t0) * 1000)

@@ -544,8 +544,8 @@ async def discover_application(
                     if bounded and (target.scheme, target.netloc) != (parsed_entry.scheme, parsed_entry.netloc):
                         continue
                     abs_url = target.geturl() if bounded else target._replace(fragment="").geturl()
+                    family = route_family(abs_url)
                     if unified_intelligence:
-                        family = route_family(abs_url)
                         if abs_url in resolved_urls:
                             target_sig = resolved_urls[abs_url]
                             if target_sig != sig:

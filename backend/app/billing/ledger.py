@@ -238,7 +238,7 @@ def refund_fraction(receipt: dict[str, Any]) -> tuple[int, int] | None:
     if (receipt.get("status") != "paid" or receipt.get("substatus") != "partially_refunded"
             or not amount or not total or amount[1] != total[1] or total[1] != "usd"
             or not 0 < amount[0] < total[0] <= 1_000_000
-            or min(amount[0].as_tuple().exponent, total[0].as_tuple().exponent) < -2):
+            or any(value != value.quantize(Decimal("0.01")) for value in (amount[0], total[0]))):
         return None
     return int(amount[0]*100), int(total[0]*100)
 
@@ -333,7 +333,7 @@ async def _apply_whop_billing_observation(
                 "status": status, "event_type": kind}
 
     merchant = _merchant_id(data)
-    if not settings.whop_company_id or merchant != settings.whop_company_id:
+    if merchant is None or merchant != settings.whop_company_id:
         return finish("ignored_company_mismatch")
 
     payment_id = _consistent_id(data.get("payment_id"), _nested(data, "payment").get("id"),
@@ -342,7 +342,7 @@ async def _apply_whop_billing_observation(
                                    data.get("id") if kind.startswith("membership.") else None)
     plan_id = _consistent_id(data.get("plan_id"), data.get("variant_id"), _nested(data, "plan").get("id"),
                              _nested(data, "variant").get("id"))
-    if None in (payment_id, membership_id, plan_id):
+    if payment_id is None or membership_id is None or plan_id is None:
         return finish("ignored_conflicting_identifiers")
     row.payment_id = payment_id or None
     sub = await db.scalar(select(Subscription).where(
@@ -417,10 +417,10 @@ async def _apply_whop_billing_observation(
         if kind == "payment.refunded" and data.get("refund_status") != "full" and not partial:
             return finish("pending_reconciliation")
         prefix = "partial:" + hashlib.sha256(payment_id.encode()).hexdigest() + ":"
-        reversed_credits = -int(await db.scalar(select(func.coalesce(func.sum(CreditLedgerEntry.delta), 0)).where(
+        reversed_credits = -int(await db.scalar(select(func.sum(CreditLedgerEntry.delta)).where(
             CreditLedgerEntry.org_id == grant.org_id, CreditLedgerEntry.entry_type == "partial_reversal",
             CreditLedgerEntry.reference_id.startswith(prefix),
-        )))
+        )) or 0)
         target = grant.delta
         if partial:
             gross = data["original_cents"]

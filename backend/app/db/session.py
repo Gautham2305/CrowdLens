@@ -5,8 +5,10 @@ from __future__ import annotations
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import datetime
 from typing import Literal
 
+from fastapi import Depends
 from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -149,6 +151,15 @@ async def get_db_dependency() -> AsyncIterator[AsyncSession]:
         except Exception:
             await session.rollback()
             raise
+
+
+# The transaction ends before the response leaves. See TENANT_DB.
+PUBLIC_DB = Depends(get_db_dependency, scope="function")
+
+
+async def database_now(db: AsyncSession) -> datetime:
+    """Leases compare against one clock. A worker's own clock can be wrong."""
+    return (await db.execute(text("SELECT clock_timestamp()"))).scalar_one()
 
 
 async def bind_session_tenant(session: AsyncSession, org_id: uuid.UUID) -> None:

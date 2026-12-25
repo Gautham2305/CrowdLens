@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
+
+Severity = Literal["critical", "high", "medium", "low", "info"]
+_ORDER: tuple[Severity, ...] = ("info", "low", "medium", "high", "critical")
 
 # What the defect does to a visitor. The browser tool's own impact label is not a business severity.
 BLOCKS, DEGRADES, COSMETIC = 3, 2, 1
@@ -27,7 +30,7 @@ def cause_of(category: str, detail: dict[str, Any]) -> str:
     return category
 
 
-def severity_of(category: str, detail: dict[str, Any], *, confirmed: bool, spread: int, routes: int, on_journey: bool) -> tuple[str, dict[str, Any]]:
+def severity_of(category: str, detail: dict[str, Any], *, confirmed: bool, spread: int, routes: int, on_journey: bool) -> tuple[Severity, dict[str, Any]]:
     """Impact on the visitor, plus how widely it appears, plus whether it sits on a journey that a persona was given."""
     cause = cause_of(category, detail)
     impact = _IMPACT.get(cause, DEGRADES)
@@ -38,9 +41,8 @@ def severity_of(category: str, detail: dict[str, Any], *, confirmed: bool, sprea
     wide = spread >= 3 and spread >= 0.3 * max(1, routes)
     score = impact + (0.5 if wide else 0) + (1 if on_journey else 0)
     level = "critical" if score >= 4.5 else "high" if score >= 3.5 else "medium" if score >= 2 else "low"
-    order = ["info", "low", "medium", "high", "critical"]
     cap = "low" if detail.get("advisory") else "info" if detail.get("testing_limitation") else "critical" if confirmed else "medium"
-    final = order[min(order.index(level), order.index(cap))]
+    final = _ORDER[min(_ORDER.index(level), _ORDER.index(cap))]
     return final, {"rubric_version": "3", "cause": cause, "impact": {3: "blocks the task", 2: "degrades the task", 1: "cosmetic or minor"}[impact],
                    "affected_routes": spread, "routes_inspected": routes, "on_assigned_journey": on_journey, "uncapped": level,
                    "capped_by": None if final == level else "best practice" if detail.get("advisory") else "testing limitation" if detail.get("testing_limitation") else "not independently confirmed"}

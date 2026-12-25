@@ -88,8 +88,9 @@ async def drain_pending(db: AsyncSession, merchant: str, sub: Subscription) -> N
         BillingWebhookEvent.status == "pending_reconciliation",
         BillingWebhookEvent.transition_json["effective"].astext.is_not(None),
     ).order_by(BillingWebhookEvent.received_at).limit(100).with_for_update())
-    for row in sorted(rows, key=lambda r: r.transition_json["effective"]):
+    waiting = [(facts["effective"], row.received_at, row, facts) for row in rows if (facts := row.transition_json)]
+    for _, _, row, facts in sorted(waiting, key=lambda item: item[:2]):
         if row.org_id is not None and row.org_id != sub.org_id:
             continue
         row.org_id = sub.org_id
-        row.status = apply_transition(sub, row.transition_json)
+        row.status = apply_transition(sub, facts)

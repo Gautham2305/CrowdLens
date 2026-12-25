@@ -99,7 +99,7 @@ def _moved_outside(before: bytes, after: bytes, box: list[float] | None) -> bool
     first, second = (Image.open(io.BytesIO(data)).convert("RGB") for data in (before, after))
     if first.size != second.size:
         return True
-    changed = ImageChops.difference(first, second).point(lambda value: 255 if value > 8 else 0).getbbox()
+    changed = ImageChops.difference(first, second).point([255 if value > 8 else 0 for value in range(256)] * 3).getbbox()
     if changed is None:
         return False
     return box is None or changed[0] < box[0] - 8 or changed[1] < box[1] - 8 or changed[2] > box[2] + 8 or changed[3] > box[3] + 8

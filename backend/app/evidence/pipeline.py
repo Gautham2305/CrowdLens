@@ -307,9 +307,9 @@ async def reproduce_unnamed_controls(run_id: str, entry_url: str, hosts: set[str
                         unnamed = await unnamed_controls(session.page, controls)
                 except (BrowserCapacityError, BrowserError, TimeoutError):
                     continue
-                checked.update(member.browser_evidence.reference for member in members)
-                reproduced.update(member.browser_evidence.reference for member in members
-                                  if member.browser_evidence.context == context and member.browser_evidence.element in unnamed)
+                proofs = [member.browser_evidence for member in members if member.browser_evidence]
+                checked.update(proof.reference for proof in proofs)
+                reproduced.update(proof.reference for proof in proofs if proof.context == context and proof.element in unnamed)
     except TimeoutError:
         pass
     return checked, reproduced

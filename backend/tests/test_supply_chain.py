@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from supply_chain import unaccepted  # noqa: E402
 
-IMAGES = sorted(ROOT.glob("Dockerfile.*"))
+IMAGES = [*sorted(ROOT.glob("Dockerfile.*")), ROOT / "deploy" / "database" / "Dockerfile"]
 
 
 def locked(name: str) -> dict[str, str]:
@@ -68,3 +68,33 @@ def test_an_accepted_vulnerability_names_its_reason_and_expires():
     assert unaccepted(known, [row], date(2026, 6, 30)) == []
     assert unaccepted(known, [row], date(2026, 7, 1)) == ["pillow: CVE-1, GHSA-1"]
     assert unaccepted([("other", {"CVE-1"})], [row], date(2026, 6, 1)) == ["other: CVE-1"]
+
+
+def test_production_containers_hold_no_secret_in_their_environment():
+    text = (ROOT / "docker-compose.prod.yml").read_text(encoding="utf-8")
+    from backend.app.config import Settings
+    secret = {name.upper() for name, field in Settings.model_fields.items() if field.repr is False}
+    environment = set(re.findall(r"^\s+([A-Z][A-Z0-9_]+):\s", text, re.MULTILINE))
+    assert not environment & (secret | {"POSTGRES_PASSWORD"})
+    # The API can reach neither the control role nor the model provider, and the worker holds no payment key.
+    given = {name: set(re.findall(r"\w+", match)) for name, match in re.findall(r"^  ([\w-]+):\n(?:(?!^  \w).*\n)*?    secrets: \[([^\]]+)\]", text, re.MULTILINE)}
+    assert {"api", "browser-worker", "maintenance", "postgres"} <= set(given)
+    assert not given["api"] & {"database_admin_url", "anthropic_api_key", "migration_database_url", "backup_key"}
+    assert not given["browser-worker"] & {"whop_api_key", "whop_webhook_secret", "session_secret", "google_client_secret", "database_billing_url"}
+    declared = set(re.findall(r"^  (\w+): \{file:", text, re.MULTILINE))
+    assert set().union(*given.values()) == declared
+
+
+def test_the_secrets_helper_keeps_what_it_made_and_never_prints_a_value(tmp_path, capsys):
+    from prepare_secrets import prepare, read_env
+    source = tmp_path / "production.env"
+    source.write_text("export VAULT_MASTER_KEY='kept-vault-key'\n# ANTHROPIC_API_KEY=commented\nSESSION_SECRET=replace_with_64_char\nDATABASE_URL=postgresql+asyncpg://dev:dev@127.0.0.1:5433/x\n")
+    out = tmp_path / "secrets"
+    first = prepare(read_env(source), out)
+    held = {path.name: path.read_text() for path in out.iterdir()}
+    assert held["vault_master_key"] == "kept-vault-key" and "anthropic_api_key" in first["MISSING"]
+    assert len(held["session_secret"]) == 64 and "@postgres:5432/" in held["database_url"]
+    assert held["postgres_app_password"] in held["database_url"] and held["postgres_control_password"] in held["database_admin_url"]
+    prepare(read_env(source), out)
+    assert held == {path.name: path.read_text() for path in out.iterdir()}
+    assert out.stat().st_mode & 0o077 == 0 and not capsys.readouterr().out

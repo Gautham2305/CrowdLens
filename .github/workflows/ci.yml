@@ -71,7 +71,8 @@ jobs:
           .venv/bin/pip install --require-hashes --only-binary=:all: -r requirements/dev.lock
           npm ci --prefix packages/node-engines
           sudo -E env "PATH=$PATH" .venv/bin/python -m playwright install --with-deps chromium firefox webkit
-          sudo apt-get install -y --no-install-recommends bubblewrap postgresql-16
+          sudo apt-get install -y --no-install-recommends bubblewrap postgresql-16 pgbackrest prometheus
+          sudo systemctl disable --now prometheus prometheus-node-exporter postgresql || true
           sudo .venv/bin/python deploy/fetch_k6.py /usr/local/bin/k6
           sudo useradd --create-home crowdtest
           # The target sandbox needs unprivileged user namespaces, as the worker's own seccomp profile allows.
@@ -106,6 +107,27 @@ jobs:
       - run: npm run lint
       - run: npm run build
 
+  deployment:
+    name: Deployment files
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The compose file resolves with the secrets that the helper writes
+        run: |
+          printf '%s\n' INFERENCE_MICROS_PER_CREDIT=20000 CROWDLENS_DOMAIN=app.example TARGET_SECCOMP_PROFILE=/x APP_BASE_URL=https://app.example \
+            API_BASE_URL=https://app.example GOOGLE_CLIENT_ID=g GOOGLE_REDIRECT_URI=https://app.example/cb WHOP_COMPANY_ID=c WHOP_ENV=production \
+            WHOP_PLAN_MAP_JSON={} ANTHROPIC_API_KEY=fake GOOGLE_CLIENT_SECRET=fake WHOP_API_KEY=fake WHOP_WEBHOOK_SECRET=fake \
+            ALERT_RECEIVER_URL=https://alerts.example > /tmp/ci.env
+          python3 scripts/prepare_secrets.py --env-file /tmp/ci.env --out /tmp/ci-secrets
+          CROWDLENS_SECRETS_DIR=/tmp/ci-secrets docker compose --env-file /tmp/ci.env -f docker-compose.prod.yml config --quiet
+      - name: The proxy accepts its configuration
+        run: |
+          image=$(sed -n 's/^ *image: \(.*library.caddy:.*\)/\1/p' docker-compose.prod.yml)
+          docker run --rm -v "$PWD/Caddyfile:/etc/caddy/Caddyfile:ro" "$image" caddy validate --config /etc/caddy/Caddyfile
+
   images:
     name: Images, inventory and scan
     runs-on: ubuntu-24.04
@@ -113,12 +135,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [backend, worker, web]
+        include:
+          - {image: backend, file: Dockerfile.backend}
+          - {image: worker, file: Dockerfile.worker}
+          - {image: web, file: Dockerfile.web}
+          - {image: database, file: deploy/database/Dockerfile}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: docker build --file Dockerfile.${{ matrix.image }} --tag crowdlens-${{ matrix.image }}:ci .
+      - run: docker build --file ${{ matrix.file }} --tag crowdlens-${{ matrix.image }}:ci .
       - name: Install the pinned scanner
         run: |
           curl -fsSL -o trivy.tgz https://github.com/aquasecurity/trivy/releases/download/v0.72.0/trivy_0.72.0_Linux-64bit.tar.gz

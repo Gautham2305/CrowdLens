@@ -57,6 +57,7 @@ from backend.app.reporting.exporters import (
     render_pdf_report,
 )
 from backend.app.security.egress_proxy import get_global_egress_proxy
+from backend.app.telemetry import ARTIFACT_ERRORS
 from backend.app.verification.service import has_current_authority, validate_load_dispatch
 
 router = APIRouter(tags=["runs"])
@@ -359,6 +360,7 @@ async def stream_run_events(
         raise HTTPException(status_code=404, detail="Run not found")
 
     after = progress.cursor(last_event_id)
+    progress.reserve_stream(auth.user.id)
     await db.commit()
     return StreamingResponse(
         progress.stream(auth.org.id, run_id, auth.session_id, auth.user.id, after),
@@ -507,9 +509,14 @@ async def get_artifact(
         raise HTTPException(status_code=404, detail="Artifact has no signed membership.")
     try:
         data = await asyncio.to_thread(store.read_bytes, art.storage_key)
-    except OSError as exc:
+    except FileNotFoundError as exc:
+        ARTIFACT_ERRORS.labels("missing").inc()
         raise HTTPException(status_code=404, detail="Artifact unavailable.") from exc
+    except OSError as exc:
+        ARTIFACT_ERRORS.labels("storage").inc()
+        raise HTTPException(status_code=503, detail="Evidence storage is unavailable. Try again shortly.") from exc
     if hashlib.sha256(data).hexdigest() != art.sha256:
+        ARTIFACT_ERRORS.labels("mismatch").inc()
         raise HTTPException(status_code=404, detail="Artifact is unavailable.")
     return Response(content=data, media_type=art.content_type, headers={
         "Content-Security-Policy": "sandbox; default-src 'none'; frame-ancestors 'none'",

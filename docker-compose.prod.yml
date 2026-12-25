@@ -1,17 +1,46 @@
-# CrowdLens production packaging. Supply an explicit environment file when staging.
+# CrowdLens production packaging.
+#
+#   python3 scripts/prepare_secrets.py --env-file <your env file> --out <private folder>
+#   CROWDLENS_SECRETS_DIR=<private folder> docker compose --env-file <your env file> -f docker-compose.prod.yml up -d
+#
+# Each secret is a file that only the services listed for it can read. None of them is an environment variable.
 x-runtime-environment: &runtime-environment
   INFERENCE_MICROS_PER_CREDIT: ${INFERENCE_MICROS_PER_CREDIT:?Set the inference allowance per credit}
   MAX_RUN_COST_USD: ${MAX_RUN_COST_USD:-4.50}
   MAX_EXPERIMENT_BUDGET_USD: ${MAX_EXPERIMENT_BUDGET_USD:-20.0}
   MAX_WORKSPACE_COST_USD: ${MAX_WORKSPACE_COST_USD:-20.0}
   APP_ENV: production
+  REQUIRE_FILE_SECRETS: "true"
   APP_BASE_URL: ${APP_BASE_URL:?Set APP_BASE_URL}
   API_BASE_URL: ${API_BASE_URL:?Set API_BASE_URL}
-  DATABASE_URL: ${DATABASE_URL:?Set the tenant role DSN}
-  VAULT_MASTER_KEY: ${VAULT_MASTER_KEY:?Set the vault key}
-  MANIFEST_SIGNING_KEY: ${MANIFEST_SIGNING_KEY:?Set the manifest key}
   ARTIFACTS_DIR: /app/artifacts
-  STORAGE_BACKEND: local
+  # local keeps evidence on one host. More than one host needs s3.
+  STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
+  S3_BUCKET: ${S3_BUCKET:-}
+  S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-}
+  S3_REGION: ${S3_REGION:-}
+  S3_KMS_KEY_ID: ${S3_KMS_KEY_ID:-}
+
+x-backend: &backend
+  build:
+    context: .
+    dockerfile: Dockerfile.backend
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+
+x-database: &database
+  build:
+    context: .
+    dockerfile: deploy/database/Dockerfile
+  restart: unless-stopped
+
+x-after-migration: &after-migration
+  postgres:
+    condition: service_healthy
+  migrate:
+    condition: service_completed_successfully
 
 services:
   caddy:
@@ -22,86 +51,89 @@ services:
       - "${CROWDLENS_BIND_IP:-127.0.0.1}:443:443"
     environment:
       CROWDLENS_DOMAIN: ${CROWDLENS_DOMAIN}
+      HSTS_MAX_AGE: ${HSTS_MAX_AGE:-86400}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-192.0.2.1/32}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
-    depends_on:
-      - api
-      - web
+    networks: [edge]
+    depends_on: [api, web]
 
   postgres:
-    image: docker.io/library/postgres:16.16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
-    restart: unless-stopped
-    environment:
+    <<: *database
+    command: ["postgres", "-c", "archive_mode=on", "-c", "archive_timeout=300", "-c", "archive_command=crowdlens-pgbackrest archive-push %p"]
+    environment: &database-environment
       POSTGRES_USER: ${POSTGRES_ADMIN_USER:-crowdlens_admin}
-      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?Set the schema owner database password}
       POSTGRES_DB: ${POSTGRES_DB:-crowdlens}
-      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:?Set the tenant database password}
-      POSTGRES_CONTROL_PASSWORD: ${POSTGRES_CONTROL_PASSWORD:?Set the control database password}
-      POSTGRES_AUTH_PASSWORD: ${POSTGRES_AUTH_PASSWORD:?Set the sign-in service database password}
-      POSTGRES_BILLING_PASSWORD: ${POSTGRES_BILLING_PASSWORD:?Set the billing service database password}
-      POSTGRES_PLATFORM_PASSWORD: ${POSTGRES_PLATFORM_PASSWORD:?Set the console service database password}
-    volumes:
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_admin_password
+      PGBACKREST_PG1_USER: ${POSTGRES_ADMIN_USER:-crowdlens_admin}
+      PGBACKREST_PG1_DATABASE: ${POSTGRES_DB:-crowdlens}
+    secrets: [postgres_admin_password, postgres_app_password, postgres_control_password, postgres_auth_password,
+              postgres_billing_password, postgres_platform_password, backup_key]
+    volumes: &database-volumes
       - pgdata_prod:/var/lib/postgresql/data
-      - ./deploy/postgres-roles.sql:/docker-entrypoint-initdb.d/10-crowdlens-roles.sql:ro
+      - pgsocket_prod:/var/run/postgresql
+      - backups_prod:/var/lib/pgbackrest
+    networks: [data]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_ADMIN_USER:-crowdlens_admin} -d ${POSTGRES_DB:-crowdlens}"]
       interval: 10s
       timeout: 5s
       retries: 10
 
-  migrate:
-    build:
-      context: .
-      dockerfile: Dockerfile.backend
-    command: ["alembic", "upgrade", "head"]
+  backup:
+    <<: *database
+    user: postgres
+    command: ["backup-loop"]
     environment:
-      DATABASE_ADMIN_URL: ${MIGRATION_DATABASE_URL:?Set the schema owner DSN}
+      <<: *database-environment
+      PGUSER: ${POSTGRES_ADMIN_USER:-crowdlens_admin}
+      PGDATABASE: ${POSTGRES_DB:-crowdlens}
+    secrets: [backup_key]
+    volumes: *database-volumes
+    networks: [data, egress]
+    depends_on: *after-migration
+
+  migrate:
+    <<: *backend
+    restart: "no"
+    command: ["sh", "-c", "DATABASE_ADMIN_URL=\"$$(cat /run/secrets/migration_database_url)\" exec alembic upgrade head"]
+    secrets: [migration_database_url]
+    networks: [data]
     depends_on:
       postgres:
         condition: service_healthy
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: [no-new-privileges:true]
 
   api:
-    build:
-      context: .
-      dockerfile: Dockerfile.backend
-    restart: unless-stopped
+    <<: *backend
     environment:
       <<: *runtime-environment
       SERVICE_ROLE: api
-      DATABASE_AUTH_URL: ${DATABASE_AUTH_URL:?Set the sign-in role DSN}
-      DATABASE_BILLING_URL: ${DATABASE_BILLING_URL:?Set the billing role DSN}
-      DATABASE_PLATFORM_URL: ${DATABASE_PLATFORM_URL:?Set the console role DSN}
+      # Only the proxy sits in this network range, so only it may name the client.
+      FORWARDED_ALLOW_IPS: ${EDGE_SUBNET:-172.30.240.0/28}
       ALLOW_SANDBOX_BILLING: ${ALLOW_SANDBOX_BILLING:-false}
-      SESSION_SECRET: ${SESSION_SECRET:?Set the session key}
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:?Set the Google client ID}
-      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:?Set the Google client secret}
-      WHOP_API_KEY: ${WHOP_API_KEY:?Set the Whop API key}
-      WHOP_WEBHOOK_SECRET: ${WHOP_WEBHOOK_SECRET:?Set the Whop webhook secret}
+      GOOGLE_REDIRECT_URI: ${GOOGLE_REDIRECT_URI:?Set the Google callback address}
       WHOP_COMPANY_ID: ${WHOP_COMPANY_ID:?Set the Whop company ID}
+      WHOP_CLIENT_ID: ${WHOP_CLIENT_ID:-}
+      WHOP_APP_ID: ${WHOP_APP_ID:-}
       WHOP_PLAN_MAP_JSON: ${WHOP_PLAN_MAP_JSON:?Set Whop plan mappings}
       WHOP_ENV: ${WHOP_ENV:?Explicitly select sandbox for private fixtures or production for commercial use}
+      ADMIN_EMAILS: ${ADMIN_EMAILS:-}
+    secrets: [database_url, database_auth_url, database_billing_url, database_platform_url, session_secret, vault_master_key,
+              manifest_signing_key, google_client_secret, whop_api_key, whop_webhook_secret, whop_client_secret, metrics_token,
+              s3_access_key_id, s3_secret_access_key]
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=3).close()"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=4).close()"]
       interval: 10s
-      timeout: 4s
+      timeout: 5s
       retries: 3
-    depends_on:
-      postgres:
-        condition: service_healthy
-      migrate:
-        condition: service_completed_successfully
-    read_only: true
+      start_period: 20s
+    networks: [edge, data]
+    depends_on: *after-migration
     tmpfs:
       - /tmp:size=256m,noexec,nosuid
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
     pids_limit: 256
     mem_limit: 1536m
     volumes:
@@ -123,22 +155,17 @@ services:
     environment:
       <<: *runtime-environment
       SERVICE_ROLE: worker
-      DATABASE_ADMIN_URL: ${DATABASE_ADMIN_URL:?Set the control role DSN}
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       MAX_CONCURRENT_BROWSERS: ${MAX_CONCURRENT_BROWSERS:-1}
       INFERENCE_LAYOUT_MAPS: ${INFERENCE_LAYOUT_MAPS:-false}
       K6_BINARY_PATH: /usr/local/bin/k6
-    depends_on:
-      postgres:
-        condition: service_healthy
-      migrate:
-        condition: service_completed_successfully
+    secrets: [database_url, database_admin_url, vault_master_key, manifest_signing_key, anthropic_api_key, s3_access_key_id, s3_secret_access_key]
+    networks: [data, egress]
+    depends_on: *after-migration
     read_only: true
     tmpfs:
       - /tmp:size=1024m,nosuid
       - /dev/shm:size=1024m
-    cap_drop:
-      - ALL
+    cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
       - "seccomp=${TARGET_SECCOMP_PROFILE:?Set the verified namespace-capable seccomp profile path}"
@@ -148,9 +175,7 @@ services:
       - artifacts_prod:/app/artifacts
 
   maintenance:
-    build:
-      context: .
-      dockerfile: Dockerfile.backend
+    <<: *backend
     command: ["python", "-m", "backend.app.orchestrator.maintenance"]
     stop_grace_period: 30s
     healthcheck:
@@ -159,29 +184,20 @@ services:
       timeout: 4s
       retries: 3
       start_period: 45s
-    restart: unless-stopped
     init: true
     environment:
       <<: *runtime-environment
       SERVICE_ROLE: maintenance
-      DATABASE_ADMIN_URL: ${DATABASE_ADMIN_URL:?Set the control role DSN}
-      WHOP_API_KEY: ${WHOP_API_KEY:?Set the payment provider key}
       WHOP_COMPANY_ID: ${WHOP_COMPANY_ID:?Set the payment provider company}
-      WHOP_ENV: ${WHOP_ENV:-production}
-      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+      WHOP_ENV: ${WHOP_ENV:?Explicitly select sandbox for private fixtures or production for commercial use}
+      ALLOW_SANDBOX_BILLING: ${ALLOW_SANDBOX_BILLING:-false}
       FINANCIAL_RETENTION_DAYS: ${FINANCIAL_RETENTION_DAYS:-2555}
-    depends_on:
-      postgres:
-        condition: service_healthy
-      migrate:
-        condition: service_completed_successfully
-    read_only: true
+    secrets: [database_url, database_admin_url, vault_master_key, manifest_signing_key, whop_api_key, alert_webhook_url,
+              s3_access_key_id, s3_secret_access_key]
+    networks: [data, egress]
+    depends_on: *after-migration
     tmpfs:
       - /tmp:size=64m,noexec,nosuid
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
     pids_limit: 64
     mem_limit: 512m
     volumes:
@@ -195,20 +211,85 @@ services:
     environment:
       NODE_ENV: production
       BACKEND_INTERNAL_URL: http://api:8000
-    depends_on:
-      - api
+    networks: [edge]
+    depends_on: [api]
     read_only: true
     tmpfs:
       - /tmp:size=128m,noexec,nosuid
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     pids_limit: 128
     mem_limit: 1g
 
+  prometheus:
+    image: docker.io/prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
+    restart: unless-stopped
+    volumes:
+      - ./deploy/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus_prod:/prometheus
+    secrets: [metrics_token]
+    networks: [data]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 512m
+
+  alertmanager:
+    image: docker.io/prom/alertmanager:v0.35.1@sha256:4e3d029e69c7f61dd53a2b31a3dc427a2b81736cffca185c0854075e07969e36
+    restart: unless-stopped
+    volumes:
+      - ./deploy/monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    secrets: [alert_receiver_url]
+    networks: [data, egress]
+    read_only: true
+    tmpfs: ["/alertmanager:size=32m"]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 128m
+
+networks:
+  edge:
+    ipam:
+      config:
+        - subnet: ${EDGE_SUBNET:-172.30.240.0/28}
+  # The database has no way out, and nothing on the public side reaches it except the API.
+  data:
+    internal: true
+  egress:
+
+secrets:
+  postgres_admin_password: {file: "${CROWDLENS_SECRETS_DIR:?Set the folder that prepare_secrets.py wrote}/postgres_admin_password"}
+  postgres_app_password: {file: "${CROWDLENS_SECRETS_DIR:?Set the folder that prepare_secrets.py wrote}/postgres_app_password"}
+  postgres_control_password: {file: "${CROWDLENS_SECRETS_DIR:?Set the folder that prepare_secrets.py wrote}/postgres_control_password"}
+  postgres_auth_password: {file: "${CROWDLENS_SECRETS_DIR:?Set the folder that prepare_secrets.py wrote}/postgres_auth_password"}
+  postgres_billing_password: {file: "${CROWDLENS_SECRETS_DIR:?Set the folder that prepare_secrets.py wrote}/postgres_billing_password"}
+  postgres_platform_password: {file: "${CROWDLENS_SECRETS_DIR:?Set the folder that prepare_secrets.py wrote}/postgres_platform_password"}
+  migration_database_url: {file: "${CROWDLENS_SECRETS_DIR:?Set the folder that prepare_secrets.py wrote}/migration_database_url"}
+  database_url: {file: "${CROWDLENS_SECRETS_DIR:?Set the folder that prepare_secrets.py wrote}/database_url"}
+  database_admin_url: {file: "${CROWDLENS_SECRETS_DIR:?Set the folder that prepare_secrets.py wrote}/database_admin_url"}
+  database_auth_url: {file: "${CROWDLENS_SECRETS_DIR:?Set the folder that prepare_secrets.py wrote}/database_auth_url"}
+  database_billing_url: {file: "${CROWDLENS_SECRETS_DIR:?Set the folder that prepare_secrets.py wrote}/database_billing_url"}
+  database_platform_url: {file: "${CROWDLENS_SECRETS_DIR:?Set the folder that prepare_secrets.py wrote}/database_platform_url"}
+  session_secret: {file: "${CROWDLENS_SECRETS_DIR:?Set the folder that prepare_secrets.py wrote}/session_secret"}
+  vault_master_key: {file: "${CROWDLENS_SECRETS_DIR:?Set the folder that prepare_secrets.py wrote}/vault_master_key"}
+  manifest_signing_key: {file: "${CROWDLENS_SECRETS_DIR:?Set the folder that prepare_secrets.py wrote}/manifest_signing_key"}
+  google_client_secret: {file: "${CROWDLENS_SECRETS_DIR:?Set the folder that prepare_secrets.py wrote}/google_client_secret"}
+  whop_api_key: {file: "${CROWDLENS_SECRETS_DIR:?Set the folder that prepare_secrets.py wrote}/whop_api_key"}
+  whop_webhook_secret: {file: "${CROWDLENS_SECRETS_DIR:?Set the folder that prepare_secrets.py wrote}/whop_webhook_secret"}
+  whop_client_secret: {file: "${CROWDLENS_SECRETS_DIR:?Set the folder that prepare_secrets.py wrote}/whop_client_secret"}
+  anthropic_api_key: {file: "${CROWDLENS_SECRETS_DIR:?Set the folder that prepare_secrets.py wrote}/anthropic_api_key"}
+  s3_access_key_id: {file: "${CROWDLENS_SECRETS_DIR:?Set the folder that prepare_secrets.py wrote}/s3_access_key_id"}
+  s3_secret_access_key: {file: "${CROWDLENS_SECRETS_DIR:?Set the folder that prepare_secrets.py wrote}/s3_secret_access_key"}
+  alert_webhook_url: {file: "${CROWDLENS_SECRETS_DIR:?Set the folder that prepare_secrets.py wrote}/alert_webhook_url"}
+  metrics_token: {file: "${CROWDLENS_SECRETS_DIR:?Set the folder that prepare_secrets.py wrote}/metrics_token"}
+  alert_receiver_url: {file: "${CROWDLENS_SECRETS_DIR:?Set the folder that prepare_secrets.py wrote}/alert_receiver_url"}
+  backup_key: {file: "${CROWDLENS_SECRETS_DIR:?Set the folder that prepare_secrets.py wrote}/backup_key"}
+
 volumes:
   pgdata_prod:
+  pgsocket_prod:
+  backups_prod:
   artifacts_prod:
+  prometheus_prod:
   caddy_data:
   caddy_config:

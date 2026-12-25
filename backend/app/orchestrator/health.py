@@ -59,6 +59,12 @@ CHECKS: dict[str, str] = {
         SELECT '', count(*) || ' jobs are marked running but no worker has renewed them for two minutes.'
         FROM public.durable_jobs
         WHERE status = 'running' AND lease_expires_at < CURRENT_TIMESTAMP - interval '2 minutes' HAVING count(*) > 0""",
+    "worker_absent": """
+        SELECT '', 'No worker has reported for two minutes. Jobs waiting: '
+               || (SELECT count(*) FROM public.durable_jobs WHERE status = 'pending') || '.'
+        WHERE EXISTS (SELECT 1 FROM public.service_heartbeats WHERE service = 'worker')
+          AND NOT EXISTS (SELECT 1 FROM public.service_heartbeats
+                          WHERE service = 'worker' AND seen_at > CURRENT_TIMESTAMP - interval '2 minutes')""",
     "runs_failing": """
         SELECT '', count(*) FILTER (WHERE status = 'failed') || ' of ' || count(*) || ' runs failed in the last hour.'
         FROM public.runs WHERE completed_at > CURRENT_TIMESTAMP - interval '1 hour'

@@ -14,12 +14,14 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from backend.app.api.admin_routes import router as admin_router
 from backend.app.api.auth_routes import router as auth_router
 from backend.app.api.billing_routes import router as billing_router
+from backend.app.api.limits import RequestLimits
 from backend.app.api.projects_routes import router as projects_router
 from backend.app.api.runs_routes import router as runs_router
 from backend.app.auth.service import SESSION_COOKIE_NAME
@@ -28,6 +30,7 @@ from backend.app.browser.pool import get_browser_pool
 from backend.app.config import get_settings
 from backend.app.db.models import DurableJob, ScheduledRun
 from backend.app.db.session import UnsafeDatabaseRole, get_app_engine, get_service_session, get_tenant_session
+from backend.app.evidence.store import evidence_store
 from backend.app.inbox.service import get_inbox_service
 from backend.app.orchestrator import interviews
 from backend.app.orchestrator.admission import (
@@ -37,12 +40,14 @@ from backend.app.orchestrator.admission import (
     lock_job_run,
     release_run,
 )
+from backend.app.orchestrator.changes import changes
 from backend.app.orchestrator.maintenance import run_forever
 from backend.app.orchestrator.queue import get_job_queue
 from backend.app.orchestrator.recovery import KEY as UNITS_KEY
 from backend.app.orchestrator.recovery import active_claim
 from backend.app.orchestrator.runner import execute_full_run
 from backend.app.security.egress_proxy import get_global_egress_proxy
+from backend.app.telemetry import RequestMetrics, configure_logging, metrics_allowed
 from backend.app.verification.service import has_current_authority
 
 logger = logging.getLogger("crowdlens")
@@ -145,6 +150,8 @@ async def _handle_scheduled_trigger(job: DurableJob) -> None:
 @contextlib.asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
+    if settings.app_env != "test":
+        configure_logging("api")
     settings.validate_production_readiness()
     logger.info("CrowdLens API configuration %s", settings.fingerprint())
     if settings.service_role in {"worker", "maintenance"}:
@@ -165,6 +172,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     if upkeep:
         await upkeep
     await q.stop_background()
+    await changes.stop()
     get_inbox_service().stop_smtp()
     await get_browser_pool().shutdown()
     proxy = await get_global_egress_proxy()
@@ -190,6 +198,9 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    # Added first, so it runs inside the layer below and every refusal carries the security headers too.
+    app.add_middleware(RequestLimits)
 
     @app.middleware("http")
     async def _security_headers(request: Request, call_next: Any) -> Response:
@@ -217,6 +228,7 @@ def create_app() -> FastAPI:
         resp.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         return resp
 
+    app.add_middleware(RequestMetrics)
     app.include_router(auth_router)
     app.include_router(projects_router)
     app.include_router(billing_router)
@@ -243,9 +255,16 @@ def create_app() -> FastAPI:
                         return Response(status_code=503)
                 if settings.app_env == "production":
                     await asyncio.gather(*(_service_ready(name) for name in ("auth", "billing", "platform")))
+                await asyncio.to_thread(evidence_store().probe)
         except (SQLAlchemyError, OSError, TimeoutError, UnsafeDatabaseRole):
             return Response(status_code=503)
         return Response(status_code=204)
+
+    @app.get("/metrics", include_in_schema=False)
+    async def metrics(request: Request) -> Response:
+        if not metrics_allowed(request.headers.get("authorization")):
+            return Response(status_code=404)
+        return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
     @app.get("/livez")
     async def live() -> Response:

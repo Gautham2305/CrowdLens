@@ -67,11 +67,16 @@ DEFAULT_WHOP_PLAN_MAP: dict[str, dict[str, Any]] = {
 }
 
 
+_SECRETS_DIR = os.environ.get("SECRETS_DIR", "/run/secrets")
+
+
 class Settings(BaseSettings):
     """Strongly-typed runtime settings for CrowdLens."""
 
     model_config = SettingsConfigDict(
         env_file=".env",
+        # One file per secret, named after its setting. An environment variable still wins, so nothing existing changes.
+        secrets_dir=_SECRETS_DIR if Path(_SECRETS_DIR).is_dir() else None,
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,
@@ -190,6 +195,14 @@ class Settings(BaseSettings):
     # Optional HTTPS endpoint (Slack-compatible JSON) that receives each new operational alert once.
     alert_webhook_url: str = Field(default="", repr=False)
 
+    # Bearer token for the API's /metrics. In production the route stays closed without one.
+    metrics_token: str = Field(default="", repr=False)
+    metrics_port: int = Field(default=9464, ge=0, le=65535)
+    # Request-rate limits. Only a test stack that sends everything from one address turns them off.
+    request_limits: bool = True
+    # Refuse to start when a secret arrives as an environment variable, which any child process or crash dump could show.
+    require_file_secrets: bool = False
+
     # Admin bootstrap emails (comma-separated)
     admin_emails: str = ""
 
@@ -251,6 +264,12 @@ class Settings(BaseSettings):
         # Retired evaluation switches must not look accepted by a commercial deployment.
         problems = [f"{name} is not supported in production" for name in sorted(os.environ)
                     if name.startswith(("VALIDATION_", "LIVE_VALIDATION_"))]
+        if self.require_file_secrets:
+            present = {name.lower() for name, value in os.environ.items() if value}
+            problems += [f"{name.upper()} must be a file in {_SECRETS_DIR}, not an environment variable"
+                         for name, field in type(self).model_fields.items() if field.repr is False and name in present]
+        if not self.request_limits:
+            problems.append("REQUEST_LIMITS cannot be turned off in production")
         problems += [f"{name.upper()} must be an https origin" for name in ("app_base_url", "api_base_url")
                      if not self._https_origin(getattr(self, name))]
         urls = {"database_url": self.database_url}

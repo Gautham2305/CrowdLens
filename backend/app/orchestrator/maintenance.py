@@ -19,7 +19,8 @@ from backend.app.billing import sync
 from backend.app.config import get_settings
 from backend.app.db.session import get_admin_session
 from backend.app.evidence.store import evidence_store
-from backend.app.orchestrator import health, lifecycle, webhooks
+from backend.app.orchestrator import health, lifecycle, liveness, webhooks
+from backend.app.telemetry import configure_logging
 
 logger = logging.getLogger("crowdlens")
 _LOCK = 1129074262
@@ -42,6 +43,7 @@ def duties() -> list[Duty]:
         Duty("payments", 3600, sync.recent_payments),
         Duty("payments_month", 86400, lambda: sync.recent_payments(days=35)),
         Duty("health", 60, health.run_checks),
+        Duty("tidy", 3600, liveness.tidy),
         Duty("expiry", 900, lambda: lifecycle.expire_evidence(store)),
         Duty("orphans", 6 * 3600, lambda: lifecycle.collect_orphans(store)),
     ]
@@ -77,19 +79,36 @@ async def run_forever(stop: asyncio.Event, heartbeat: Path | None = None) -> Non
     async with asyncio.TaskGroup() as group:
         for slot, duty in enumerate(duties()):
             group.create_task(loop(duty, slot))
+        group.create_task(_report(stop))
+
+
+async def _report(stop: asyncio.Event) -> None:
+    """Every maintenance process reports itself and refreshes its own figures, whoever holds the duties."""
+    store = evidence_store()
+    while not stop.is_set():
+        try:
+            await liveness.beat("maintenance")
+            await liveness.measure(store)
+        except Exception as exc:
+            logger.error("Operating figures are stale (%s)", type(exc).__name__)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(stop.wait(), 15)
 
 
 async def main() -> None:
     settings = get_settings()
     if settings.service_role != "maintenance":
         raise RuntimeError("Set SERVICE_ROLE=maintenance for the maintenance process.")
+    configure_logging("maintenance")
     settings.validate_production_readiness()
     logger.info("CrowdLens maintenance configuration %s", settings.fingerprint())
     stop = asyncio.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         asyncio.get_running_loop().add_signal_handler(sig, stop.set)
+    liveness.serve_metrics()
     try:
         await run_forever(stop, HEARTBEAT)
+        await liveness.leave("maintenance")
     finally:
         HEARTBEAT.unlink(missing_ok=True)
 

@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { IBM_Plex_Mono, Plus_Jakarta_Sans } from "next/font/google";
+import { connection } from "next/server";
 import "./globals.css";
 import { ThemeProvider } from "@/components/ThemeProvider";
 
@@ -22,7 +23,9 @@ export const metadata: Metadata = {
     "Deploy up to 20 mechanically enforced virtual user personas and nine deterministic quality engines against real browser-rendered applications.",
 };
 
-export default function RootLayout({ children }: { children: React.ReactNode }) {
+export default async function RootLayout({ children }: { children: React.ReactNode }) {
+  // A page built ahead of time has no nonce, and its scripts would be refused. Each page is rendered on request.
+  await connection();
   return (
     <html lang="en" className={`${jakarta.variable} ${plexMono.variable}`} data-theme="dark" suppressHydrationWarning>
       <body>

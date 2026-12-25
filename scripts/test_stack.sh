@@ -47,6 +47,7 @@ export VAULT_MASTER_KEY=test-master-encryption-key-at-least-32-bytes
 export MANIFEST_SIGNING_KEY=test-manifest-signing-key-at-least-32-bytes
 export ARTIFACTS_DIR=${TMPDIR:-/tmp}/crowdlens-test-artifacts-\$\$
 export PYTHONDONTWRITEBYTECODE=1
+export REQUEST_LIMITS=false
 export PLAYWRIGHT_BROWSERS_PATH=$BROWSERS
 export ANTHROPIC_API_KEY= OPENAI_API_KEY= GEMINI_API_KEY=
 export WHOP_API_KEY= WHOP_WEBHOOK_SECRET= GOOGLE_CLIENT_ID= GOOGLE_CLIENT_SECRET=

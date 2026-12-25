@@ -1,0 +1,11 @@
+# The address of your on-call channel is a secret, so it is read from a file.
+route:
+  receiver: owner
+  group_by: [alertname]
+  group_wait: 30s
+  repeat_interval: 4h
+receivers:
+  - name: owner
+    webhook_configs:
+      - url_file: /run/secrets/alert_receiver_url
+        send_resolved: true

@@ -8,7 +8,8 @@ fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
 const AXE_SOURCE = fs.readFileSync(require.resolve("axe-core/axe.min.js"), "utf8");
 
 async function runAxeNoCriticalOrSerious(page: import("@playwright/test").Page, label: string) {
-  await page.addScriptTag({ content: AXE_SOURCE });
+  // A script tag would be refused by the page's own policy, as it should be.
+  await page.evaluate(AXE_SOURCE);
   const results = await page.evaluate(async () => {
     // @ts-expect-error axe injected globally
     return await window.axe.run(document, {

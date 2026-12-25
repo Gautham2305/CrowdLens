@@ -32,7 +32,7 @@ GEOMETRY_JS = """() => {
     return {key: key + '|' + order, name, kind, shown: box.width > 0 && box.height > 0 && getComputedStyle(el).visibility === 'visible',
       left: box.left / width, width: box.width / width, height: box.height};
   }).filter(row => row.name);
-  return {rows, scrolls_sideways: document.documentElement.scrollWidth > width + 2};
+  return {rows, worker_refused: Boolean(window.__clWorkerRefused), scrolls_sideways: document.documentElement.scrollWidth > width + 2};
 }"""
 
 
@@ -128,8 +128,12 @@ async def run_cross_browser_engine(
                         if any(kind in LAYOUT for kind in blocked):
                             data["limited_routes"].append(state["url"])
                             continue
+                        geometry = await session.page.evaluate(GEOMETRY_JS)
+                        if geometry["worker_refused"]:
+                            data["limited_routes"].append(state["url"])
+                            continue
                         data["states"][state_key(state)] = {
-                            **await session.page.evaluate(GEOMETRY_JS), "shot": await session.page.screenshot(type="png"),
+                            **geometry, "shot": await session.page.screenshot(type="png"),
                             "errors": {error_class(text): text for text in session.page_errors[errors:]}}
                     except BrowserError:
                         data["failed_routes"].append(state["url"])

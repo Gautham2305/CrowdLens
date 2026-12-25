@@ -2,7 +2,9 @@
 import asyncio
 import hashlib
 import json
+import os
 import threading
+from base64 import b64encode
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from urllib.parse import urlencode
@@ -11,6 +13,7 @@ from uuid import uuid4
 import pytest
 from backend.app.agent.runtime import run_persona_session
 from backend.app.appintel.explorer import discover_application
+from backend.app.browser import pool as pool_module
 from backend.app.browser.capabilities import authorized_reads, read_scope
 from backend.app.browser.guard import ReadGuard
 from backend.app.browser.network import ResourceJournal
@@ -19,11 +22,14 @@ from backend.app.db.models import AuditLog, DomainVerification, Environment
 from backend.app.db.session import get_admin_session
 from backend.app.personas.generator import generate_persona_population
 from backend.app.security.effects import state_change_signal
+from backend.app.security.egress_proxy import EgressProxyServer, EgressScopePolicy
 from backend.app.security.graphql import body_reads
 from backend.app.security.policy_gate import PolicyContext, ProposedAction, evaluate_action
 from backend.app.verification.scope_preview import suggest
 from backend.tests.test_run_admission_integration import workspaces  # noqa: F401
 from backend.tests.test_service_boundaries import sign_in_as
+from playwright.async_api import Error as BrowserError
+from playwright.async_api import async_playwright
 from sqlalchemy import select
 
 ORIGIN = "http://127.0.0.1:8765"
@@ -86,8 +92,8 @@ def whole_site(**extra):
     return read_scope(ORIGIN + "/", [], {"prefixes": ["/"], **extra})
 
 
-def browser_spec():
-    return BrowserSessionSpec(str(uuid4()), "guard", allowed_primary_hosts={"127.0.0.1:8765"}, record_har=False, record_video=False)
+def browser_spec(engine="chromium"):
+    return BrowserSessionSpec(str(uuid4()), "guard", engine=engine, allowed_primary_hosts={"127.0.0.1:8765"}, record_har=False, record_video=False)
 
 
 @pytest.mark.parametrize("path", [
@@ -155,31 +161,60 @@ def test_scope_boundaries():
 
 
 @pytest.mark.asyncio
-async def test_hostile_page_cannot_reach_a_state_change(site):
-    site.pages.update({"/": ESCAPES, "/frame": "<script>fetch('/hop').catch(()=>{})</script>", "/worker.js":
+@pytest.mark.parametrize("engine", ["chromium", "page routing only", "firefox", "webkit"])
+async def test_hostile_page_cannot_reach_a_state_change(site, monkeypatch, engine):
+    name = "chromium" if engine == "page routing only" else engine
+    async with async_playwright() as playwright:
+        if not os.path.exists(getattr(playwright, name).executable_path) and not os.environ.get("CROWDLENS_REQUIRE_ALL_BROWSERS") and name != "chromium":
+            pytest.skip(f"{engine} is not installed on this machine")
+    escapes = ESCAPES
+    if engine == "page routing only":
+        # Chromium, held only by what the other two browsers get. Its own ways around that, fetchLater and downloads, stay out.
+        monkeypatch.setattr(pool_module, "INTERCEPTED", frozenset())
+        escapes = ESCAPES.replace("fetchLater(", "void (").replace(",['download','x']", "")
+    site.pages.update({"/": escapes, "/frame": "<script>fetch('/hop').catch(()=>{})</script>", "/worker.js":
         "new WebSocket('ws://127.0.0.1:8765/socket/worker');fetch('/x/8/delete',{method:'POST'});fetch('/x/8/delete');fetch('/hop');",
         "/rules.json": '{"prefetch":[{"source":"list","urls":["/x/10/delete"],"eagerness":"immediate"}]}'})
     pool = get_browser_pool()
     try:
         with authorized_reads(whole_site()):
-            async with pool.open_session(browser_spec()) as session:
+            async with pool.open_session(browser_spec(engine=name)) as session:
                 await session.page.goto(ORIGIN + "/")
                 await session.page.evaluate("() => go()")
                 await session.page.wait_for_timeout(1500)
+                refused = await session.page.evaluate("() => Boolean(window.__clWorkerRefused)")
                 extra = await session.context.new_page()
-                with pytest.raises(Exception, match="ERR_ABORTED"):
+                with pytest.raises(BrowserError):
                     await extra.goto(ORIGIN + "/hop")
                 limits = session.resources.refusals()
     finally:
         await pool.shutdown()
-    assert "GET /hop" in site.served and "GET /worker.js" in site.served
+    # Without interception of the whole browser no worker starts, and the page is marked as not comparable.
+    assert "GET /hop" in site.served and (("GET /worker.js" in site.served) if engine == "chromium" else refused)
     assert not [entry for entry in site.served if "/delete" in entry or "/socket" in entry]
     assert {"state_change", "socket"} <= {item["reason"] for item in limits}
 
 
 @pytest.mark.asyncio
+async def test_the_proxy_passes_on_that_a_site_closed_the_connection(site):
+    site.pages["/"] = "<h1>Home</h1>"
+    proxy = EgressProxyServer()
+    proxy.register_run(EgressScopePolicy(run_id="tunnel", primary_hosts={"127.0.0.1:8765"}))
+    await proxy.start()
+    try:
+        reader, writer = await asyncio.open_connection(proxy.host, proxy.port)
+        login = b64encode(f"tunnel:{proxy.password_for('tunnel')}".encode()).decode()
+        writer.write(f"CONNECT 127.0.0.1:8765 HTTP/1.1\r\nProxy-Authorization: Basic {login}\r\n\r\nGET / HTTP/1.0\r\n\r\n".encode())
+        # The client keeps its side open, as browsers do.
+        answer = await asyncio.wait_for(reader.read(), 5)
+        assert b"200 Connection Established" in answer and answer.endswith(b"<h1>Home</h1>")
+        writer.close()
+    finally:
+        await proxy.stop()
+
+
+@pytest.mark.asyncio
 async def test_engines_without_browser_interception_do_not_follow_redirects(site):
-    from playwright.async_api import async_playwright
     site.pages["/"] = "<h1>Home</h1>"
     guard = ReadGuard(whole_site(), {"127.0.0.1:8765"}, ResourceJournal())
     async with async_playwright() as playwright:

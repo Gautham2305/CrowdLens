@@ -15,7 +15,7 @@ from playwright.async_api import Error as BrowserError
 
 from backend.app.browser.capabilities import NOTHING, reads
 from backend.app.browser.driver import browser_environment, start_browser_driver
-from backend.app.browser.guard import NO_SPECULATION, ReadGuard, SignInGuard, is_static
+from backend.app.browser.guard import NO_SPECULATION, NOTE_WORKERS, ReadGuard, SignInGuard, is_static
 from backend.app.browser.network import ResourceJournal, browser_failure, origin_response, resource_identity
 from backend.app.browser.resources import MIB, BrowserSlots, SessionLimits, available_memory
 from backend.app.config import get_settings
@@ -23,6 +23,9 @@ from backend.app.security.egress_proxy import EgressScopePolicy, get_global_egre
 from backend.app.security.process_sandbox import PROXY_PORT, target_process_isolation_required
 from backend.app.security.redactor import observed_secrets, redact_evidence_url, redact_text
 from backend.app.security.ssrf import destination_in_scope
+
+# These engines let CrowdLens inspect every request of the whole browser. The others get stricter pages instead, see guard.py.
+INTERCEPTED = frozenset({"chromium"})
 
 
 @dataclass
@@ -297,7 +300,7 @@ class BoundedBrowserPool:
                 third_party_allowlist=set(spec.allowed_third_party_hosts) | (scope.asset_hosts if scope else set()),
             )
             # Browser-wide interception needs a browser that no other session shares.
-            guarded = (spec.read_only or spec.sign_in is not None) and spec.engine == "chromium"
+            guarded = (spec.read_only or spec.sign_in is not None) and spec.engine in INTERCEPTED
             if isolated:
                 proxy, proxy_socket = await cleanup.enter_async_context(isolated_egress_proxy(policy))
                 driver = private = await start_browser_driver(proxy_socket)
@@ -454,6 +457,8 @@ class BoundedBrowserPool:
 
                 await context.route_web_socket("**/*", refuse_websocket)
                 await context.add_init_script(NO_SPECULATION)
+                if not guarded:
+                    await context.add_init_script(NOTE_WORKERS)
             if tracing:
                 await context.tracing.start(screenshots=True, snapshots=True, sources=False)
             page = await context.new_page()

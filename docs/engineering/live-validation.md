@@ -58,6 +58,22 @@ Steps 4 and 5 give 160 journeys. If 88% succeed, the simple 95% interval is abou
 resemble each other, so the scorer also gives an interval that resamples whole applications. Use the wider one. With 60
 confirmed findings, 97% must be right before the lower end comes near 90%. Fewer findings give a wider interval, never a better claim.
 
+## Step 1 on your own computer
+
+`scripts/first_run.py` starts step 1 with the keys in `.env`, which it reads and does not change. It uses a database of its own, the
+practice site of this repository, 3 credits and a hard limit of $1.03 for everything. The practice site is good enough here, because
+this step checks the money and the machinery. It says nothing about quality.
+
+```bash
+python scripts/first_run.py
+```
+
+After the run, this prints what it did and what it cost:
+
+```bash
+python scripts/first_run.py report
+```
+
 ## Prepare
 
 1. Set up the production-like stack from the [deployment guide](deployment.md) with its own database, keys and store.
